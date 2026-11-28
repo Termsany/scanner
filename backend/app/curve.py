@@ -106,6 +106,9 @@ class CurveRule:
     # (break-even selling at 99 % is ~31 %); a coin with fewer than 3 known buyers in that minute graduated 0 of 23
     max_net_sol_60s: float | None = None   # skip if more than this SOL went into the curve (buys - sells) in 60 s
     min_buyers_60s: int | None = None      # skip if fewer distinct buyers were seen (unknown, not streamed: allowed)
+    # (2026-11-28, 891 coins past 70 %) two-way trading: skip unless sells were at least this share of the SOL traded
+    # in the 60 s before the decision (sol_out / (sol_in + sol_out))
+    min_sell_share_60s: float | None = None
     paper_only: bool = False               # not offered for real money until it proves itself on paper
     # custom: once the trade has been up this %, the stop moves to the entry price (nothing is sold). 2026-11-25: 39 of
     # curve_70_organic's 162 stopped trades had been +50 % first, and still closed at about -35 %
@@ -122,7 +125,8 @@ class CurveRule:
         return (self.min_fill is not None or self.max_dev is not None or self.min_rise is not None
                 or self.skip_copycat or self.min_buys_60s is not None or self.min_sells_60s is not None
                 or bool(self.skip_hosts) or self.max_paid_pct is not None or self.max_buys_60s is not None
-                or self.max_net_sol_60s is not None or self.min_buyers_60s is not None or self.holder_check())
+                or self.max_net_sol_60s is not None or self.min_buyers_60s is not None
+                or self.min_sell_share_60s is not None or self.holder_check())
 
 
 CURVE_RULES: dict[str, CurveRule] = {
@@ -227,6 +231,13 @@ CURVE_RULES: dict[str, CurveRule] = {
                                         max_net_sol_60s=2.0, min_buyers_60s=3, paper_only=True,
                                         title="curve_70_quiet with a wider stop (-45%): keeps more of the coins "
                                               "that dip before they graduate"),
+    # (2026-11-28, 891 coins past 70 %, first 60 % / last 40 % by time) balanced trading in the minute before 70 %:
+    # under 5 SOL net in, sells 40 %+ of the SOL traded, 15+ buyers (if known). 44 % / 18 % of them graduated
+    # against 22 % / 10 % of all (curve_70_organic: 28 % / 8 %); break-even is ~27 %. Paper only for now
+    "curve_70_balanced": CurveRule(70.0, "custom", exit_at=99.0, sl=-25.0, size=10.0, max_hold_s=3600.0,
+                                   max_net_sol_60s=5.0, min_sell_share_60s=0.4, min_buyers_60s=15, paper_only=True,
+                                   title="curve 70% with balanced trading (under 5 SOL net in, sells 40%+ of the "
+                                         "SOL traded, 15+ buyers if known); sell at 99% sold, stop -25%, 60 min max"),
     # user's choice (2026-11-23): curve_70 with real money at $10. curve_70 sells at graduation, which a real
     # account can't (it needs an exit level and a stop), so this is curve_70 with the exit just before
     # graduation (99 % sold, ~+225 % on a classic curve), the same -25 % stop and 60 min max hold.
@@ -629,6 +640,10 @@ class PaperCurve:
             if rule.min_buyers_60s is not None and pre.get("buyers_60s") is not None \
                     and pre["buyers_60s"] < rule.min_buyers_60s:
                 continue                                  # one or two wallets pushing it
+            if rule.min_sell_share_60s is not None:
+                vin, vout = pre.get("sol_in_60s") or 0.0, pre.get("sol_out_60s") or 0.0
+                if vin + vout <= 0 or vout / (vin + vout) < rule.min_sell_share_60s:
+                    continue                              # one-way buying into the level
             if rule.holder_check():
                 if w.mint not in self.holders:            # not read yet: ask, and try this fill again shortly
                     asked = self._holder_asked.setdefault(w.mint, now)
@@ -981,7 +996,7 @@ class PaperCurve:
     # ---- loop -------------------------------------------------------------------
     def _helius_ws(self) -> str | None:
         url = self.s.live_rpc_url or ""
-        return url.replace("https://", "wss://", 1) if url.startswith("https://") and "helius" in url else None
+        return url.replace("https://", "wss://", 1) if url.startswith("https://") else None   # Helius or Alchemy (2026-11-29)
 
     async def run_forever(self) -> None:
         if not self.s.curve_paper_enabled:

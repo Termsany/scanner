@@ -302,7 +302,7 @@ class PaperSniper:
     # ---- loop -------------------------------------------------------------------
     def _helius_ws(self) -> str | None:
         url = self.s.live_rpc_url or ""
-        return url.replace("https://", "wss://", 1) if url.startswith("https://") and "helius" in url else None
+        return url.replace("https://", "wss://", 1) if url.startswith("https://") else None   # Helius or Alchemy (2026-11-29)
 
     async def run_forever(self) -> None:
         if not self.s.sniper_paper_enabled:

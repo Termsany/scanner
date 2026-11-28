@@ -150,6 +150,8 @@ HEL = "https://mainnet.helius-rpc.com/?api-key=x"
 def test_feed_choice():
     assert PaperCurve(S(live_rpc_url=HEL, pumpportal_api_key="k")).feed == "hybrid"
     assert PaperCurve(S(live_rpc_url=HEL, pumpportal_api_key=None)).feed == "helius"
+    alchemy = PaperCurve(S(live_rpc_url="https://solana-mainnet.g.alchemy.com/v2/k", pumpportal_api_key="k"))
+    assert alchemy.feed == "hybrid" and alchemy._helius_ws() == "wss://solana-mainnet.g.alchemy.com/v2/k"
     assert PaperCurve(S(live_rpc_url=None, pumpportal_api_key="k")).feed == "pumpportal"
     assert PaperCurve(S(live_rpc_url=None, pumpportal_api_key=None)).feed is None
     assert PaperCurve(S(live_rpc_url=None, pumpportal_api_key="k", curve_feed="hybrid")).feed is None
@@ -910,3 +912,28 @@ def test_graduation_prices_are_recorded_for_the_boost_study():
     r = rows[0]
     assert r.mint == "G" and r.secs_to_grad == 60.0 and r.curve_price_usd > 0
     assert r.prices["0"] == 1.0 and r.prices["300"] == 1.5 and r.prices["600"] == 0.9
+
+
+def test_curve_70_balanced_wants_two_way_trading_into_the_level():
+    def run(mint, up, down):
+        c = PaperCurve(S())
+        c.on_create({**create(mint), "symbol": mint, "initialBuy": 0.05 * REAL_TOKENS_START}, 0.0)
+        steps = 30
+        p = 69.9 - steps / 2 * (up - down)
+        t = 100.0
+        c.on_curve(mint, acct(p), t)
+        for i in range(steps):                          # the minute before 70 %: a buy, then a sell
+            t += 2
+            p += up if i % 2 == 0 else -down
+            c.on_curve(mint, acct(p), t)
+        c.on_curve(mint, acct(70), t + 1)
+        c.on_curve(mint, acct(70.3), t + 3.5)
+        return c
+
+    c = run("B1", 1.0, 0.9)                             # as much sold as bought: balanced
+    assert "curve_70_balanced" in c.watch["B1"].held and "curve_70" in c.watch["B1"].held
+    c2 = run("B2", 0.6, 0.0)                            # buying only: skipped
+    assert "curve_70" in c2.watch["B2"].held and "curve_70_balanced" not in c2.watch["B2"].held
+
+    from app.curve_live import live_rules
+    assert "curve_70_balanced" not in live_rules()      # paper only
