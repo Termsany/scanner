@@ -80,7 +80,7 @@ SELF_PRICED = ("snipe_all", "snipe_momentum", "grad_all", "grad_confirm", "curve
                "curve_70_organic_slow", "curve_70_organic_grad", "curve_70_organic_v2",
                "curve_70_organic_v2_late_sl", "curve_70_quiet", "curve_70_quiet_wide_sl",
                "curve_70_slow3", "curve_70_organic_2min", "curve_70_organic_be50",
-               "curve_70_organic_safe")
+               "curve_70_organic_safe", "curve_70_organic_dev4")
 
 STRATEGIES: dict[str, Strategy] = {s.name: s for s in (
     Strategy("wallet_follow", "Follow a tracked wallet (exit when it sells)"),
@@ -216,6 +216,8 @@ STRATEGIES: dict[str, Strategy] = {s.name: s for s in (
              tp_pct=0.0, sl_pct=-25.0, max_hold_minutes=60),
     Strategy("curve_70_organic_safe", "Bonding curve: curve_70_organic, only when the launch snipers have sold out "
              "and no holder has 12%+", tp_pct=0.0, sl_pct=-25.0, max_hold_minutes=60),
+    Strategy("curve_70_organic_dev4", "Bonding curve: curve_70_organic, dev under 4.3% at launch and 30+ buys in "
+             "the minute before 70%", tp_pct=0.0, sl_pct=-25.0, max_hold_minutes=60),
     Strategy("curve_70_organic_be50", "Bonding curve: curve_70_organic, stop moved to the entry once it is +50%",
              tp_pct=0.0, sl_pct=-25.0, max_hold_minutes=60),
     Strategy("curve_70_slow3", "Bonding curve: 70% reached 3+ min after launch; rides graduation, sells 30% under "

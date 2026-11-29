@@ -217,6 +217,14 @@ CURVE_RULES: dict[str, CurveRule] = {
                                        grad_trail=30.0, max_sniper_pct=0.01, max_top1_pct=12.0, paper_only=True,
                                        title="curve_70_organic, only when the launch snipers have sold out and no "
                                              "holder has 12%+ (read on-chain at the fill); rides graduation"),
+    # (user's request 2026-11-29) 458 organic trades: a dev who bought under 4.3 % at launch plus 30+ buys in the minute
+    # before 70 % held in both halves of the week (+29.7 / +30.5 % avg, 84 trades; all: -7.9 %), still on rare big
+    # winners (-3.2 % without the best 3)
+    "curve_70_organic_dev4": CurveRule(70.0, "custom", sl=-25.0, size=10.0, max_hold_s=3600.0, max_secs=300.0,
+                                       min_buys_60s=30, min_sells_60s=5, max_dev=4.3, skip_copycat=True,
+                                       grad_trail=30.0, paper_only=True,
+                                       title="curve_70_organic, dev under 4.3% at launch and 30+ buys in the minute "
+                                             "before; rides graduation, 30% trailing, stop -25%"),
     "curve_70_organic": CurveRule(70.0, "custom", sl=-25.0, size=10.0, max_hold_s=3600.0, max_secs=300.0,
                                   min_buys_60s=10, min_sells_60s=5, max_dev=25.0, skip_copycat=True, grad_trail=30.0,
                                   title="curve 70% with organic trading (10+ buys, 5+ sells in a minute, dev under "

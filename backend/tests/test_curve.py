@@ -951,3 +951,16 @@ def test_paused_organic_safe_reads_no_holders():
     w = c.watch["P1"]
     assert "curve_70_organic" in w.held and "curve_70_organic_safe" not in w.pending
     assert "P1" not in c._holder_todo()                  # no Helius history read for a paused paper rule
+
+
+def test_organic_dev4_needs_a_small_dev_and_a_busy_minute():
+    from app.curve import CURVE_RULES
+    from app.curve_live import live_rules
+
+    r = CURVE_RULES["curve_70_organic_dev4"]
+    assert r.max_dev == 4.3 and r.min_buys_60s == 30 and r.paper_only
+    assert "curve_70_organic_dev4" not in live_rules()
+    c = PaperCurve(S())
+    _organic_coin(c, "D1", 70.5)                          # the test coin: dev 0%, buys under 30 in the minute
+    w = c.watch["D1"]
+    assert "curve_70_organic" in w.held and "curve_70_organic_dev4" not in w.held
