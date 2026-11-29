@@ -231,6 +231,17 @@ def security_line(facts: dict[str, Any] | None, top10_pct: float | None, rug: di
     return f"\n🔒 {' · '.join(parts)}" if parts else ""
 
 
+def sell_gap_text(f: Any) -> str:
+    """What a sale got against the quote it was sent on (route, slippage, MEV, fees), as one alert line."""
+    q = getattr(f, "quoted_sol", None)
+    if not q or q <= 0:
+        return ""
+    gap = f.sol - q
+    usd = f", {gap * f.sol_price:+.2f} USD" if f.sol_price else ""
+    return (f"\nQuote {q:.4f} SOL via {getattr(f, 'route', None) or '?'}, got {f.sol:.4f} "
+            f"({gap / q * 100:+.1f}%{usd})")
+
+
 def rules_text(ld: Leader, eng: Any) -> str:
     """One line of a wallet's options as the engine runs them, for the Telegram note."""
     if not ld.enabled:
@@ -312,6 +323,10 @@ class Fill:
     tokens_raw: int      # tokens received (buy) or sold (sell)
     sol_price: float     # USD per SOL at the time
     timing: dict[str, float] | None = None   # buy: seconds per step (quote, swap build, confirm, ...)
+    # sell (user's request 2026-11-29: Phantom showed $30 more than a bot sale): the SOL the chosen route quoted
+    # for what was sold, and which route; sol vs quoted_sol is the slippage, MEV and fees the sale paid
+    quoted_sol: float | None = None
+    route: str | None = None
 
     @property
     def usd(self) -> float:
@@ -1549,7 +1564,9 @@ class JupiterExecutor:
         sold, sol1 = held - await self.token_balance(mint), await self.sol_balance()
         if sold <= 0:
             raise SwapError(f"sell {sig} {'not confirmed' if not ok else 'sold nothing'}")
-        return Fill(sig, max(sol1 - sol0, 0.0), sold, px)
+        quoted = offer[2] if use_pp else int(q["outAmount"]) / LAMPORTS
+        return Fill(sig, max(sol1 - sol0, 0.0), sold, px, quoted_sol=quoted * min(sold / amount, 1.0),
+                    route="pumpportal" if use_pp else "jupiter")
 
 
 def _tx_deltas(tx: dict[str, Any], owner: str) -> dict[str, Any]:
@@ -2244,7 +2261,9 @@ class CopyEngine:
         pos.proceeds_usd += f.usd
         pos.fills = [*(f2 for f2 in (pos.fills or []) if f2.get("side") != "sell_failed"),
                      {"side": "sell", "sig": f.signature, "sol": f.sol, "tokens_raw": str(f.tokens_raw),
-                      "usd": round(f.usd, 2), "reason": reason, "at": _now().isoformat()}]
+                      "usd": round(f.usd, 2), "reason": reason, "at": _now().isoformat(),
+                      **({"quoted_sol": round(f.quoted_sol, 6), "route": f.route}
+                         if getattr(f, "quoted_sol", None) else {})}]
         done = remaining == 0
         if done:
             pos.status, pos.closed_at, pos.exit_reason = "closed", _now(), reason
@@ -2255,6 +2274,7 @@ class CopyEngine:
         who = self._who(pos.leader_wallet)
         if who:
             tail += f"\nCopied from {who}"
+        tail += sell_gap_text(f)
         await self.notify(f"{self._tag()} 💰 Sold {share * 100:.0f}% of ${sym} for {f.sol:.4f} SOL (${f.usd:,.2f})"
                           f" · {reason.replace('_', ' ')}{tail}{_ca(pos.token_address)}\n{self._tx(f.signature)}")
         await self.tell_user(user_note(self.a.user_lang, "sold", sym=sym, usd=f.usd, share=share, done=done,

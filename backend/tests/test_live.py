@@ -2950,3 +2950,35 @@ def test_one_buy_a_day_is_its_own_switch_and_option_changes_are_announced():
     buys = _db(body)
     assert len(buys) == 1
     assert any("⚙ Smart1" in n and "mirror" in n and "all out at 3x" in n and "trailing 25%" in n for n in notes)
+
+
+def test_a_sale_keeps_its_quote_and_the_alert_shows_the_gap():
+    from app.live import Fill, sell_gap_text
+
+    class QuotedExec(FakeExec):
+        async def sell(self, mint, tokens_raw):
+            f = await super().sell(mint, tokens_raw)             # got 0.4 SOL per token
+            f.quoted_sol, f.route = f.sol / 0.95, "jupiter"      # the quote said 5% more
+            return f
+
+    x = QuotedExec()
+    notes = []
+
+    async def note(text):
+        notes.append(text)
+
+    async def body(sess):
+        eng = CopyEngine(x, _s(), notify=note)
+        await eng.step(sess)
+        for batch in ([_trade()], [_trade(side="sell", pct_sold=100, remaining=0)]):
+            sess.add_all(batch)
+            await sess.commit()
+            await eng.step(sess)
+        return (await sess.execute(select(LivePosition))).scalars().one()
+
+    p = _db(body)
+    sale = [f for f in p.fills if f["side"] == "sell"][0]
+    assert sale["route"] == "jupiter" and abs(sale["quoted_sol"] - 0.4 / 0.95) < 1e-6
+    sold = [n for n in notes if "💰 Sold" in n][0]
+    assert "Quote 0.4211 SOL via jupiter, got 0.4000 (-5.0%, -3.16 USD)" in sold
+    assert sell_gap_text(Fill("s", 1.0, 1, 150.0)) == ""                   # no quote known: no line
