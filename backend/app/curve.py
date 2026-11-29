@@ -644,6 +644,9 @@ class PaperCurve:
                 vin, vout = pre.get("sol_in_60s") or 0.0, pre.get("sol_out_60s") or 0.0
                 if vin + vout <= 0 or vout / (vin + vout) < rule.min_sell_share_60s:
                     continue                              # one-way buying into the level
+            if rule.holder_check() and paper_switches.paused(strat) and not (
+                    self.live_signals and strat in self.live_signals):
+                continue                                  # paused, paper only: no holder read (it costs Helius credits)
             if rule.holder_check():
                 if w.mint not in self.holders:            # not read yet: ask, and try this fill again shortly
                     asked = self._holder_asked.setdefault(w.mint, now)

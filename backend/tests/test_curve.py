@@ -937,3 +937,17 @@ def test_curve_70_balanced_wants_two_way_trading_into_the_level():
 
     from app.curve_live import live_rules
     assert "curve_70_balanced" not in live_rules()      # paper only
+
+
+def test_paused_organic_safe_reads_no_holders():
+    from app import paper_switches
+
+    c = PaperCurve(S())
+    paper_switches.PAUSED.add("curve_70_organic_safe")
+    try:
+        _organic_coin(c, "P1", 70.5)
+    finally:
+        paper_switches.PAUSED.discard("curve_70_organic_safe")
+    w = c.watch["P1"]
+    assert "curve_70_organic" in w.held and "curve_70_organic_safe" not in w.pending
+    assert "P1" not in c._holder_todo()                  # no Helius history read for a paused paper rule
