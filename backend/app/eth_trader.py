@@ -1,0 +1,368 @@
+"""Ethereum signal trader: the signal_eth_rt paper rule, as a dry run or for real money (user's request 2026-11-29).
+
+ETH_TRADER_MODE: off (default) | dry | live.
+
+Entries: a new scanner signal on Ethereum with score >= ETH_MIN_SCORE, not a honeypot, buy + sell tax under
+ETH_MAX_TAX_PCT, no open position in the coin, the account's open budget and 24 h loss limit respected, and a
+buy-and-sell-back quote (app/eth_quotes) losing at most ETH_MAX_ROUNDTRIP_PCT. Exits, checked every
+ETH_CHECK_SECONDS on a real sell quote: +ETH_TP_PCT, ETH_SL_PCT (two readings in a row unless far past), or after
+ETH_MAX_HOLD_MINUTES.
+
+Swaps go through KyberSwap's aggregator (no key). dry: the quote is the trade, nothing is signed. live: an EIP-1559
+transaction signed with ETH_PRIVATE_KEY, sent through ETH_SEND_URL (Flashbots Protect by default, so sandwich bots
+can't see it in the public mempool), confirmed on ETH_RPC_URL; the router is approved for the token before a sell.
+One trade at a time. Positions are LivePosition rows of account "eth".
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from datetime import timedelta
+from typing import Any
+
+import httpx
+from sqlalchemy import func, select
+
+from app.config import Settings, get_settings
+from app.models import Chain, LivePosition, Signal, Token, TrackerCursor
+
+log = logging.getLogger("eth")
+
+ACCOUNT = "eth"
+LEADER = "signal:eth"
+CURSOR = "eth:signals"
+NATIVE = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
+KYBER = "https://aggregator-api.kyberswap.com/ethereum/api/v1"
+MAX_UINT = 2 ** 256 - 1
+RECEIPT_WAIT_S = 180.0
+
+
+class EthError(Exception):
+    pass
+
+
+def _now():
+    from app.live import _now as now
+
+    return now()
+
+
+def _word(addr: str) -> str:
+    return addr.lower().replace("0x", "").rjust(64, "0")
+
+
+class EthChain:
+    """KyberSwap quotes and swap building, and the Ethereum JSON-RPC calls the trader needs."""
+
+    def __init__(self, s: Settings, http: httpx.AsyncClient | None = None) -> None:
+        self.s = s
+        self.http = http or httpx.AsyncClient(timeout=20, headers={"x-client-id": "alpha-scanner"})
+        self._ids = 0
+
+    async def route(self, token_in: str, token_out: str, amount: int) -> dict[str, Any] | None:
+        for attempt in range(3):
+            r = await self.http.get(f"{KYBER}/routes", params={"tokenIn": token_in, "tokenOut": token_out,
+                                                               "amountIn": str(amount)})
+            if r.status_code in (403, 429):                  # their rate limit
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            d = r.json() if r.status_code == 200 else {}
+            return (d.get("data") or {}).get("routeSummary")
+        return None
+
+    async def build(self, summary: dict[str, Any], who: str) -> dict[str, Any]:
+        body = {"routeSummary": summary, "sender": who, "recipient": who,
+                "slippageTolerance": self.s.eth_slippage_bps, "deadline": int(time.time()) + 1200}
+        r = await self.http.post(f"{KYBER}/route/build", json=body)
+        d = (r.json() if r.status_code == 200 else {}).get("data")
+        if not d or not d.get("data") or not d.get("routerAddress"):
+            raise EthError(f"KyberSwap build failed: HTTP {r.status_code} {r.text[:200]}")
+        return d
+
+    async def rpc(self, method: str, params: list[Any], url: str | None = None) -> Any:
+        self._ids += 1
+        r = await self.http.post(url or self.s.eth_rpc_url,
+                                 json={"jsonrpc": "2.0", "id": self._ids, "method": method, "params": params})
+        body = r.json()
+        if body.get("error"):
+            raise EthError(f"{method}: {str(body['error'])[:200]}")
+        return body.get("result")
+
+    async def eth_usd(self) -> float:
+        probe = await self.route(NATIVE, "0xdAC17F958D2ee523a2206206994597C13D831ec7", 10 ** 16)
+        px = float(probe["amountInUsd"]) * 100 if probe else 0.0
+        if px <= 0:
+            raise EthError("no ETH price")
+        return px
+
+    async def balance_of(self, token: str, owner: str) -> int:
+        out = await self.rpc("eth_call", [{"to": token, "data": "0x70a08231" + _word(owner)}, "latest"])
+        return int(out or "0x0", 16)
+
+    async def allowance(self, token: str, owner: str, spender: str) -> int:
+        out = await self.rpc("eth_call", [{"to": token, "data": "0xdd62ed3e" + _word(owner) + _word(spender)},
+                                          "latest"])
+        return int(out or "0x0", 16)
+
+
+class EthSignalTrader:
+    def __init__(self, settings: Settings | None = None, session_factory=None, chain: EthChain | None = None,
+                 notify=None) -> None:
+        self.s = settings or get_settings()
+        if session_factory is None:
+            from app.db import SessionLocal
+
+            session_factory = SessionLocal
+        self.Session = session_factory
+        self.chain = chain or EthChain(self.s)
+        self.notify = notify or self._telegram
+        self.mode = (self.s.eth_trader_mode or "off").lower()
+        self.acct = None
+        if self.mode == "live":
+            try:
+                from eth_account import Account
+
+                if not self.s.eth_private_key or not self.s.eth_rpc_url:
+                    raise EthError("ETH_TRADER_MODE=live needs ETH_PRIVATE_KEY and ETH_RPC_URL")
+                self.acct = Account.from_key(self.s.eth_private_key.strip())
+            except Exception as exc:                  # never take the worker down: stay off and say why
+                log.error("Ethereum signal trader off: %s", str(exc)[:200])
+                self.mode = "off"
+        elif self.mode == "dry" and not self.s.eth_rpc_url:
+            pass                                      # dry runs need only KyberSwap
+        self._seen: dict[int, int] = {}          # position id -> readings in a row past the target / stop
+
+    @property
+    def address(self) -> str | None:
+        return self.acct.address if self.acct else None
+
+    async def _telegram(self, text: str) -> None:
+        from app.live import LiveTrader
+
+        await LiveTrader(self.s)._telegram(text)
+
+    def _tx(self, h: str) -> str:
+        return "(simulated, nothing sent)" if h.startswith("dry-") else f"https://etherscan.io/tx/{h}"
+
+    # ---- the loop -------------------------------------------------------------------------------------------
+    async def run_forever(self) -> None:
+        if self.mode not in ("dry", "live"):
+            return
+        log.info("Ethereum signal trader started: %s, $%.0f a trade%s", self.mode, self.s.eth_trade_usd,
+                 f", wallet {self.address}" if self.address else "")
+        while True:
+            try:
+                await self.step()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("eth trader step failed")
+            await asyncio.sleep(self.s.eth_check_seconds)
+
+    async def step(self) -> None:
+        async with self.Session() as session:
+            await self.entries(session)
+            await self.exits(session)
+
+    # ---- entries --------------------------------------------------------------------------------------------
+    async def _cursor(self, session, current: int) -> int | None:
+        row = await session.get(TrackerCursor, CURSOR)
+        if row is None:
+            session.add(TrackerCursor(key=CURSOR, value=str(current)))
+            await session.commit()
+            return None                            # first run: trade new signals only
+        return int(row.value)
+
+    async def entries(self, session) -> int:
+        top = (await session.execute(select(func.max(Signal.id)))).scalar() or 0
+        since = await self._cursor(session, top)
+        if since is None or top <= since:
+            return 0
+        rows = (await session.execute(select(Signal, Token).join(Token, Token.id == Signal.token_id)
+                                      .where(Signal.id > since).order_by(Signal.id))).all()
+        bought = 0
+        for sig, tok in rows:
+            chain = tok.chain.value if isinstance(tok.chain, Chain) else str(tok.chain)
+            if chain == "ethereum" and sig.score >= self.s.eth_min_score:
+                why = await self.skip_reason(session, tok)
+                if why:
+                    log.info("eth: skip %s (%s)", tok.symbol, why)
+                else:
+                    try:
+                        if await self.buy(session, tok, sig):
+                            bought += 1
+                    except Exception as exc:
+                        log.warning("eth: buy %s failed: %s", tok.symbol, exc)
+                        await self.notify(f"[eth] ❌ Buy ${tok.symbol} failed: {str(exc)[:200]}\n{tok.address}")
+            row = await session.get(TrackerCursor, CURSOR)
+            row.value = str(sig.id)
+            await session.commit()
+        return bought
+
+    async def skip_reason(self, session, tok: Token) -> str | None:
+        from app.live import is_paused, realized_24h
+
+        if await is_paused(session):
+            return "paused (/live on to resume)"
+        if tok.is_honeypot:
+            return "honeypot"
+        tax = (tok.buy_tax or 0.0) + (tok.sell_tax or 0.0)
+        if tax > self.s.eth_max_tax_pct:
+            return f"tax {tax:.1f}%"
+        mine = [LivePosition.account == ACCOUNT, LivePosition.mode == self.mode]
+        if (await session.execute(select(LivePosition.id).where(
+                LivePosition.token_address == tok.address, LivePosition.status == "open", *mine))).first():
+            return "already holding"
+        open_cost = (await session.execute(select(func.sum(LivePosition.cost_usd)).where(
+            LivePosition.status == "open", *mine))).scalar() or 0.0
+        if open_cost + self.s.eth_trade_usd > self.s.eth_max_open_usd + 1e-6:
+            return f"limit: ${open_cost:,.0f} open"
+        loss = await realized_24h(session, self.mode, ACCOUNT)
+        if loss <= -self.s.eth_max_daily_loss_usd:
+            return f"daily loss limit (${loss:,.2f})"
+        from app import eth_quotes
+
+        rt = await eth_quotes.roundtrip_loss_pct(tok.address, self.s.eth_trade_usd)
+        if rt is None or rt > self.s.eth_max_roundtrip_pct:
+            return f"round trip {rt}%"
+        return None
+
+    async def buy(self, session, tok: Token, sig: Signal) -> bool:
+        eth_usd = await self.chain.eth_usd()
+        wei = int(self.s.eth_trade_usd / eth_usd * 1e18)
+        q = await self.chain.route(NATIVE, tok.address, wei)
+        if not q or int(q.get("amountOut") or 0) <= 0:
+            raise EthError("no buy route")
+        gas_usd = float(q.get("gasUsd") or 0)
+        if self.mode == "dry":
+            h, tokens = f"dry-{int(time.time() * 1000)}", int(q["amountOut"])
+        else:
+            before = await self.chain.balance_of(tok.address, self.address)
+            h = await self.send_swap(q)
+            tokens = await self.chain.balance_of(tok.address, self.address) - before
+            if tokens <= 0:
+                raise EthError(f"buy {h} returned no tokens")
+        cost = float(q.get("amountInUsd") or self.s.eth_trade_usd) + gas_usd
+        pos = LivePosition(mode=self.mode, account=ACCOUNT, token_address=tok.address, symbol=(tok.symbol or "")[:60],
+                           leader_wallet=LEADER, leader_trade_id=sig.id, status="open", cost_usd=cost,
+                           sol_spent=wei / 1e18, tokens_raw=str(tokens), tokens_bought_raw=str(tokens),
+                           buy_signature=h, fills=[{"side": "buy", "sig": h, "eth": wei / 1e18, "usd": round(cost, 2),
+                                                    "quoted_tokens": q["amountOut"], "tokens_raw": str(tokens),
+                                                    "gas_usd": round(gas_usd, 4), "score": sig.score,
+                                                    "at": _now().isoformat()}])
+        session.add(pos)
+        await session.commit()
+        log.info("eth: BUY %s for $%.2f (%s)", tok.symbol, cost, h)
+        await self.notify(f"[eth{' dry' if self.mode == 'dry' else ''}] ✅ Bought ${tok.symbol} for ${cost:,.2f} "
+                          f"(score {sig.score})\nSell at +{self.s.eth_tp_pct:g}% / {self.s.eth_sl_pct:g}% / "
+                          f"{self.s.eth_max_hold_minutes / 60:g} h\n{tok.address}\n"
+                          f"https://dexscreener.com/ethereum/{tok.address}\n{self._tx(h)}")
+        return True
+
+    # ---- exits ----------------------------------------------------------------------------------------------
+    async def exits(self, session) -> int:
+        rows = (await session.execute(select(LivePosition).where(
+            LivePosition.account == ACCOUNT, LivePosition.mode == self.mode,
+            LivePosition.status == "open"))).scalars().all()
+        sold = 0
+        for p in rows:
+            age = _now() - _utc(p.opened_at)
+            q = await self.chain.route(p.token_address, NATIVE, int(p.tokens_raw))
+            if q is None:
+                if age >= timedelta(minutes=self.s.eth_max_hold_minutes):
+                    log.warning("eth: %s past max hold but no sell route", p.symbol)
+                continue
+            value = float(q.get("amountOutUsd") or 0) - float(q.get("gasUsd") or 0)
+            pct = ((value + (p.proceeds_usd or 0)) / p.cost_usd - 1) * 100 if p.cost_usd else 0.0
+            reason, far = None, False
+            if pct >= self.s.eth_tp_pct:
+                reason, far = "take_profit", pct >= self.s.eth_tp_pct * 1.5
+            elif pct <= self.s.eth_sl_pct:
+                reason, far = "stop_loss", pct <= self.s.eth_sl_pct * 1.5
+            elif age >= timedelta(minutes=self.s.eth_max_hold_minutes):
+                reason, far = "max_hold", True
+            if reason is None:
+                self._seen.pop(p.id, None)
+                continue
+            self._seen[p.id] = self._seen.get(p.id, 0) + 1
+            if self._seen[p.id] < 2 and not far:
+                continue                                   # two readings in a row, unless far past
+            self._seen.pop(p.id, None)
+            try:
+                await self.sell(session, p, q, reason)
+                sold += 1
+            except Exception as exc:
+                log.warning("eth: sell %s failed: %s", p.symbol, exc)
+                p.error = str(exc)[:300]
+                await session.commit()
+                await self.notify(f"[eth] ❌ Sell ${p.symbol} failed: {str(exc)[:200]}\n{p.token_address}")
+        return sold
+
+    async def sell(self, session, p: LivePosition, q: dict[str, Any], reason: str) -> None:
+        gas_usd = float(q.get("gasUsd") or 0)
+        if self.mode == "dry":
+            h, got_usd = f"dry-{int(time.time() * 1000)}", float(q.get("amountOutUsd") or 0) - gas_usd
+        else:
+            eth_usd = await self.chain.eth_usd()
+            before = int(await self.chain.rpc("eth_getBalance", [self.address, "latest"]), 16)
+            await self.ensure_allowance(p.token_address, q)
+            h = await self.send_swap(q)
+            after = int(await self.chain.rpc("eth_getBalance", [self.address, "latest"]), 16)
+            got_usd = (after - before) / 1e18 * eth_usd       # net of the gas actually paid
+        p.tokens_raw = "0"
+        p.proceeds_usd = (p.proceeds_usd or 0) + got_usd
+        p.pnl_usd = p.proceeds_usd - p.cost_usd
+        p.status, p.closed_at, p.exit_reason, p.error = "closed", _now(), reason, None
+        p.fills = [*(p.fills or []), {"side": "sell", "sig": h, "usd": round(got_usd, 2), "reason": reason,
+                                      "quoted_usd": round(float(q.get("amountOutUsd") or 0), 2),
+                                      "gas_usd": round(gas_usd, 4), "at": _now().isoformat()}]
+        await session.commit()
+        log.info("eth: SELL %s %s for $%.2f, P&L $%.2f (%s)", p.symbol, reason, got_usd, p.pnl_usd, h)
+        await self.notify(f"[eth{' dry' if self.mode == 'dry' else ''}] 💰 Sold ${p.symbol} for ${got_usd:,.2f} · "
+                          f"{reason.replace('_', ' ')}\nClosed: P&L {'+' if p.pnl_usd >= 0 else '−'}"
+                          f"${abs(p.pnl_usd):,.2f} ({p.pnl_usd / p.cost_usd * 100:+.0f}%)\n{p.token_address}\n"
+                          f"{self._tx(h)}")
+
+    # ---- live sending ---------------------------------------------------------------------------------------
+    async def ensure_allowance(self, token: str, q: dict[str, Any]) -> None:
+        built = await self.chain.build(q, self.address)
+        spender = built["routerAddress"]
+        need = int(q.get("amountIn") or 0)
+        if await self.chain.allowance(token, self.address, spender) >= need:
+            return
+        data = "0x095ea7b3" + _word(spender) + hex(MAX_UINT)[2:].rjust(64, "0")
+        h = await self.send_tx(token, data, 0, 80_000)
+        log.info("eth: approved %s for the KyberSwap router (%s)", token[:10], h)
+
+    async def send_swap(self, q: dict[str, Any]) -> str:
+        built = await self.chain.build(q, self.address)
+        gas = int(int(built.get("gas") or 400_000) * 1.3)
+        return await self.send_tx(built["routerAddress"], built["data"], int(built.get("transactionValue") or 0), gas)
+
+    async def send_tx(self, to: str, data: str, value: int, gas: int) -> str:
+        """Sign an EIP-1559 transaction, send it through ETH_SEND_URL, wait for its receipt on ETH_RPC_URL."""
+        nonce = int(await self.chain.rpc("eth_getTransactionCount", [self.address, "pending"]), 16)
+        tip = int(await self.chain.rpc("eth_maxPriorityFeePerGas", []), 16)
+        base = int((await self.chain.rpc("eth_getBlockByNumber", ["latest", False]))["baseFeePerGas"], 16)
+        tx = {"chainId": 1, "type": 2, "nonce": nonce, "to": to, "value": value, "data": data, "gas": gas,
+              "maxPriorityFeePerGas": tip, "maxFeePerGas": 2 * base + tip}
+        signed = self.acct.sign_transaction(tx)
+        raw = "0x" + bytes(signed.raw_transaction).hex()
+        h = await self.chain.rpc("eth_sendRawTransaction", [raw], url=self.s.eth_send_url or self.s.eth_rpc_url)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < RECEIPT_WAIT_S:
+            rec = await self.chain.rpc("eth_getTransactionReceipt", [h])
+            if rec:
+                if int(rec.get("status") or "0x0", 16) != 1:
+                    raise EthError(f"transaction {h} reverted")
+                return h
+            await asyncio.sleep(3)
+        raise EthError(f"transaction {h} not confirmed after {RECEIPT_WAIT_S:.0f} s")
+
+
+def _utc(dt):
+    from app.repository import utc
+
+    return utc(dt)

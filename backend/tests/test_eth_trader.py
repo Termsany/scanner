@@ -1,0 +1,201 @@
+"""Ethereum signal trader (app/eth_trader.py): entries, skips, exits on sell quotes, live transaction building.
+No network: KyberSwap and the Ethereum RPC are fakes, the key is thrown away."""
+
+import asyncio
+
+from sqlalchemy import select
+
+from app import eth_quotes
+from app.config import Settings
+from app.eth_trader import NATIVE, EthChain, EthSignalTrader
+from app.models import Badge, Chain, LivePosition, Signal, Token
+from tests.test_assistant import _Ctx
+from tests.test_live import _db
+
+
+def S(**kw):
+    base = dict(eth_trader_mode="dry", eth_trade_usd=50.0, eth_max_open_usd=200.0, eth_max_daily_loss_usd=100.0)
+    base.update(kw)
+    return Settings(**base)
+
+
+class FakeChain:
+    """1 ETH = $2,000. Buying gives 1,000 tokens per $50; selling prices the tokens at `self.value` USD."""
+
+    def __init__(self):
+        self.value = 50.0
+        self.routes = []
+
+    async def eth_usd(self):
+        return 2000.0
+
+    async def route(self, token_in, token_out, amount):
+        self.routes.append((token_in, token_out, amount))
+        if token_in == NATIVE:
+            usd = amount / 1e18 * 2000
+            return {"amountIn": str(amount), "amountOut": str(int(usd * 20)), "amountInUsd": str(usd),
+                    "gasUsd": "0.1"}
+        return {"amountIn": str(amount), "amountOut": "1", "amountOutUsd": str(self.value), "gasUsd": "0.1"}
+
+
+async def _setup(sess, trader, tokens):
+    await trader.entries(sess)                       # first run: cursor only
+    for t in tokens:
+        sess.add(t)
+    await sess.flush()
+    for t in tokens:
+        sess.add(Signal(token_id=t.id, score=85, badge=Badge.strong_alpha, price_usd=1.0, payload={}))
+    await sess.commit()
+
+
+def _tok(addr, **kw):
+    return Token(chain=kw.pop("chain", Chain.ethereum), address=addr, symbol=addr[2:6].upper(), **kw)
+
+
+def test_dry_buys_eligible_signals_and_skips_the_rest(monkeypatch):
+    rt = {"0xgood": 0.8, "0xbadrt": 40.0}
+
+    async def fake_rt(token, usd):
+        return rt.get(token, 1.0)
+    monkeypatch.setattr(eth_quotes, "roundtrip_loss_pct", fake_rt)
+    chain, notes = FakeChain(), []
+
+    async def note(t):
+        notes.append(t)
+
+    async def body(sess):
+        tr = EthSignalTrader(S(), session_factory=lambda: _Ctx(sess), chain=chain, notify=note)
+        await _setup(sess, tr, [_tok("0xgood"), _tok("0xhoney", is_honeypot=True), _tok("0xtax", buy_tax=3, sell_tax=4),
+                                _tok("0xbadrt"), _tok("solmint", chain=Chain.solana)])
+        await tr.entries(sess)
+        return (await sess.execute(select(LivePosition))).scalars().all()
+
+    rows = _db(body)
+    assert [r.token_address for r in rows] == ["0xgood"]
+    p = rows[0]
+    assert p.account == "eth" and p.mode == "dry" and p.status == "open" and abs(p.cost_usd - 50.1) < 0.01
+    assert p.tokens_raw == "1000" and p.buy_signature.startswith("dry-")
+    assert any("✅ Bought $GOOD" in n and "0xgood" in n and "simulated" in n for n in notes)
+
+
+def test_limits_stop_new_buys(monkeypatch):
+    async def fake_rt(token, usd):
+        return 1.0
+    monkeypatch.setattr(eth_quotes, "roundtrip_loss_pct", fake_rt)
+
+    async def body(sess):
+        tr = EthSignalTrader(S(eth_max_open_usd=100.0), session_factory=lambda: _Ctx(sess), chain=FakeChain(),
+                             notify=lambda t: asyncio.sleep(0))
+        await _setup(sess, tr, [_tok(f"0xc{i}") for i in range(4)])
+        await tr.entries(sess)
+        return (await sess.execute(select(LivePosition))).scalars().all()
+
+    assert len(_db(body)) == 1                          # $50.1 open, a second $50 would pass $100
+
+
+def test_take_profit_and_stop_loss_on_sell_quotes(monkeypatch):
+    async def fake_rt(token, usd):
+        return 1.0
+    monkeypatch.setattr(eth_quotes, "roundtrip_loss_pct", fake_rt)
+    chain, notes = FakeChain(), []
+
+    async def note(t):
+        notes.append(t)
+
+    async def body(sess):
+        tr = EthSignalTrader(S(), session_factory=lambda: _Ctx(sess), chain=chain, notify=note)
+        await _setup(sess, tr, [_tok("0xwin"), _tok("0xlose")])
+        await tr.entries(sess)
+        win, lose = (await sess.execute(select(LivePosition).order_by(LivePosition.id))).scalars().all()
+        chain.value = 80.0                              # +60% on both: one reading, then the second sells
+        await tr.exits(sess)
+        first = (win.status, lose.status)
+        await tr.exits(sess)
+        return first, win, lose
+
+    first, win, lose = _db(body)
+    assert first == ("open", "open")
+    assert win.status == "closed" and win.exit_reason == "take_profit" and win.pnl_usd > 25
+    assert any("💰 Sold $WIN" in n and "take profit" in n for n in notes)
+
+    chain2 = FakeChain()
+
+    async def body2(sess):
+        tr = EthSignalTrader(S(), session_factory=lambda: _Ctx(sess), chain=chain2, notify=lambda t: asyncio.sleep(0))
+        await _setup(sess, tr, [_tok("0xdrop")])
+        await tr.entries(sess)
+        chain2.value = 20.0                             # -60%: far past the -25% stop, sold on the first reading
+        await tr.exits(sess)
+        return (await sess.execute(select(LivePosition))).scalars().one()
+
+    p = _db(body2)
+    assert p.status == "closed" and p.exit_reason == "stop_loss" and p.pnl_usd < -25
+
+
+def test_live_transaction_is_signed_and_sent_through_flashbots():
+    from eth_account import Account
+
+    key = Account.create().key.hex()
+    sent = {}
+
+    class FakeRpcChain(FakeChain):
+        async def rpc(self, method, params, url=None):
+            if method == "eth_getTransactionCount":
+                return "0x7"
+            if method == "eth_maxPriorityFeePerGas":
+                return hex(10 ** 9)
+            if method == "eth_getBlockByNumber":
+                return {"baseFeePerGas": hex(5 * 10 ** 8)}
+            if method == "eth_sendRawTransaction":
+                sent["raw"], sent["url"] = params[0], url
+                return "0xhash"
+            if method == "eth_getTransactionReceipt":
+                return {"status": "0x1"}
+            raise AssertionError(method)
+
+        async def build(self, q, who):
+            return {"routerAddress": "0x" + "11" * 20, "data": "0xabcdef", "transactionValue": "123", "gas": "200000"}
+
+    async def go():
+        tr = EthSignalTrader(S(eth_trader_mode="live", eth_private_key=key, eth_rpc_url="https://eth.test"),
+                             session_factory=lambda: None, chain=FakeRpcChain(), notify=lambda t: asyncio.sleep(0))
+        h = await tr.send_swap({"amountIn": "1"})
+        return tr, h
+
+    tr, h = asyncio.run(go())
+    assert h == "0xhash" and sent["url"] == "https://rpc.flashbots.net/fast"
+    assert sent["raw"].startswith("0x02")                # an EIP-1559 (type 2) transaction
+    assert Account.recover_transaction(sent["raw"]) == tr.address
+
+
+def test_live_with_a_bad_key_stays_off_instead_of_crashing():
+    tr = EthSignalTrader(S(eth_trader_mode="live", eth_private_key="nonsense", eth_rpc_url="https://eth.test"),
+                         session_factory=lambda: None, chain=FakeChain())
+    assert tr.mode == "off"
+
+
+def test_kyber_route_and_build_requests():
+    import httpx
+    import respx
+
+    seen = {}
+
+    async def go():
+        with respx.mock:
+            respx.get("https://aggregator-api.kyberswap.com/ethereum/api/v1/routes").mock(
+                return_value=httpx.Response(200, json={"data": {"routeSummary": {"amountOut": "5"}}}))
+
+            def build(req):
+                import json
+                seen["body"] = json.loads(req.content)
+                return httpx.Response(200, json={"data": {"data": "0x1", "routerAddress": "0xr", "gas": "1"}})
+            respx.post("https://aggregator-api.kyberswap.com/ethereum/api/v1/route/build").mock(side_effect=build)
+            c = EthChain(S(eth_slippage_bps=300))
+            q = await c.route(NATIVE, "0xt", 10)
+            b = await c.build(q, "0xme")
+            await c.http.aclose()
+            return q, b
+
+    q, b = asyncio.run(go())
+    assert q == {"amountOut": "5"} and b["routerAddress"] == "0xr"
+    assert seen["body"]["slippageTolerance"] == 300 and seen["body"]["sender"] == "0xme"

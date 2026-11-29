@@ -116,6 +116,23 @@ class Settings(BaseSettings):
     # gas per Ethereum swap for costs=True paper strategies (signal_eth). 2026-11-25: 0.17 gwei, ETH $1,648, so a
     # ~250k-gas aggregator swap ~$0.07; $0.50 leaves room for gas spikes, a priority fee and the token approval
     paper_eth_gas_usd: float = 0.5
+    # Ethereum signal trader (app/eth_trader.py, user's request 2026-11-29): the signal_eth_rt rule as a dry run or
+    # for real money. off | dry | live. live needs ETH_PRIVATE_KEY; both need ETH_RPC_URL (Ethereum mainnet)
+    eth_trader_mode: str = "off"
+    eth_rpc_url: str | None = None
+    eth_private_key: str | None = None
+    eth_send_url: str = "https://rpc.flashbots.net/fast"   # Flashbots Protect: transactions stay out of the mempool
+    eth_trade_usd: float = 50.0
+    eth_max_open_usd: float = 200.0
+    eth_max_daily_loss_usd: float = 100.0
+    eth_min_score: int = 80
+    eth_max_roundtrip_pct: float = 5.0
+    eth_max_tax_pct: float = 5.0
+    eth_tp_pct: float = 50.0
+    eth_sl_pct: float = -25.0
+    eth_max_hold_minutes: float = 360.0
+    eth_slippage_bps: int = 300
+    eth_check_seconds: float = 20.0
     paper_eth_quotes: bool = True             # signal_eth_rt asks KyberSwap for a round-trip quote before each entry
     paper_no_price_minutes: int = 60            # no market price this long: close at last known price
     # wallet_mirror copies these tracked wallets (buy with them, sell the same share when they sell).

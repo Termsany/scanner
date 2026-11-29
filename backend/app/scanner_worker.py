@@ -1028,6 +1028,7 @@ async def _main(once: bool) -> None:
             from app.sniper import PaperSniper
             from app.wallet_scout import WalletScout
             from app.live import LiveTrader
+            from app.eth_trader import EthSignalTrader
             from app.paper import PaperEngine
             from app.performance import PerformanceTracker
             from app.loop_watch import watch_loop
@@ -1036,6 +1037,7 @@ async def _main(once: bool) -> None:
                                  PerformanceTracker(scanner.gecko, scanner.settings).run_forever(),
                                  PaperEngine(scanner.dex, scanner.settings).run_forever(),
                                  LiveTrader(scanner.settings).run_forever(),
+                                 EthSignalTrader(scanner.settings).run_forever(),
                                  BillingLoop(scanner.settings).run_forever(),
                                  PaperSniper(scanner.settings).run_forever(),
                                  WalletScout(scanner.settings).run_forever(),
