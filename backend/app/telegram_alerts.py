@@ -39,7 +39,7 @@ MENU_LIMIT = 30        # wallets per /wallets menu
 # shown by Telegram when "/" is typed; free text (a question) goes to the assistant
 BOT_COMMANDS = [
     ("price", "A coin's price now: /price <coin>"),
-    ("alert", "Price alert: /alert <coin> <price | +50% | -30%>"),
+    ("alert", "Price alert: pick a coin in the wallet, or /alert <coin> <price | +50%>"),
     ("alerts", "Your open price alerts"),
     ("unalert", "Remove a price alert: /unalert <id>"),
     ("live", "Copy trading: accounts, open positions, PnL (/live off, /live on)"),
@@ -219,6 +219,7 @@ class TelegramAlerts:
         self._base = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}"
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(40.0))
         self._offset = 0
+        self._alert_wait: dict[str, tuple[str, datetime]] = {}   # chat -> (mint, asked at): waiting for a typed target
         self.username: str | None = None
         from app.assistant import Assistant
 
@@ -301,6 +302,9 @@ class TelegramAlerts:
         msg = cq.get("message") or {}
         chat_id = (msg.get("chat") or {}).get("id")
         data = str(cq.get("data") or "")
+        if self._is_owner(chat_id) and re.fullmatch(r"a[cptx](:[1-9A-HJ-NP-Za-km-z]{32,44}(:[+\-0-9.%x]{1,8})?)?", data):
+            await self._alert_callback(cq, chat_id, msg.get("message_id"), data)
+            return
         if self._is_owner(chat_id) and re.fullmatch(r"(s|sc):\d+:\d+|sx", data):
             await self._sell_callback(cq, chat_id, msg.get("message_id"), data)
             return
@@ -380,6 +384,72 @@ class TelegramAlerts:
         await self._call("answerCallbackQuery", {"callback_query_id": cq.get("id"), "text": note[:190]})
         tail = "\nThe result arrives here in a few seconds." if ok else ""
         await edit(("⏳ " if ok else "⚠️ ") + e(note) + tail)
+
+    # ---- /alert with buttons: the coins in the wallet, then a target ------
+    async def alert_menu(self) -> tuple[str, dict[str, Any] | None]:
+        from app import price_alerts as pa
+
+        async with SessionLocal() as s:
+            coins = await pa.held_coins(s, self.settings)
+        if not coins:
+            return ("مفيش عملات في المحفظة دلوقتي.\nتقدر تكتب: /alert &lt;العملة أو العنوان&gt; &lt;السعر | +50% | -30%&gt;",
+                    None)
+        rows = [[{"text": f"{c['symbol'][:14]} · {pa.fmt_price(c['price'])} · ${c['value']:,.0f}",
+                  "callback_data": f"ac:{c['mint']}"}] for c in coins[:20]]
+        return "⏰ <b>تنبيه سعر</b>: اختار العملة اللي في المحفظة", {"inline_keyboard": rows}
+
+    async def _alert_callback(self, cq: dict[str, Any], chat_id, message_id, data: str) -> None:
+        from app import price_alerts as pa
+
+        async def edit(text: str, markup: dict[str, Any] | None = None) -> None:
+            await self._call("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": text,
+                                                 "parse_mode": "HTML", "disable_web_page_preview": True,
+                                                 "reply_markup": markup or {"inline_keyboard": []}})
+
+        await self._call("answerCallbackQuery", {"callback_query_id": cq.get("id")})
+        parts = data.split(":")
+        kind, mint = parts[0], (parts[1] if len(parts) > 1 else "")
+        if kind == "ax":
+            self._alert_wait.pop(str(chat_id), None)
+            await edit("اتلغى.")
+            return
+        if kind == "ac":   # a coin: show the target buttons
+            q = (await pa.quotes([mint])).get(mint) or {}
+            sym = e(q.get("symbol") or mint[:6])
+            t = pa.TARGETS
+            rows = [[{"text": f"📈 {x}", "callback_data": f"ap:{mint}:{x}"} for x in t[:4]],
+                    [{"text": f"📉 {x}", "callback_data": f"ap:{mint}:{x}"} for x in t[4:]],
+                    [{"text": "✏️ اكتب سعر أو نسبة", "callback_data": f"at:{mint}"},
+                     {"text": "إلغاء", "callback_data": "ax"}]]
+            await edit(f"<b>{sym}</b> دلوقتي {pa.fmt_price(q.get('price'))}\nاختار الهدف، أو اكتبه بنفسك:",
+                       {"inline_keyboard": rows})
+            return
+        if kind == "at":   # wait for a typed price or percent
+            self._alert_wait[str(chat_id)] = (mint, datetime.now(timezone.utc))
+            await edit("✏️ اكتب السعر (مثلاً 0.00002) أو النسبة (+40% / -25%) أو مضاعف (2x):")
+            return
+        async with SessionLocal() as s:     # "ap": a target button
+            reply = await pa.alert_command(s, str(chat_id), [mint, parts[2]])
+        await edit(e(reply))
+
+    async def _typed_alert_target(self, chat_id, text: str) -> bool:
+        """The target typed after "✏️ اكتب سعر أو نسبة" (within 10 minutes). True when it was taken."""
+        from app import price_alerts as pa
+
+        wait = self._alert_wait.get(str(chat_id))
+        if not wait or datetime.now(timezone.utc) - wait[1] > timedelta(minutes=10):
+            self._alert_wait.pop(str(chat_id), None)
+            return False
+        arg = text.strip().split()[0] if text.strip() else ""
+        async with SessionLocal() as s:
+            q = (await pa.quotes([wait[0]])).get(wait[0]) or {}
+            if not q.get("price") or pa.parse_target(arg, q["price"]) is None:
+                await self.send(chat_id, "مش مفهوم. اكتب رقم (0.00002) أو نسبة (+50% / -30%) أو مضاعف (2x).")
+                return True
+            reply = await pa.alert_command(s, str(chat_id), [wait[0], arg])
+        self._alert_wait.pop(str(chat_id), None)
+        await self.send(chat_id, e(reply))
+        return True
 
     # ---- alerts -----------------------------------------------------------
     async def _skip_backlog(self) -> None:
@@ -902,6 +972,8 @@ class TelegramAlerts:
                     if chat_id is None:
                         continue
                     owner = self._is_owner(chat_id)
+                    if owner and text and not text.startswith("/") and await self._typed_alert_target(chat_id, text):
+                        continue
                     # Owner may skip the slash: "track <address> [name]", "wallets", ...
                     if owner and text and not text.startswith("/") and text.split()[0].lower() in SLASHLESS:
                         text = "/" + text
@@ -916,6 +988,10 @@ class TelegramAlerts:
                                                      "<code>wallets</code> or /help.")
                         continue
                     first = text.split()[0].split("@")[0].lower()
+                    if first == "/alert" and owner and len(text.split()) == 1:
+                        body, markup = await self.alert_menu()
+                        await self.send(chat_id, body, markup)
+                        continue
                     if first in ("/wallets", "/tracked", "/sell") and owner:
                         body, markup = await (self.wallets_menu() if first == "/wallets" else
                                               self.tracked_menu() if first == "/tracked" else self.sell_menu())

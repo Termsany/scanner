@@ -765,3 +765,52 @@ def test_paper_switch_pause_and_hide(monkeypatch):
         st = next(x for x in c.get("/api/paper").json()["strategies"] if x["name"] == "curve_70")
         assert st["paused"] is True and st["hidden"] is False
     live_api._fails.clear()
+
+
+def test_alert_buttons_from_wallet_coins(client, monkeypatch):
+    from app import price_alerts as pa
+
+    owner = "4242"
+    mint = "4Di56UJzpnb7E4D7aLXFf7aLF5TrpJYv9Q3mR398pump"
+    bot = TelegramAlerts(get_settings().model_copy(update={"telegram_bot_token": "123:test", "telegram_chat_id": owner}))
+    calls = []
+
+    async def fake_call(method, payload, timeout=None):
+        calls.append((method, payload))
+        return {"ok": True}
+
+    async def held(session, settings, min_usd=1.0):
+        return [{"mint": mint, "symbol": "PERRO", "price": 0.00002, "value": 120.0}]
+
+    async def quotes(addresses, http=None):
+        return {a: {"price": 0.00002, "symbol": "PERRO", "liq": 9600, "mcap": 20000, "h1": 0, "h24": 0, "url": ""}
+                for a in addresses}
+
+    monkeypatch.setattr(pa, "held_coins", held)
+    monkeypatch.setattr(pa, "quotes", quotes)
+    bot._call = fake_call
+    msg = {"chat": {"id": int(owner)}, "message_id": 9}
+    try:
+        text, markup = client.portal.call(bot.alert_menu)
+        btn = markup["inline_keyboard"][0][0]
+        assert "PERRO" in btn["text"] and "$120" in btn["text"] and btn["callback_data"] == f"ac:{mint}"
+        # the coin -> target buttons
+        client.portal.call(bot.handle_callback, {"id": "c1", "data": btn["callback_data"], "message": msg})
+        rows = calls[-1][1]["reply_markup"]["inline_keyboard"]
+        datas = [b["callback_data"] for r in rows for b in r]
+        assert f"ap:{mint}:+50%" in datas and f"ap:{mint}:-30%" in datas and f"at:{mint}" in datas
+        assert all(len(d.encode()) <= 64 for d in datas)
+        # a target button sets the alert
+        client.portal.call(bot.handle_callback, {"id": "c2", "data": f"ap:{mint}:+50%", "message": msg})
+        assert "$0.0000300" in calls[-1][1]["text"] and "+50%" in calls[-1][1]["text"]
+        # typing a price after "✏️"
+        client.portal.call(bot.handle_callback, {"id": "c3", "data": f"at:{mint}", "message": msg})
+        assert client.portal.call(bot._typed_alert_target, owner, "0.00001")
+        sent = calls[-1][1]["text"]
+        assert "ينزل" in sent and "$0.0000100" in sent
+        assert not client.portal.call(bot._typed_alert_target, owner, "hello")     # no longer waiting
+        # someone else's tap is refused
+        client.portal.call(bot.handle_callback, {"id": "c4", "data": f"ac:{mint}", "message": {"chat": {"id": 999}}})
+        assert ("answerCallbackQuery", {"callback_query_id": "c4", "text": "Not allowed"}) in calls
+    finally:
+        client.portal.call(bot.close)

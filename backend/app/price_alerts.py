@@ -208,3 +208,37 @@ async def check_alerts(session, send) -> int:
                                   f"ما حطيته)\n{price_text(r.token_address, q)}")
             fired += 1
     return fired
+
+
+TARGETS = ("+25%", "+50%", "2x", "3x", "-20%", "-30%", "-50%")
+
+
+async def held_coins(session, settings, min_usd: float = 1.0) -> list[dict[str, Any]]:
+    """The coins in the trading wallets now (every account), worth >= min_usd: [{mint, symbol, price, value}]."""
+    from app.api.live import wallet_holdings
+    from app.live import SOL_MINT, STABLES, live_status
+
+    st = await live_status(session, settings)
+    amounts: dict[str, float] = {}
+    async with httpx.AsyncClient(timeout=15) as http:
+        for a in st.get("accounts") or []:
+            pk = a.get("pubkey")
+            if not pk:
+                continue
+            try:
+                held = await wallet_holdings(http, pk)
+            except Exception as exc:
+                log.warning("price alerts: wallet balances failed: %s", exc)
+                continue
+            for m, h in held.items():
+                if m in STABLES or m == SOL_MINT:
+                    continue
+                amounts[m] = amounts.get(m, 0.0) + h["raw"] / 10 ** h["decimals"]
+        q = await quotes(sorted(amounts), http) if amounts else {}
+    out = []
+    for m, amt in amounts.items():
+        p = (q.get(m) or {}).get("price")
+        if p and amt * p >= min_usd:
+            out.append({"mint": m, "symbol": q[m]["symbol"] or m[:6], "price": p, "value": amt * p})
+    out.sort(key=lambda c: -c["value"])
+    return out
