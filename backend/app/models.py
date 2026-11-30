@@ -257,6 +257,24 @@ class SmartWallet(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
+class PriceAlert(Base):
+    """A Telegram price alert (user's request 2026-11-30): fires once when the coin's price crosses target_usd."""
+
+    __tablename__ = "price_alerts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[str] = mapped_column(String(64), index=True)
+    token_address: Mapped[str] = mapped_column(String(64))
+    symbol: Mapped[str] = mapped_column(String(64), default="")
+    direction: Mapped[str] = mapped_column(String(8))            # above | below
+    target_usd: Mapped[float] = mapped_column(Float)
+    price_at_set: Mapped[float] = mapped_column(Float)
+    active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    triggered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    triggered_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
 class GradPrice(Base):
     """A pump.fun coin's price around its graduation (user's request 2026-11-26: BOOST Mode buys ~17.6 SOL of the
     coin over the 5 minutes after it moves to PumpSwap; does the price follow?). prices: {"seconds after": USD}."""

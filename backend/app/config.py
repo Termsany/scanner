@@ -459,6 +459,7 @@ class Settings(BaseSettings):
     anthropic_api_key: str | None = None
     # off (the user's choice 2026-11-26): no AI; the bot answers the questions it knows (app/quick_answers.py)
     assistant_ai: bool = False
+    price_alert_check_s: float = 30.0         # how often Telegram price alerts (/alert) are checked
     assistant_model: str = "claude-opus-5-5"
     assistant_daily_limit: int = 200          # questions a day, all chats
     assistant_memory_minutes: float = 30.0    # a chat's conversation is kept this long after its last question

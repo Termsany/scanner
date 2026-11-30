@@ -38,6 +38,10 @@ SEND_INTERVAL = 1.1    # Telegram allows ~1 msg/s per chat
 MENU_LIMIT = 30        # wallets per /wallets menu
 # shown by Telegram when "/" is typed; free text (a question) goes to the assistant
 BOT_COMMANDS = [
+    ("price", "A coin's price now: /price <coin>"),
+    ("alert", "Price alert: /alert <coin> <price | +50% | -30%>"),
+    ("alerts", "Your open price alerts"),
+    ("unalert", "Remove a price alert: /unalert <id>"),
     ("live", "Copy trading: accounts, open positions, PnL (/live off, /live on)"),
     ("sell", "Sell an open position by hand"),
     ("paper", "Paper strategy results (/paper 24h, /paper 7d)"),
@@ -51,7 +55,7 @@ BOT_COMMANDS = [
     ("tracked", "Tracked wallets"),
     ("help", "All commands"),
 ]
-SLASHLESS = {"track", "untrack", "tracked", "wallets", "help", "top", "status", "token", "performance", "paper", "live", "sell"}
+SLASHLESS = {"price", "alert", "alerts", "unalert", "track", "untrack", "tracked", "wallets", "help", "top", "status", "token", "performance", "paper", "live", "sell"}
 
 
 def fmt_usd(v: float | None) -> str:
@@ -713,7 +717,9 @@ class TelegramAlerts:
                     "/wallets — smart wallets with Track buttons\n"
                     "/track &lt;address&gt; [name] — buy alerts for any wallet (chain auto-detected)\n"
                     "/untrack &lt;address&gt;\n"
-                    "/tracked — tracked wallets with Untrack buttons\n\n"
+                    "/tracked — tracked wallets with Untrack buttons\n"
+                    "/price &lt;coin&gt; — price now · /alert &lt;coin&gt; &lt;price | +50% | -30%&gt; — price "
+                    "alert · /alerts · /unalert &lt;id&gt;\n\n"
                     "Or just write a question, e.g. <i>كسبت كام النهارده؟</i>")
 
         if cmd in ("/track", "/untrack", "/tracked", "/wallets") and not self._is_owner(chat_id):
@@ -805,6 +811,20 @@ class TelegramAlerts:
             if token.pair_url:
                 lines.append(f'<a href="{e(token.pair_url)}">DexScreener</a>')
             return "\n".join(lines)
+
+        if cmd in ("/price", "/alert", "/alerts", "/unalert"):
+            if not self._is_owner(chat_id):
+                return "Only the bot owner can use price alerts."
+            from app import price_alerts as pa
+
+            async with SessionLocal() as s:
+                if cmd == "/price":
+                    return e(await pa.price_command(s, args[0])) if args else "اكتب: /price <العملة>"
+                if cmd == "/alert":
+                    return e(await pa.alert_command(s, str(chat_id), args))
+                if cmd == "/alerts":
+                    return e(await pa.list_command(s, str(chat_id)))
+                return e(await pa.unalert_command(s, str(chat_id), args))
 
         if cmd == "/live":
             if not self._is_owner(chat_id):
@@ -916,6 +936,22 @@ class TelegramAlerts:
                 log.exception("Telegram command loop error")
                 await asyncio.sleep(5)
 
+    async def _price_alerts_loop(self) -> None:
+        """Check the /alert price alerts every PRICE_ALERT_CHECK_S (app/price_alerts.py)."""
+        from app import price_alerts as pa
+
+        async def send(chat_id, text):
+            await self.send(chat_id, html.escape(text))
+        while True:
+            try:
+                async with SessionLocal() as s:
+                    await pa.check_alerts(s, send)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.warning("price alerts check failed", exc_info=True)
+            await asyncio.sleep(self.settings.price_alert_check_s)
+
     async def _answer(self, chat_id: str | int, text: str) -> None:
         try:
             await self._call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
@@ -935,7 +971,7 @@ class TelegramAlerts:
         except Exception:
             log.warning("Telegram: setting the command menu failed", exc_info=True)
         self.username = (me or {}).get("username")  # used by the dashboard's Track deep links
-        tasks = [asyncio.create_task(self._alerts_loop())]
+        tasks = [asyncio.create_task(self._alerts_loop()), asyncio.create_task(self._price_alerts_loop())]
         if self.settings.telegram_commands_enabled:
             tasks.append(asyncio.create_task(self._commands_loop()))
         log.info("Telegram started (alerts to chat=%s, commands=%s)", bool(self.settings.telegram_chat_id),

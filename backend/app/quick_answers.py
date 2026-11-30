@@ -94,6 +94,13 @@ class QuickAnswers:
         t = norm(text)
         accounts = await self._accounts()
         acct = next((n for n in accounts if n.lower() in t), "")
+        if _has(t, "سعر", "بكام", "price"):                   # "سعر PERRO" / "PERRO بكام" (2026-11-30)
+            coin = self._coin(text, accounts)
+            if coin:
+                from app.price_alerts import price_command
+
+                async with self.a.Session() as s:
+                    return await price_command(s, coin)
         if _has(t, "قواعد", "اعدادات", "rules", "settings", "قاعده") or re.search(r"\bsmart\d*\b", t):
             return await self.rules(t)
         if _has(t, "بيبر", "paper", "استراتيجي", "بوتات"):
