@@ -72,3 +72,25 @@ def test_unalert_and_unknown_coin():
 
     wrong, ok, unknown = _db(body)
     assert "مفيش تنبيه" in wrong and "اتمسح" in ok and "ملقتش" in unknown
+
+
+def test_quotes_asks_again_for_coins_a_batch_missed():
+    other = "FsFqQGxCLemonLemonLemonLemonLemonLemonpump1"
+    asked = []
+
+    def answer(req):
+        part = str(req.url).split("/tokens/")[1].split(",")
+        asked.append(part)
+        if len(part) > 1:          # the batch answer is full of MINT's pairs only
+            return dex(req)
+        return httpx.Response(200, json={"pairs": [{"baseToken": {"address": other, "symbol": "Lemon"},
+                                                    "priceUsd": "0.000016", "liquidity": {"usd": 5000}}]})
+
+    async def go():
+        with respx.mock:
+            respx.get(url__startswith=pa.DEX).mock(side_effect=answer)
+            return await pa.quotes([MINT, other])
+
+    import asyncio
+    q = asyncio.run(go())
+    assert q[other]["price"] == 0.000016 and q[MINT]["symbol"] == "PERRO" and asked[1] == [other]

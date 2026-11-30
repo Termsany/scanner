@@ -56,13 +56,17 @@ async def quotes(addresses: list[str], http: httpx.AsyncClient | None = None) ->
     own = http is None
     http = http or httpx.AsyncClient(timeout=15)
     try:
-        for i in range(0, len(addresses), 30):
-            part = addresses[i:i + 30]
+        # DexScreener caps the pairs per answer, so busy coins (USDC, PUMP) can crowd the others out of a
+        # batch: the coins a batch missed are asked again one by one.
+        parts = [addresses[i:i + 30] for i in range(0, len(addresses), 30)]
+        retried = False
+        while parts:
+            part = parts.pop(0)
             try:
                 pairs = ((await http.get(DEX + ",".join(part))).json() or {}).get("pairs") or []
             except Exception as exc:
                 log.warning("price alerts: DexScreener failed: %s", exc)
-                continue
+                pairs = []
             for p in pairs:
                 a = (p.get("baseToken") or {}).get("address")
                 key = next((x for x in part if a and x.lower() == a.lower()), None)
@@ -79,6 +83,9 @@ async def quotes(addresses: list[str], http: httpx.AsyncClient | None = None) ->
                 out[key] = {"price": price, "symbol": (p.get("baseToken") or {}).get("symbol") or "", "liq": liq,
                             "mcap": p.get("marketCap") or p.get("fdv"), "h1": chg.get("h1"), "h24": chg.get("h24"),
                             "url": p.get("url") or "", "chain": p.get("chainId") or ""}
+            if not parts and not retried:
+                retried = True
+                parts = [[a] for a in addresses if a not in out][:30]
     finally:
         if own:
             await http.aclose()
