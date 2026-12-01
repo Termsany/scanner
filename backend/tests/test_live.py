@@ -736,14 +736,14 @@ class WalletExec(FakeExec):
         self.history_calls += 1
         return {m: list(self.sales.get(m, [])) for m in mints}
 
-    def hand_buy(self, mint, tokens, sol, sig):
+    def hand_buy(self, mint, tokens, sol, sig, at=None):
         self.balances[mint] = self.balances.get(mint, 0) + tokens
         self.buys.setdefault(mint, []).append(
-            {"sig": sig, "at": datetime.now(timezone.utc), "tokens_raw": tokens, "sol": sol, "usd": 0.0})
+            {"sig": sig, "at": at or datetime.now(timezone.utc), "tokens_raw": tokens, "sol": sol, "usd": 0.0})
 
     async def wallet_buys(self, mints, since):
         self.buy_calls += 1
-        return {m: list(self.buys.get(m, [])) for m in mints}
+        return {m: [b for b in self.buys.get(m, []) if b["at"] >= since] for m in mints}
 
 
 def _run_wallet(steps, x=None):
@@ -3020,3 +3020,29 @@ def test_a_sale_keeps_its_quote_and_the_alert_shows_the_gap():
     sold = [n for n in notes if "💰 Sold" in n][0]
     assert "Quote 0.4211 SOL via jupiter, got 0.4000 (-5.0%, -3.16 USD)" in sold
     assert sell_gap_text(Fill("s", 1.0, 1, 150.0)) == ""                   # no quote known: no line
+
+
+def test_earlier_hand_buy_joins_a_manual_position_opened_after_it():
+    from app.live import MANUAL
+
+    x = WalletExec()
+
+    async def body(sess):
+        now = datetime.now(timezone.utc)
+        x.balances["M1"] = 2_000_000
+        # the owner's coin, adopted from a direct buy at `now`; a limit order had filled 1M more 8 minutes before
+        sess.add(LivePosition(mode="live", account="main", token_address="M1", symbol="M1", leader_wallet=MANUAL,
+                              leader_trade_id=0, status="open", cost_usd=110.0, sol_spent=1.5, tokens_raw="1000000",
+                              tokens_bought_raw="1000000", buy_signature="direct", opened_at=now,
+                              fills=[{"side": "buy_hand", "sigs": ["direct"], "tokens_raw": "1000000", "usd": 110.0}]))
+        await sess.commit()
+        x.buys["M1"] = [{"sig": "limitfill", "at": now - timedelta(minutes=8), "tokens_raw": 1_000_000, "sol": 1.5,
+                         "usd": 0.0}]
+        eng = CopyEngine(x, _s(live_reconcile_seconds=0, live_adopt_hand_buys=False))
+        for _ in range(3):
+            await eng.step(sess)
+        return (await sess.execute(select(LivePosition))).scalars().one()
+
+    p = _db(body)
+    assert p.tokens_raw == "2000000" and p.cost_usd > 110.0
+    assert any(f.get("side") == "buy_hand" and f.get("sigs") == ["limitfill"] for f in p.fills)

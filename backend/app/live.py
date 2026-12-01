@@ -2445,7 +2445,11 @@ class CopyEngine:
         for p in rows:
             for f in p.fills or []:
                 known.update(s for s in [f.get("sig"), *(f.get("sigs") or [])] if s)
-        since = min(utc(p.opened_at) for m in extra for p in by_mint[m]) - timedelta(minutes=2)
+        # a bot position: buys from just before it opened. A manual one (the owner's own coin) may have earlier hand
+        # buys the adoption missed, as far back as adoption looks (2026-12-01: a Jupiter limit buy filled 8 minutes
+        # before the direct buy that opened the position, and this window never reached it)
+        since = min(utc(p.opened_at) - (timedelta(hours=self.s.live_adopt_lookback_hours) if p.leader_wallet == MANUAL
+                                        else timedelta(minutes=2)) for m in extra for p in by_mint[m])
         try:
             buys = await self.x.wallet_buys(set(extra), since)
             px = await self.x.sol_price()
