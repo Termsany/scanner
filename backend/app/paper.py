@@ -78,7 +78,7 @@ SELF_PRICED = ("snipe_all", "snipe_momentum", "grad_all", "grad_confirm", "curve
                "curve_30_70_sl", "snipe_fast_tp", "curve_fast19", "curve_fast34", "curve_93_fast",
                "curve_70_live", "curve_fast34_mom", "curve_fast34_mom2", "curve_70_organic",
                "curve_70_organic_slow", "curve_70_organic_grad", "curve_70_organic_v2",
-               "curve_70_organic_v2_late_sl", "curve_70_quiet", "curve_70_quiet_wide_sl",
+               "curve_70_organic_v2_late_sl", "curve_70_quiet", "curve_70_quiet_wide_sl", "curve_70_balanced",
                "curve_70_slow3", "curve_70_organic_2min", "curve_70_organic_be50",
                "curve_70_organic_safe", "curve_70_organic_dev4")
 
@@ -212,6 +212,8 @@ STRATEGIES: dict[str, Strategy] = {s.name: s for s in (
              "if known), sell at 99% sold, stop -25%", tp_pct=0.0, sl_pct=-25.0, max_hold_minutes=60),
     Strategy("curve_70_quiet_wide_sl", "Bonding curve: curve_70_quiet with a wider stop (-45%)", tp_pct=0.0,
              sl_pct=-45.0, max_hold_minutes=60),
+    Strategy("curve_70_balanced", "Bonding curve: 70% with balanced trading (under 5 SOL net in, sells 40%+ of the "
+             "SOL traded, 15+ buyers), sell at 99% sold, stop -25%", tp_pct=0.0, sl_pct=-25.0, max_hold_minutes=60),
     Strategy("curve_70_organic_2min", "Bonding curve: curve_70_organic, only coins that took 2-5 min to reach 70%",
              tp_pct=0.0, sl_pct=-25.0, max_hold_minutes=60),
     Strategy("curve_70_organic_safe", "Bonding curve: curve_70_organic, only when the launch snipers have sold out "
