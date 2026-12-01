@@ -1254,7 +1254,45 @@ def test_tokens_sent_in_without_a_purchase_stay_the_owners():
     ], x)
     p = pos[0]
     assert p.cost_usd == 30.0 and p.tokens_raw == "1000000"
-    assert x.buy_calls == 1                                        # looked up once, not on every check
+    assert x.buy_calls <= 2                                        # a few lookups, not one on every check
+
+
+def test_a_surplus_with_no_buy_found_is_looked_up_again_a_few_times_then_left():
+    from app.live import HAND_BUY_TRIES
+
+    x = WalletExec()
+    pos, x, _ = _run_wallet([
+        [_trade()],
+        lambda: x.hand_buy("M1", 500_000, 0.0, "airdrop"),        # no purchase found (or not readable yet)
+        *([[]] * (3 * HAND_BUY_TRIES)),
+    ], x)
+    assert pos[0].tokens_raw == "1000000"
+    assert x.buy_calls == HAND_BUY_TRIES                           # retried, but not forever
+
+
+def test_tx_deltas_books_what_a_jupiter_order_paid_for_tokens_it_delivered():
+    from app.live import SOL_MINT, _tx_deltas
+    me, vault = "Me111", "OrderVault1"
+
+    def bal(i, mint, owner, amount):
+        return {"accountIndex": i, "mint": mint, "owner": owner, "uiTokenAmount": {"amount": str(amount)}}
+
+    def fill(signer, programs):
+        keys = [signer, me, "Pool", *programs]
+        return {"blockTime": 1_700_000_000,
+                "transaction": {"message": {"accountKeys": [{"pubkey": k} for k in keys]}},
+                "meta": {"preBalances": [9, 5, 5] + [1] * len(programs), "postBalances": [8, 5, 5] + [1] * len(programs),
+                         "preTokenBalances": [bal(10, "M1", me, 0), bal(11, SOL_MINT, vault, 3_000_000_000),
+                                              bal(12, SOL_MINT, "Pool", 70_000_000_000), bal(13, "M1", "Pool", 9_000)],
+                         "postTokenBalances": [bal(10, "M1", me, 3_800), bal(11, SOL_MINT, vault, 1_500_000_000),
+                                               bal(12, SOL_MINT, "Pool", 71_490_000_000), bal(13, "M1", "Pool", 5_200)]}}
+
+    # 2026-12-01: a keeper filled a limit buy, 1.5 SOL out of the order's vault, none from the wallet
+    d = _tx_deltas(fill("Keeper1", ["JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"]), me)
+    assert d["tokens"] == {"M1": 3_800} and d["sol"] == 0 and abs(d["order_sol"] - 1.5) < 1e-9
+    # not through Jupiter, or signed by the owner itself: no order cost (a transfer in stays a transfer in)
+    assert _tx_deltas(fill("Keeper1", []), me)["order_sol"] == 0
+    assert _tx_deltas(fill(me, ["JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"]), me)["order_sol"] == 0
 
 
 def test_leader_turned_off_buys_nothing_but_its_positions_still_follow_its_sells():

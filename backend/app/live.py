@@ -37,6 +37,7 @@ log = logging.getLogger("live")
 
 SOL_MINT = "So11111111111111111111111111111111111111112"
 LAMPORTS = 1_000_000_000
+HAND_BUY_TRIES = 5      # lookups of a wallet surplus before it is left as a transfer in
 PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 PUMPSWAP_PROGRAM = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 PUMPPORTAL_TRADE = "https://pumpportal.fun/api/trade-local"
@@ -870,8 +871,10 @@ class JupiterExecutor:
         for sig, d in await self._wallet_history(mints, since):
             got = [m for m in mints if d["tokens"].get(m, 0) > 0]
             for m in got:
+                sol = max(-d["sol"], 0.0) + d.get("order_sol", 0.0)     # a Jupiter order fill: what the order paid
+                usd = max(-d["usd"], 0.0) + d.get("order_usd", 0.0)
                 out[m].append({"sig": sig, "at": d["at"], "tokens_raw": d["tokens"][m],
-                               "sol": max(-d["sol"], 0.0) / len(got), "usd": max(-d["usd"], 0.0) / len(got)})
+                               "sol": sol / len(got), "usd": usd / len(got)})
         return out
 
     async def _wallet_history(self, mints: set[str], since: datetime) -> list[tuple[str, dict[str, Any]]]:
@@ -1571,7 +1574,8 @@ class JupiterExecutor:
 
 def _tx_deltas(tx: dict[str, Any], owner: str) -> dict[str, Any]:
     """What one parsed transaction changed for `owner`: SOL (incl. wrapped SOL, net of the fee), stablecoin USD
-    and raw token amounts per mint."""
+    and raw token amounts per mint. `order_sol` / `order_usd`: what a Jupiter order paid for tokens it delivered to
+    `owner` (see _order_paid); 0 otherwise."""
     meta = tx.get("meta") or {}
     keys = [k["pubkey"] if isinstance(k, dict) else k for k in tx["transaction"]["message"]["accountKeys"]]
     sol = 0.0
@@ -1586,7 +1590,48 @@ def _tx_deltas(tx: dict[str, Any], owner: str) -> dict[str, Any]:
     sol += tokens.pop(SOL_MINT, 0) / LAMPORTS
     usd = sum(tokens.pop(m, 0) / 10 ** dec for m, dec in STABLES.items())
     at = datetime.fromtimestamp(tx["blockTime"], timezone.utc) if tx.get("blockTime") else _now()
-    return {"sol": sol, "usd": usd, "tokens": tokens, "at": at}
+    order_sol = order_usd = 0.0
+    if any(v > 0 for v in tokens.values()) and abs(sol) < 1e-6 and abs(usd) < 1e-6:
+        order_sol, order_usd = _order_paid(meta, keys, owner)
+    return {"sol": sol, "usd": usd, "tokens": tokens, "at": at, "order_sol": order_sol, "order_usd": order_usd}
+
+
+# Jupiter programs that fill an order the owner placed earlier: a keeper signs, and the SOL / stablecoins come out of
+# the order's own vault, not the owner's wallet (2026-12-01: a limit buy of 攀豹豹 delivered 3.8M tokens with 1.5 SOL
+# paid from the order and none from the wallet, so the bot took it for a transfer in and never tracked it)
+JUPITER_PROGRAMS = {
+    "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",    # aggregator v6 (what the keeper routes through)
+    "j1o2qRpjcyUwEvwtcfhEQefh773ZgjxcVRry7LDqg5X",    # limit order / trigger v2
+    "jupoNjAxXgZ4rjzxzPMP4oxduvQsQtZzyknqvzYNrNu",    # limit order v1
+    "DCA265Vj8a9CEuX1eb1LWRnDT7uK6q1xMipnNyatn23M",   # DCA / recurring
+}
+
+
+def _order_paid(meta: dict[str, Any], keys: list[str], owner: str) -> tuple[float, float]:
+    """(SOL, USD) an order paid in a transaction someone else signed that sent `owner` tokens through Jupiter: the
+    wrapped SOL and stablecoins that left one other wallet's accounts (the order vault). Nothing when the owner
+    signed it (its own swap shows in its own balances), when no Jupiter program ran, or when more than one wallet
+    paid (not one order of ours)."""
+    if not keys or keys[0] == owner or not JUPITER_PROGRAMS & set(keys):
+        return 0.0, 0.0
+    pre = {b.get("accountIndex"): b for b in meta.get("preTokenBalances") or []}
+    paid: dict[str, list[float]] = {}
+    for b in meta.get("postTokenBalances") or []:
+        mint, who = b.get("mint"), b.get("owner")
+        if who == owner or (mint != SOL_MINT and mint not in STABLES):
+            continue
+        before = int(((pre.get(b.get("accountIndex")) or {}).get("uiTokenAmount") or {}).get("amount") or 0)
+        drop = before - int(b["uiTokenAmount"]["amount"])
+        if drop > 0:
+            got = paid.setdefault(who, [0.0, 0.0])
+            if mint == SOL_MINT:
+                got[0] += drop / LAMPORTS
+            else:
+                got[1] += drop / 10 ** STABLES[mint]
+    if len(paid) != 1:
+        return 0.0, 0.0
+    sol, usd = next(iter(paid.values()))
+    return sol, usd
 
 
 # ---------------------------------------------------------------------------
@@ -1750,6 +1795,7 @@ class CopyEngine:
         self._short_seen: dict[str, int] = {}   # mint -> reconciles in a row where the wallet held less
         self._extra_seen: dict[str, int] = {}   # mint -> reconciles in a row where the wallet held more
         self._extra_done: dict[str, int] = {}   # mint -> surplus already looked up (don't re-read history for it)
+        self._extra_tries: dict[str, int] = {}  # mint -> lookups of a surplus that found no buy (retried a few times)
         self._priced = 0.0                  # monotonic time of the last take-capital price check
         self._fast_at = -1e9                # monotonic time of the last Jupiter price call for take-capital
         self._adopted = 0.0                 # monotonic time of the last look for the owner's own hand-bought tokens
@@ -2412,7 +2458,13 @@ class CopyEngine:
             hs = [h for h in buys.get(mint, []) if h["sig"] not in known and (h["sol"] > 1e-4 or h["usd"] > 0.01)]
             got = sum(h["tokens_raw"] for h in hs)
             if got <= 0:
+                # no buy found (yet: the transaction may not be readable at first); look again a few times, then
+                # leave the surplus as the owner's own (a transfer in)
+                self._extra_tries[mint] = self._extra_tries.get(mint, 0) + 1
+                if self._extra_tries[mint] < HAND_BUY_TRIES:
+                    self._extra_done.pop(mint, None)
                 continue
+            self._extra_tries.pop(mint, None)
             booked = min(surplus, got)
             k = booked / got
             sol_out = sum(h["sol"] for h in hs) * k
