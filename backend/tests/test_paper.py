@@ -732,3 +732,30 @@ def test_frt8_first_buys_open_both_copies():
         return True
 
     assert _db(body)
+
+
+def test_ethereum_trade_whose_price_stops_is_a_loss_when_the_market_is_gone(monkeypatch):
+    from app import eth_quotes
+
+    answers = {"0xgone": False, "0xunknown": None}
+
+    async def fake_market(token, usd=20.0):
+        return answers[token]
+    monkeypatch.setattr(eth_quotes, "has_market", fake_market)
+    s = _settings(paper_eth_quotes=True)
+    old = datetime.now(timezone.utc) - timedelta(minutes=s.paper_no_price_minutes + 5)
+
+    async def body(sess):
+        for addr in answers:
+            sess.add(PaperPosition(strategy="signal_eth", chain=Chain.ethereum, token_address=addr, symbol=addr,
+                                   status="open", size_usd=100.0, entry_time=old, entry_price=1.0, fill_price=1.015,
+                                   tp_pct=50.0, sl_pct=-25.0, max_hold_minutes=360, last_price=1.12,
+                                   last_priced_at=old, peak_pct=12.0, trough_pct=0.0))
+        await sess.commit()
+        await process_exits(sess, _prices({}), s)
+        await sess.commit()
+        return {p.token_address: p for p in (await sess.execute(select(PaperPosition))).scalars().all()}
+
+    rows = _db(body)
+    assert rows["0xgone"].exit_reason == "no_market" and rows["0xgone"].pnl_pct <= -100
+    assert rows["0xunknown"].exit_reason == "no_price" and rows["0xunknown"].pnl_pct > 0     # unknown: last price

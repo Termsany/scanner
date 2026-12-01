@@ -689,9 +689,21 @@ async def process_exits(session: AsyncSession, prices: PriceFetcher, s: Settings
             continue
         last = utc(p.last_priced_at) or entry_time
         if px is None and now - last >= timedelta(minutes=s.paper_no_price_minutes):
-            _close(p, p.last_price or p.entry_price, "no_price", now, s)
+            _close(p, *(await _lost_price(p, s)), now, s)
             closed += 1
     return closed
+
+
+async def _lost_price(p: PaperPosition, s: Settings) -> tuple[float, str]:
+    """Where a trade whose price stopped coming in is closed. On Ethereum KyberSwap is asked whether the coin still
+    trades: no route means the liquidity is gone and the stake with it (2026-11-30: "fuck" booked +12% at its last
+    price while the dry run's sale fetched $1 of $50 and the coin vanished). Otherwise, the last price seen."""
+    if p.chain == Chain.ethereum and s.paper_eth_quotes:
+        from app import eth_quotes
+
+        if await eth_quotes.has_market(p.token_address) is False:
+            return 0.0, "no_market"
+    return p.last_price or p.entry_price, "no_price"
 
 
 def _pending(p: PaperPosition) -> bool:

@@ -5,8 +5,8 @@ ETH_TRADER_MODE: off (default) | dry | live.
 Entries: a new scanner signal on Ethereum with score >= ETH_MIN_SCORE, not a honeypot, buy + sell tax under
 ETH_MAX_TAX_PCT, no open position in the coin, the account's open budget and 24 h loss limit respected, and a
 buy-and-sell-back quote (app/eth_quotes) losing at most ETH_MAX_ROUNDTRIP_PCT. Exits, checked every
-ETH_CHECK_SECONDS on a real sell quote: +ETH_TP_PCT, ETH_SL_PCT (two readings in a row unless far past), or after
-ETH_MAX_HOLD_MINUTES.
+ETH_CHECK_SECONDS on a real sell quote: +ETH_TP_PCT, ETH_SL_PCT (two readings in a row), or after ETH_MAX_HOLD_MINUTES;
+a crash quote is first checked against a small probe sale (a broken route is not a crash).
 
 Swaps go through KyberSwap's aggregator (no key). dry: the quote is the trade, nothing is signed. live: an EIP-1559
 transaction signed with ETH_PRIVATE_KEY, sent through ETH_SEND_URL (Flashbots Protect by default, so sandwich bots
@@ -37,6 +37,10 @@ NATIVE = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
 KYBER = "https://aggregator-api.kyberswap.com/ethereum/api/v1"
 MAX_UINT = 2 ** 256 - 1
 RECEIPT_WAIT_S = 180.0
+
+
+CRASH_PCT = -80.0       # a stop reading this deep is checked against a small probe sale first
+BROKEN_RATIO = 3.0      # ... and ignored if the probe gets over 3x as much per token
 
 
 class EthError(Exception):
@@ -280,10 +284,17 @@ class EthSignalTrader:
             if pct >= self.s.eth_tp_pct:
                 reason, far = "take_profit", pct >= self.s.eth_tp_pct * 1.5
             elif pct <= self.s.eth_sl_pct:
-                reason, far = "stop_loss", pct <= self.s.eth_sl_pct * 1.5
+                reason = "stop_loss"                      # never on one reading (two in a row)
             elif age >= timedelta(minutes=self.s.eth_max_hold_minutes):
                 reason, far = "max_hold", True
             if reason is None:
+                self._seen.pop(p.id, None)
+                continue
+            # 2026-11-30 one KyberSwap quote priced Fortnite2 ($332k liquidity, up on the day) at $0.17 for $50 of it,
+            # and the dry run sold: a crash quote is checked against a small probe sale before it can sell anything
+            if pct <= CRASH_PCT and await self._broken_route(p, q):
+                log.warning("eth: %s quote %.0f%% looks like a broken route (a small sell prices it far higher): "
+                            "not selling on it", p.symbol, pct)
                 self._seen.pop(p.id, None)
                 continue
             self._seen[p.id] = self._seen.get(p.id, 0) + 1
@@ -299,6 +310,20 @@ class EthSignalTrader:
                 await session.commit()
                 await self.notify(f"[eth] ❌ Sell ${p.symbol} failed: {str(exc)[:200]}\n{p.token_address}")
         return sold
+
+    async def _broken_route(self, p: LivePosition, q: dict[str, Any]) -> bool:
+        """True when selling a tenth of the tokens is quoted at over BROKEN_RATIO times the per-token value of the full
+        quote: the full-size route is broken, not the coin. False when the probe agrees, or can't be had."""
+        whole = int(p.tokens_raw or 0)
+        part = whole // 10
+        if part <= 0:
+            return False
+        probe = await self.chain.route(p.token_address, NATIVE, part)
+        if not probe:
+            return False
+        full_each = float(q.get("amountOutUsd") or 0) / whole
+        probe_each = float(probe.get("amountOutUsd") or 0) / part
+        return probe_each > BROKEN_RATIO * max(full_each, 1e-30)
 
     async def sell(self, session, p: LivePosition, q: dict[str, Any], reason: str) -> None:
         gas_usd = float(q.get("gasUsd") or 0)

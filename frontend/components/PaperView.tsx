@@ -28,6 +28,7 @@ const REASON: Record<string, string> = {
   leader_sold: "Wallet sold",
   no_price: "No price",
   no_fill: "Never filled",
+  no_market: "Market gone (no route)",
 };
 
 function money(v: number | null | undefined) {

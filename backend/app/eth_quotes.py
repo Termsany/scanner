@@ -69,3 +69,25 @@ async def roundtrip_loss_pct(token: str, usd: float) -> float | None:
             return None
     _cache[key] = (time.monotonic(), loss)
     return loss
+
+
+async def has_market(token: str, usd: float = 20.0) -> bool | None:
+    """Can `token` still be bought for ETH at all? True / False from KyberSwap (False: no route, e.g. the liquidity was
+    pulled), None when KyberSwap couldn't be asked (rate limit, network): unknown, not gone."""
+    async with _lock:
+        try:
+            async with httpx.AsyncClient(timeout=15, headers={"x-client-id": "alpha-scanner"}) as c:
+                for attempt in range(3):
+                    r = await c.get(KYBER, params={"tokenIn": NATIVE, "tokenOut": token,
+                                                   "amountIn": str(int(usd / 3000 * 1e18))})
+                    if r.status_code in (403, 429) or r.status_code >= 500:
+                        await asyncio.sleep(1.5 * (attempt + 1))
+                        continue
+                    if r.status_code != 200:
+                        return False                        # 4xx: KyberSwap found no route
+                    summary = ((r.json() or {}).get("data") or {}).get("routeSummary")
+                    return bool(summary and int(summary.get("amountOut") or 0) > 0)
+        except Exception as exc:
+            log.warning("eth market check %s: %s", token[:10], exc)
+    return None
+

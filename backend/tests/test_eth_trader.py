@@ -20,10 +20,12 @@ def S(**kw):
 
 
 class FakeChain:
-    """1 ETH = $2,000. Buying gives 1,000 tokens per $50; selling prices the tokens at `self.value` USD."""
+    """1 ETH = $2,000. Buying gives 1,000 tokens per $50; selling all 1,000 tokens fetches `self.value` USD (a part,
+    its share of that), or `self.full_value` for the whole lot when set (a broken full-size route)."""
 
     def __init__(self):
         self.value = 50.0
+        self.full_value = None
         self.routes = []
 
     async def eth_usd(self):
@@ -35,7 +37,10 @@ class FakeChain:
             usd = amount / 1e18 * 2000
             return {"amountIn": str(amount), "amountOut": str(int(usd * 20)), "amountInUsd": str(usd),
                     "gasUsd": "0.1"}
-        return {"amountIn": str(amount), "amountOut": "1", "amountOutUsd": str(self.value), "gasUsd": "0.1"}
+        usd = self.value * amount / 1000
+        if self.full_value is not None and amount >= 1000:
+            usd = self.full_value
+        return {"amountIn": str(amount), "amountOut": "1", "amountOutUsd": str(usd), "gasUsd": "0.1"}
 
 
 async def _setup(sess, trader, tokens):
@@ -124,12 +129,39 @@ def test_take_profit_and_stop_loss_on_sell_quotes(monkeypatch):
         tr = EthSignalTrader(S(), session_factory=lambda: _Ctx(sess), chain=chain2, notify=lambda t: asyncio.sleep(0))
         await _setup(sess, tr, [_tok("0xdrop")])
         await tr.entries(sess)
-        chain2.value = 20.0                             # -60%: far past the -25% stop, sold on the first reading
+        chain2.value = 20.0                             # -60%: past the -25% stop; a stop needs two readings
         await tr.exits(sess)
-        return (await sess.execute(select(LivePosition))).scalars().one()
+        first = (await sess.execute(select(LivePosition))).scalars().one().status
+        await tr.exits(sess)
+        return first, (await sess.execute(select(LivePosition))).scalars().one()
 
-    p = _db(body2)
+    first, p = _db(body2)
+    assert first == "open"
     assert p.status == "closed" and p.exit_reason == "stop_loss" and p.pnl_usd < -25
+
+
+def test_a_broken_full_size_quote_is_not_a_crash(monkeypatch):
+    async def fake_rt(token, usd):
+        return 1.0
+    monkeypatch.setattr(eth_quotes, "roundtrip_loss_pct", fake_rt)
+    chain = FakeChain()
+
+    async def body(sess):
+        tr = EthSignalTrader(S(), session_factory=lambda: _Ctx(sess), chain=chain, notify=lambda t: asyncio.sleep(0))
+        await _setup(sess, tr, [_tok("0xfort")])
+        await tr.entries(sess)
+        chain.full_value = 0.17                         # the full sale quoted at $0.17, a tenth still at ~$5: broken
+        for _ in range(3):
+            await tr.exits(sess)
+        held = (await sess.execute(select(LivePosition))).scalars().one().status
+        chain.full_value, chain.value = None, 0.5       # a real crash: the probe agrees -> sold on the second reading
+        await tr.exits(sess)
+        await tr.exits(sess)
+        return held, (await sess.execute(select(LivePosition))).scalars().one()
+
+    held, p = _db(body)
+    assert held == "open"
+    assert p.status == "closed" and p.exit_reason == "stop_loss" and p.pnl_usd < -45
 
 
 def test_live_transaction_is_signed_and_sent_through_flashbots():
