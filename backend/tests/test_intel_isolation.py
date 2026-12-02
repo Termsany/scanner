@@ -44,7 +44,8 @@ def test_intel_code_never_touches_executors_or_the_live_channel():
               "app.wallet_check", "app.accounts", "app.billing")
     import re
 
-    for p in list((APP / "intel").rglob("*.py")) + [APP / "api" / "research.py"]:
+    for p in list((APP / "intel").rglob("*.py")) + [APP / "api" / n for n in (
+            "research.py", "research_sm.py", "research_early.py", "research_alpha.py")]:
         mods = _imports(p)
         assert not [m for m in mods if m.startswith(banned)], p.name
         src = p.read_text(encoding="utf-8")

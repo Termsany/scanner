@@ -47,7 +47,23 @@ async def apply_retention(session: AsyncSession, settings: Any, now: datetime | 
             SignalEvent.signal_time <= PriceObservation.ts)))))
     out["price_points"] = r.rowcount or 0
     out.update(await sm_retention(session, settings, now))
+    out.update(await alpha_v2_retention(session, settings, now))
     return out
+
+
+async def alpha_v2_retention(session: AsyncSession, settings: Any, now: datetime) -> dict[str, int]:
+    """Alpha V2 evaluations older than INTEL_ALPHA_V2_RETENTION_DAYS go unless they belong to a signal episode or
+    to the outcome comparison population (those stay as long as signal events). Configs, signals, transitions,
+    phase transitions and regimes are small and kept (the audit trail)."""
+    from app.intel.alpha.models import Av2Evaluation
+
+    cut = now - timedelta(days=max(3, int(getattr(settings, "intel_alpha_v2_retention_days", 30))))
+    long_ = now - timedelta(days=max(settings.intel_retention_days, settings.intel_retention_signal_days))
+    r = await session.execute(delete(Av2Evaluation).where(
+        Av2Evaluation.as_of < cut, Av2Evaluation.signal_id.is_(None), Av2Evaluation.population_event_id.is_(None)))
+    n = r.rowcount or 0
+    r = await session.execute(delete(Av2Evaluation).where(Av2Evaluation.as_of < long_))
+    return {"av2_evaluations": n + (r.rowcount or 0)}
 
 
 async def sm_retention(session: AsyncSession, settings: Any, now: datetime) -> dict[str, int]:

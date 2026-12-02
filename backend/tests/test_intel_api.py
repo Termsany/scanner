@@ -26,7 +26,9 @@ PATHS = ("/api/research/health", "/api/research/coverage", "/api/research/baseli
          "/api/research/sm/copy-latency", "/api/research/sm/tokens", "/api/research/sm/validation",
          "/api/research/early/overview", "/api/research/early/tokens", "/api/research/early/manipulation",
          "/api/research/early/deployers", "/api/research/early/latency", "/api/research/early/ticks",
-         "/api/research/early/validation", "/api/research/early/db")
+         "/api/research/early/validation", "/api/research/early/db",
+         "/api/research/alpha/overview", "/api/research/alpha/evaluations", "/api/research/alpha/signals",
+         "/api/research/alpha/compare", "/api/research/alpha/calibration")
 
 
 def _env(monkeypatch):
@@ -99,6 +101,18 @@ def test_research_endpoints_need_an_admin_with_a_second_factor(monkeypatch):
             assert c.get("/api/research/early/latency?hours=0").status_code == 422
             assert c.get("/api/research/sm/wallets?page_size=100000").status_code == 422
             assert c.get("/api/research/sm/wallets/solana/not-an-address!").status_code in (404, 422)
+            av = c.get("/api/research/alpha/overview").json()
+            assert av["experimental"] is True and av["simulated"] is True and av["calibrated"] is False
+            assert av["live_execution"] is False and av["flags"]["intel_alpha_v2_enabled"] is False
+            cmp_ = c.get("/api/research/alpha/compare").json()
+            assert cmp_["readiness"]["descriptive_ready"] is False and cmp_["population"]["rows"] == 0
+            assert c.get("/api/research/alpha/calibration").json()["ready"] is False     # never invented
+            assert c.get("/api/research/alpha/evaluations?page_size=100000").status_code == 422
+            assert c.get("/api/research/alpha/evaluations?decision=BUY").status_code == 422
+            assert c.get("/api/research/alpha/evaluations/0").status_code == 422
+            assert c.get("/api/research/alpha/evaluations/999999").status_code == 404
+            assert c.get("/api/research/alpha/evaluations/999999/reproduce").status_code == 404
+            assert c.get("/api/research/alpha/tokens/solana/not-an-address!").status_code in (404, 422)
             base = c.get("/api/research/baseline").json()
             assert base["enough_data"] is False and "Not enough" in base["note"]     # never invented
     finally:

@@ -604,14 +604,18 @@ class Settings(BaseSettings):
     intel_database_url: str | None = None        # least-privilege research role (deploy/postgres/intel_role.sql)
     # Phase 8: Entry Timing + Alpha Scoring V2 (research, shadow only; never reaches live execution)
     intel_alpha_v2_enabled: bool = False
-    intel_alpha_v2_interval_seconds: int = 60
-    intel_alpha_v2_tokens_per_pass: int = 200
+    intel_alpha_v2_interval_seconds: int = 300   # one bounded pass; unchanged tokens are skipped (storage, CPU)
+    intel_alpha_v2_tokens_per_pass: int = 100
     intel_alpha_v2_lookback_minutes: int = 120   # candidates seen by V1 capture / early discovery this recently
     intel_alpha_v2_position_sol: float = 0.5     # research position size for execution feasibility
     intel_alpha_v2_position_usd: float = 100.0   # same, for EVM chains
     intel_alpha_v2_config: str = "av2-prior-1"   # experimental prior config id (app/intel/alpha/config.py)
-    intel_quotes_enabled: bool = False           # read-only Jupiter quotes for feasibility (keyless lite API)
-    intel_quotes_per_minute: int = 10            # shared research budget for those quotes
+    intel_alpha_v2_sample_rate: float = 0.25     # share of non-candidate decisions tracked as shadow outcome events
+    intel_alpha_v2_retention_days: int = 30      # evaluations not linked to a signal or an outcome event
+    # Reserved (not wired in Phase 8): the only quote client lives in the live trader, which the research worker
+    # must not import. Execution feasibility uses curve reserves / reported liquidity instead (estimates).
+    intel_quotes_enabled: bool = False
+    intel_quotes_per_minute: int = 10
 
     log_level: str = "INFO"
 
