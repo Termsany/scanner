@@ -415,3 +415,4 @@ class JobCheckpoint(Base):
 
 # Smart Money Intelligence V2 tables (intel_sm_*), Phase 3 and 4.
 from app.intel.sm import models as _sm_models  # noqa: E402,F401
+from app.intel.early import models as _ed_models  # noqa: E402,F401  (register intel_ed_* tables)

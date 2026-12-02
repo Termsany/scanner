@@ -31,6 +31,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from app import discovery_tap
 from app.config import Settings, get_settings
 from app.models import Chain, PaperPosition
 
@@ -309,6 +310,7 @@ class PaperGrad:
                         websockets.connect(hws, ping_interval=20, max_size=2 ** 22) as hl:
                     await pp.send(json.dumps({"method": "subscribeMigration"}))
                     log.info("grad (paper): connected (migrations: PumpPortal, prices: Helius)")
+                    discovery_tap.connected("pumpportal_migration")
                     backoff = 2.0
                     self._req: dict[int, tuple[str, str]] = {}     # request id -> (mint, side)
                     self._sub: dict[int, tuple[str, str]] = {}     # subscription id -> (mint, side)
@@ -319,6 +321,7 @@ class PaperGrad:
                 raise
             except Exception as exc:
                 log.warning("grad (paper): feed error %s; reconnecting in %.0fs", exc, backoff)
+                discovery_tap.disconnected("pumpportal_migration", str(exc))
                 for w in self.watch.values():
                     w.pending.clear()
                 self.watch = {m: w for m, w in self.watch.items() if w.held}
@@ -333,6 +336,7 @@ class PaperGrad:
             if not isinstance(msg, dict) or msg.get("txType") != "migrate" or msg.get("pool") not in (None, "pump-amm"):
                 continue
             mint, sig = str(msg.get("mint") or ""), str(msg.get("signature") or "")
+            discovery_tap.emit("pumpportal_migration", "migrate", msg=msg)       # research copy (no-op if off)
             if mint and sig and self.on_migration(mint, time.monotonic()):
                 asyncio.create_task(self._attach_pool(mint, sig, hl))
 
@@ -370,6 +374,8 @@ class PaperGrad:
                     res = await self._rpc(c, "getMultipleAccounts", [keys[i:i + 100], {"encoding": "base64"}])
                     accts += list(zip(keys[i:i + 100], (res or {}).get("value") or []))
                 pool = find_pool(accts, mint)
+                discovery_tap.emit("helius_migration_tx", "migration_tx", mint=mint, signature=sig,
+                                   slot=tx.get("slot"), block_time=tx.get("blockTime"), pool=pool)
         except Exception as exc:
             log.debug("grad (paper): pool lookup %s failed: %s", mint[:8], exc)
             return

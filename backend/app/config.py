@@ -566,6 +566,23 @@ class Settings(BaseSettings):
     intel_batch_rows: int = 250                  # rows per research transaction (short transactions)
     intel_yield_ms: float = 4.0                  # research CPU slice before yielding the event loop
     intel_pause_ms: float = 20.0                 # pause between research batches (scanner goes first)
+    # Early Discovery and Anti-Manipulation (Phase 5/6): research only, shadow, off by default
+    intel_discovery_enabled: bool = False        # install the read-only tap on the curve / graduation feeds
+    intel_early_enabled: bool = False            # run the early-discovery research engine
+    intel_discovery_tap_max: int = 20_000        # bounded tap queue (oldest dropped and counted as a gap)
+    intel_discovery_drain_max: int = 5_000       # items normalized per drain
+    intel_discovery_drain_seconds: float = 2.0
+    intel_early_interval_seconds: int = 30       # scoring / manipulation / lifecycle pass
+    intel_early_tokens_per_pass: int = 300
+    intel_early_first_buyers: int = 20           # first N observed buyers analysed
+    intel_early_first_window_s: int = 300        # ... within this long of the first trade
+    intel_early_signal_min_score: float = 65.0   # research signal threshold (shadow only)
+    intel_early_max_risk: float = 60.0           # research signals above this manipulation risk are rejected
+    intel_tick_max_per_minute: int = 3_000       # stored ticks per minute (the rest counted as a coverage gap)
+    intel_tick_retention_hours: int = 48         # raw ticks; older ones are downsampled to one-minute bars
+    intel_tick_bar_retention_days: int = 30
+    intel_discovery_rpc_sample_rate: float = 0.05   # share of new tokens whose creation block time is looked up
+    intel_discovery_rpc_per_minute: int = 20     # budget for those lookups (public RPC, shared budget)
     intel_offload: str = "process"               # process | thread | inline: where CPU-heavy research runs
     intel_offload_workers: int = 1               # research CPU processes (one core at most by default)
 

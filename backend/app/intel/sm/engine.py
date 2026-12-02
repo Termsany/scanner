@@ -76,6 +76,11 @@ async def ticks_for(session: AsyncSession, chain: str, tokens: list[str], start:
                 continue
             res = GECKO_RESOLUTION_S if iv else DEX_RESOLUTION_S
             out[tok].append(Tick(utc(ts), float(px), float(liq) if liq is not None else None, float(res)))
+    # Phase 5 high-resolution ticks (stream receipt time, ~1 s): make 1-20 s copy delays measurable where streamed
+    from app.intel.early.ticks import copy_ticks
+
+    for tok, v in (await copy_ticks(session, chain, tokens, start, end)).items():
+        out[tok].extend(v)
     for v in out.values():
         v.sort(key=lambda x: x.ts)
     return out

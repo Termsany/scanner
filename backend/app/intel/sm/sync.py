@@ -34,7 +34,7 @@ async def record_sol_price(session: AsyncSession, price: float | None, at: datet
     await insert_ignore(session, PriceObservation, [{
         "chain": "solana", "token_address": WSOL, "ts": at.replace(microsecond=0), "interval_s": 0,
         "price_usd": Decimal(str(price)), "present": True, "source": source}],
-        ["chain", "token_address", "ts", "interval_s", "source"])
+        ["chain", "token_address", "ts", "source"])          # = uq_intel_px
 
 
 async def sol_price_series(session: AsyncSession, start: datetime, end: datetime) -> list[tuple[datetime, Decimal]]:

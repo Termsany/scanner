@@ -1095,6 +1095,12 @@ async def _main(once: bool) -> None:
             from app.intel.db import research_sessionmaker
 
             research = research_sessionmaker(scanner.settings)   # own small pool; scanner connections untouched
+            from app import discovery_tap
+            from app.intel.early.engine import from_settings as early_engine
+
+            # research only: a bounded, read-only copy of the curve / graduation feeds (off unless enabled)
+            tap = discovery_tap.install(scanner.settings.intel_discovery_tap_max) \
+                if scanner.settings.intel_discovery_enabled else None
 
             await asyncio.gather(scanner.run_forever(), tracker.run_forever(),
                                  PerformanceTracker(scanner.gecko, scanner.settings).run_forever(),
@@ -1111,6 +1117,8 @@ async def _main(once: bool) -> None:
                                                 dexscreener_fetch(scanner.dex)).run_forever(),
                                  # research only (shadow); returns at once unless INTEL_SM_ENABLED
                                  sm_engine(scanner.settings, research, scanner.cache).run_forever(),
+                                 # research only (shadow); returns at once unless INTEL_EARLY_ENABLED
+                                 early_engine(scanner.settings, research, tap, scanner.cache).run_forever(),
                                  watch_loop(scanner.settings))
     finally:
         await tracker.close()
