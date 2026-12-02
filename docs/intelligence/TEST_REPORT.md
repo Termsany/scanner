@@ -1,5 +1,72 @@
 # Test report (Intelligence V2)
 
+## Phase 5 & 6 (Early Discovery + Anti-Manipulation): 2026-12-02
+
+| Run | Where | Result |
+|---|---|---|
+| Full backend suite | local, SQLite (Windows, Python 3.12.10) | **626 passed, 14 skipped** (PostgreSQL/Redis tests skip without a server) in 799 s |
+| Early discovery tests (`tests/test_early_discovery.py`) | local | **32 passed** |
+| PostgreSQL 16 + Redis 7 (`tests/test_intel_pg.py`, 14 tests) | GitHub Actions | **14 passed** (run 46934457221, 5d21cb4; all three CI jobs green) |
+| Frontend build (Early discovery tab) | local and CI | **passed** |
+
+CI run 46933981348 (254cc1e) failed one PostgreSQL test. `price_native` was NUMERIC(38,18), which keeps only about
+10 significant digits of a 1e-7 SOL price; SQLite stores text and showed nothing. The fix (5d21cb4) makes tick and
+bar prices NUMERIC(60,40).
+
+The Phase 5 work also found a Phase 3/4 bug: `record_sol_price` used an ON CONFLICT target that matched no unique
+constraint, so every SOL price insert failed. Fixed in 1f073ec; the test is `test_sol_price_points_are_stored_once`.
+
+Coverage of the brief's §22 list:
+
+| Area | Tests |
+|---|---|
+| Stream reconnects, restarts, overflow | `test_reconnects_restarts_overflow_and_tick_budget_become_gap_rows` |
+| Duplicates and out-of-order events | `test_duplicates_are_stored_once_and_out_of_order_items_keep_their_times` |
+| Finality | `test_confirmed_source_upgrades_provisional_events_of_the_same_transaction` |
+| Discovery latency | `test_latency_compares_sources_on_the_same_tokens_and_never_guesses_block_time` |
+| First buyers, point in time | `test_first_buyers_are_judged_with_wallet_state_at_launch`, `test_first_buyers_count_cluster_entities_developer_links_and_early_sells` |
+| Tick precision and missing SOL price | `test_curve_state_is_parsed_exactly_and_missing_sol_price_stays_null`, `test_pg_early_discovery_engine_and_exact_tick_units` |
+| Tick quality, bars, retention, 1–20 s copy delays | `test_stale_and_abnormal_ticks_are_flagged_not_used`, `test_bars_keep_ohlc_and_flow`, `test_tick_retention_downsamples_before_deleting`, `test_stream_ticks_make_short_copy_delays_measurable` |
+| Wash trading, and arbitrage / frequency false positives | `test_wash_trading_inside_a_cluster_is_flagged_and_organic_volume_is_lower`, `test_arbitrage_and_frequency_alone_are_not_wash_trading` |
+| Bundle suspicion, independent concentration | `test_bundle_needs_funding_links_and_timing_alone_is_low`, `test_concentration_is_cluster_adjusted` |
+| Deployer leakage, no-history fairness | `test_deployer_history_never_uses_outcomes_learned_later`, `test_new_deployer_is_not_penalised_for_no_history`, `test_outcomes_are_stamped_when_sirb_learns_them` |
+| Liquidity removal vs migration | `test_graduation_migration_is_not_a_liquidity_removal` |
+| Missing data | `test_scores_treat_missing_data_as_unknown_not_safe`, `test_momentum_respects_source_resolution_and_gaps`, `test_lifecycle_uses_only_present_evidence` |
+| Provider budgets | `test_block_time_lookups_respect_the_budget_and_breaker`, `test_redis_early_block_time_lookups_share_the_research_budget` |
+| Contention | `tests/test_intel_perf.py` (5), plus the PG pool-limit and short-batch tests; benchmark below |
+| Shadow isolation | `test_engine_pass_writes_shadow_rows_only` (no `signals` row), `test_v1_feeds_do_not_import_research_code`, `test_intel_isolation.py`, `test_flags_default_off` |
+| API authorization | `test_intel_api.py`: 8 new endpoints, 401 / 403 without 2FA / 200 with 2FA, no-store, strict query bounds |
+| Validation | `test_validation_reports_insufficient_instead_of_inventing_results`, `test_validation_loads_shadow_events_with_their_outcomes` |
+
+### Contention benchmark (synthetic; see PERFORMANCE_OPTIMIZATION.md)
+
+PostgreSQL in CI, median of 3 runs. Before = 3e2105d; after = process offload.
+
+| Metric | Before | After |
+|---|---|---|
+| Scanner p95 under research load | 88.8 ms | 46.4 ms |
+| Event-loop lag p99 | 108 ms | 13 ms |
+| Smart Money pass | 12.8 s | 4.8 s |
+
+Other figures: hand-over p95 43 µs; heap flat (25 → 26 KB).
+
+Early engine on local SQLite (200 tokens, 12,200 stream items), not a production measurement:
+
+* pass 15 s: ingest 4.0 s, evaluate 8.7 s;
+* event-loop lag p99 2.8 ms, max 158 ms after chunked normalization (356 ms before).
+
+Early engine on PostgreSQL CI (run 46934457221, same synthetic stream):
+
+* pass 3.7 s: ingest 1.2 s, evaluate 1.7 s; 200 tokens evaluated, no step errors;
+* scanner cycle p95 37 ms during the pass, with 0 scanner errors;
+* event-loop lag p99 31 ms, max 73 ms.
+
+This run's idle baseline was noisy (p95 71 ms, single run), so no degradation percentage is claimed for it.
+
+A second run of the before/after comparison (46934457221, median of 3): scanner p95 under load 44.8 → 20.2 ms,
+event-loop lag p99 110 → 11 ms, Smart Money pass 13.4 → 4.4 s. Runner noise between runs is large, but the
+direction is the same in both.
+
 ## Phase 3 & 4 (Smart Money V2) — 2026-12-02
 
 | Run | Where | Result |

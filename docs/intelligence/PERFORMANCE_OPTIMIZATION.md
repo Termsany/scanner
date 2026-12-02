@@ -45,6 +45,22 @@ Measured in CI run 46931603684 (`bench/intel_bench.py --only contention`, compar
 
 A "scanner cycle" is 8 reads, 1 write and about 3 ms of CPU, run on the same loop as research.
 
+A second CI run (46934457221, again median of 3) gave the same direction:
+
+| Metric | Before | After |
+|---|---|---|
+| Scanner p95 under load | 44.8 ms | 20.2 ms |
+| Lag p99 | 110 ms | 11 ms |
+| Smart Money pass | 13.4 s | 4.4 s |
+
+Absolute values vary between runner runs, so compare within a run.
+
+**Early engine** (same run, one pass over 12,200 synthetic stream items and 200 tokens):
+
+* the pass took 3.7 s;
+* scanner p95 was 37 ms during it, with no scanner errors;
+* event-loop lag p99 was 31 ms, max 73 ms.
+
 Other measurements:
 
 * **Hand-over** from the scanner cycle to capture: p50 24 µs, p95 43 µs. Target: under 1 ms. **Met.**
