@@ -508,6 +508,26 @@ class Settings(BaseSettings):
     assistant_memory_minutes: float = 30.0    # a chat's conversation is kept this long after its last question
     public_dashboard_url: str | None = None  # deep links in alerts, e.g. https://scanner.example.com
 
+    # --- Alpha Intelligence V2 (research only; docs/intelligence) ------------------------------------
+    # Everything here is OFF by default. Nothing in app/intel is read by the live trader, the paper engine or
+    # the V1 score: it records point-in-time snapshots, measures outcomes and runs simulations, nothing else.
+    intel_capture_enabled: bool = False          # snapshot every scanner candidate (rejected ones too)
+    intel_capture_timeout_seconds: float = 20.0  # a capture batch that takes longer is dropped (scanner unaffected)
+    intel_capture_max_per_cycle: int = 2_000     # candidates written per cycle at most
+    intel_research_min_score: int = 50           # evaluated candidates at/above this get a tracked research event
+    intel_negative_sample_rate: float = 0.05     # share of lower-scored candidates tracked too (recall estimates)
+    intel_research_cooldown_seconds: int = 3_600 # one research event per token per hour (duplicate suppression)
+    intel_outcomes_enabled: bool = False         # price follow-up of tracked events (DexScreener, budgeted)
+    intel_outcome_interval_seconds: float = 60.0
+    intel_outcome_max_tokens: int = 600          # tracked tokens priced per pass at most
+    intel_outcome_requests_per_minute: int = 60  # DexScreener budget for this loop (their limit is 300/min)
+    intel_shadow_enabled: bool = False           # experimental scores computed and stored, never acted on
+    intel_retention_days: int = 90               # candidate observations / feature snapshots / price points
+    intel_retention_signal_days: int = 365       # signal events, outcomes, backtests
+    intel_backtest_max_events: int = 200_000     # bound on a single backtest's input
+    intel_backtest_timeout_seconds: float = 300.0
+    intel_backtest_max_concurrent: int = 1
+
     log_level: str = "INFO"
 
     @field_validator("llm_base_url")
