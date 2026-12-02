@@ -346,14 +346,20 @@ class ConfirmIn(BaseModel):
 
 
 @router.post("/account/reveal-key")
-async def reveal_key(body: ConfirmIn, user: CurrentUser, request: Request, session: Session) -> dict[str, Any]:
+async def reveal_key(body: ConfirmIn, user: CurrentUser, request: Request, session: Session,
+                     response: Response) -> dict[str, Any]:
     """The wallet's private key, once, so the owner can import it in Phantom."""
     from app.accounts import decrypt_key
+    from app.users import withdraw_lock_left
+
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
 
     a = await _need_account(session, user)
     _confirm(user, body.password, request)
-    if user.totp_enabled:
-        _check_code(user, body.code, request)
+    _check_code(user, body.code, request)
+    if withdraw_lock_left(user) > 0:
+        raise HTTPException(423, "Key export is locked after a security reset")
     if a.key_revealed:
         raise HTTPException(409, "The key was already shown once")
     if a.key_source != "db" or not a.key_enc:
