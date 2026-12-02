@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
 
 from fastapi import Cookie, Depends, HTTPException, Request
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -208,11 +208,16 @@ async def new_reset_link(session: AsyncSession, user: User, by: str = "user") ->
 async def use_reset_token(session: AsyncSession, token: str) -> User | None:
     from app.models import PasswordReset
 
-    row = await session.get(PasswordReset, _token_hash(token or ""))
-    if row is None or row.used_at is not None or _as_utc(row.expires_at) < _now():
-        return None
-    row.used_at = _now()
-    return await session.get(User, row.user_id)
+    now = _now()
+    result = await session.execute(
+        update(PasswordReset)
+        .where(PasswordReset.token_hash == _token_hash(token or ""),
+               PasswordReset.used_at.is_(None), PasswordReset.expires_at >= now)
+        .values(used_at=now)
+        .returning(PasswordReset.user_id)
+    )
+    user_id = result.scalar_one_or_none()
+    return await session.get(User, user_id) if user_id is not None else None
 
 
 async def send_email(to: str, subject: str, html: str) -> bool:
