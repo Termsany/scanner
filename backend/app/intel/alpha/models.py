@@ -4,12 +4,14 @@ API. No trading code reads them."""
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Float, Index, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.intel.models import BigId
+from app.intel.early.models import Price
+from app.intel.models import BigId, Dec
 from app.models import Base, utcnow
 
 
@@ -64,8 +66,12 @@ class Av2Evaluation(Base):
     v1_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
     early_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     round_trip_cost_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
-    price_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
-    liquidity_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    price_usd: Mapped[Decimal | None] = mapped_column(Price(), nullable=True)        # chart price, NUMERIC(60,40)
+    liquidity_usd: Mapped[Decimal | None] = mapped_column(Dec(28, 8), nullable=True)
+    # the immutable point-in-time input snapshot the evaluation was computed from, and its hash: re-running
+    # evaluate() on `inputs` with the same config reproduces every stored output
+    inputs: Mapped[dict[str, Any]] = mapped_column(JSON)
+    inputs_hash: Mapped[str] = mapped_column(String(64))
     features: Mapped[dict[str, Any]] = mapped_column(JSON)
     components: Mapped[dict[str, Any]] = mapped_column(JSON)       # every dimension's full output
     gates: Mapped[dict[str, Any]] = mapped_column(JSON)
@@ -74,10 +80,12 @@ class Av2Evaluation(Base):
     explanation: Mapped[dict[str, Any]] = mapped_column(JSON)
     signal_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)          # intel_av2_signals.id
     population_event_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)  # intel_signal_events.id
+    sample_weight: Mapped[float | None] = mapped_column(Float, nullable=True)          # 1 / sampling rate if sampled
+    live_execution: Mapped[bool] = mapped_column(Boolean, default=False)                # always False (audited)
     computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
-class Av2Signal(Base):
+class Av2Episode(Base):
     """A research signal episode for one token. `status` is the current state; every change is an append-only
     Av2Transition. A terminal episode (EXPIRED / INVALIDATED) is never reopened: fresh evidence starts a new one."""
 
@@ -103,6 +111,8 @@ class Av2Signal(Base):
 
 
 class Av2Transition(Base):
+    """Append-only signal lifecycle history. A decision is never rewritten: every status change is a new row."""
+
     __tablename__ = "intel_av2_transitions"
     __table_args__ = (UniqueConstraint("transition_key", name="uq_intel_av2_tr_key"),
                       Index("ix_intel_av2_tr_signal", "signal_id", "at"))

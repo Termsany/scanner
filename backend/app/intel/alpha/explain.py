@@ -72,7 +72,7 @@ def explanation(*, ctx: Any, f: dict[str, Any], opp: dict[str, Any], sm: dict[st
     out = {
         "discovered_because": disc or ["not recorded"],
         "attractive_because": attractive, "weak_points": weak,
-        "smart_wallets": wallets, "smart_wallets_total": acc.get("qualified_buyers"),
+        "smart_wallets": wallets, "smart_wallets_total": f.get("sm_qualified_buyers"),
         "independent_entities": f.get("sm_independent_buyers"),
         "first_buyer_entities": (((ctx.early or {}).get("first_buyers") or {}).get("independent") or {}).get("entities"),
         "market_phase": {"phase": phase["phase"], "confidence": phase.get("confidence"),

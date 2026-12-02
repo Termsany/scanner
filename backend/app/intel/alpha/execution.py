@@ -2,8 +2,10 @@
 simulated on chain, and an estimate is never reported as a confirmed execution.
 
 Bases, best first:
-* `quote`            a read-only aggregator quote (Jupiter lite, keyless, INTEL_QUOTES_ENABLED, shared research
-                     budget), used only while younger than quote_max_age_s;
+* `quote`            a read-only executable quote supplied in the context (Ctx.quote), used only while younger than
+                     quote_max_age_s and never if stamped after as_of. The research worker does not fetch quotes
+                     yet: the only quote client lives in the live trader, which the worker must not import
+                     (docs/intelligence/ALPHA_SCORING_V2.md, "Execution feasibility");
 * `curve_reserves`   pump.fun bonding curve: price impact from the exact constant-product reserves the curve-state
                      stream reported (virtual SOL = curve_virtual_sol + real SOL reserve);
 * `reported_liquidity`  a pool's liquidity as DexScreener reports it, treated as a constant-product pool with half
@@ -22,6 +24,7 @@ import math
 from typing import Any
 
 from app.intel.alpha import EXECUTION_VERSION
+from app.intel.alpha.features import num
 
 
 def _r(x: float | None, n: int = 3) -> float | None:
@@ -45,20 +48,29 @@ def feasibility(f: dict[str, Any], cfg: dict[str, Any], *, chain: str, curve: di
     size_sol = float(xc["position_sol"]) if is_sol else None
     size_usd = (size_sol * sol_usd if size_sol is not None and sol_usd else None) if is_sol \
         else float(xc["position_usd"])
-    liq = f.get("liquidity_usd")
-    on_curve = bool(curve) or f.get("curve_status") in ("bonding_curve", "curve")
+    liq = num(f.get("liquidity_usd"))
+    sol_usd = num(sol_usd)
+    if sol_usd is not None and sol_usd <= 0:
+        sol_usd = None
+    on_curve = bool(curve) or f.get("curve_status") == "bonding"     # app.intel.features.curve_status values
     basis, impact, venue = None, None, None
     q_age = None
-    if quote and quote.get("at") is not None:
+    if quote and num(quote.get("at")) is not None:
         q_age = as_of_ts - float(quote["at"])
-    if quote and q_age is not None and q_age <= float(xc["quote_max_age_s"]) and quote.get("price_impact_pct") is not None:
-        basis, impact = "quote", float(quote["price_impact_pct"])
+        if q_age < 0:                      # a quote from after as_of is not visible at as_of
+            reasons.append("quote time after as_of (ignored)")
+            q_age = None
+    q_impact = num((quote or {}).get("price_impact_pct"))
+    if quote and q_age is not None and q_age <= float(xc["quote_max_age_s"]) and q_impact is not None \
+            and q_impact >= 0:
+        basis, impact = "quote", q_impact
         venue = "solana_curve" if on_curve else ("solana_amm" if is_sol else "evm_amm")
-    elif curve and curve.get("real_sol_lamports") is not None and is_sol:
+    elif curve and num(curve.get("real_sol_lamports")) is not None and float(curve["real_sol_lamports"]) >= 0 \
+            and is_sol:
         vsol = float(xc["curve_virtual_sol"]) + float(curve["real_sol_lamports"]) / 1e9
         basis, impact, venue = "curve_reserves", impact_cp(size_sol or 0.0, vsol), "solana_curve"
-    elif liq:
-        reserve_usd = float(liq) / 2
+    elif liq is not None and liq > 0:
+        reserve_usd = liq / 2
         if size_usd is None:
             missing.append("SOL/USD price for sizing")
         else:
@@ -76,16 +88,16 @@ def feasibility(f: dict[str, Any], cfg: dict[str, Any], *, chain: str, curve: di
         net_fee_pct = (float(nf["solana_sol"]) + float(nf["solana_priority_sol"])) / size_sol * 100
     elif not is_sol and size_usd:
         net_fee_pct = float(nf.get(f"{chain}_usd", 1.0)) / size_usd * 100
-    bt, st = security.get("buy_tax"), security.get("sell_tax")
+    bt, st = num(security.get("buy_tax")), num(security.get("sell_tax"))
     taxes_known = bt is not None and st is not None
-    tax_pct = (float(bt or 0) + float(st or 0)) if taxes_known else (0.0 if is_sol else None)
+    tax_pct = (bt + st) if taxes_known else (0.0 if is_sol else None)
     if not taxes_known and not is_sol:
         missing.append("token taxes")
     if is_sol and not taxes_known:
         reasons.append("taxes assumed 0 (SPL tokens without transfer fees); unverified")
     delay = float(xc["entry_delay_s"].get(chain, 3.0))
-    vol = f.get("vol_15m_pct")
-    delay_slip = None if vol is None else vol * math.sqrt(delay / 900)
+    vol = num(f.get("vol_15m_pct"))
+    delay_slip = None if vol is None or vol < 0 else vol * math.sqrt(delay / 900)
     if delay_slip is None:
         missing.append("volatility for entry-delay slippage")
 
@@ -94,7 +106,7 @@ def feasibility(f: dict[str, Any], cfg: dict[str, Any], *, chain: str, curve: di
                    ("transfer_pausable", "transfers can be paused")):
         if security.get(k) is True:
             exit_blocked.append(why)
-    if st is not None and float(st) >= 50:
+    if st is not None and st >= 50:
         exit_blocked.append(f"sell tax {st}%")
     sec_known = security.get("known", False)
 
@@ -102,16 +114,17 @@ def feasibility(f: dict[str, Any], cfg: dict[str, Any], *, chain: str, curve: di
     if impact is not None and fee_pct is not None and net_fee_pct is not None and tax_pct is not None:
         rt = 2 * impact + 2 * fee_pct + 2 * net_fee_pct + tax_pct + (delay_slip or 0.0)
     breakeven = None if rt is None or rt >= 100 else rt / (100 - rt) * 100
-    deteriorating = (f.get("liq_change_15m_pct") is not None and f["liq_change_15m_pct"] <= -20)
+    lch = num(f.get("liq_change_15m_pct"))
+    deteriorating = lch is not None and lch <= -20
 
     if exit_blocked:
         status = "INFEASIBLE"
         reasons += [f"exit blocked: {x}" for x in exit_blocked]
     elif basis is None:
         status = "UNKNOWN"
-    elif liq is not None and float(liq) < float(xc["min_liquidity_usd"]) and basis != "curve_reserves":
+    elif liq is not None and liq < float(xc["min_liquidity_usd"]) and basis != "curve_reserves":
         status = "INFEASIBLE"
-        reasons.append(f"liquidity ${float(liq):,.0f} below ${float(xc['min_liquidity_usd']):,.0f}")
+        reasons.append(f"liquidity ${liq:,.0f} below ${float(xc['min_liquidity_usd']):,.0f}")
     elif impact is not None and impact > float(xc["max_impact_pct"]):
         status = "INFEASIBLE"
         reasons.append(f"price impact {impact:.2f}% above {xc['max_impact_pct']}%")

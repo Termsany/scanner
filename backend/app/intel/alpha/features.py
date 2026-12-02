@@ -5,6 +5,11 @@ as_of). Prices in `price_path` are chart prices (DexScreener snapshots, price ob
 they describe the market, they are never treated as an executable price (see execution.py).
 
 A feature that cannot be computed is None, and the reason is listed in `missing`; nothing is filled in.
+
+Defensive point-in-time guard (independent of the loader): `build` drops every observation stamped after `as_of`,
+every non-finite or non-positive price, and duplicate observations (same timestamp and source), and records how
+many it dropped in `f["dropped"]`. A context timestamp after `as_of` (a creation, discovery or score time from the
+future) is rejected as invalid input, never clamped to "age 0".
 """
 
 from __future__ import annotations
@@ -49,14 +54,45 @@ class Ctx:
     coverage: float | None = None                 # share of the last 15 minutes the streams covered
 
 
+def num(v: Any) -> float | None:
+    """A finite float, or None. Rejects NaN, +-Infinity, booleans and anything that is not a number."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        x = float(v)
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+    return x if math.isfinite(x) else None
+
+
 def _age(as_of: datetime, t: datetime | None) -> float | None:
-    return None if t is None else max(0.0, (as_of - t).total_seconds())
+    """Seconds from t to as_of. None when t is unknown or lies after as_of (future information is never used)."""
+    if t is None:
+        return None
+    d = (as_of - t).total_seconds()
+    return None if d < 0 else d
 
 
 def _ret(a: float | None, b: float | None) -> float | None:
-    if a is None or b is None or a <= 0:
+    a, b = num(a), num(b)
+    if a is None or b is None or a <= 0 or b < 0:
         return None
     return round((b / a - 1) * 100, 4)
+
+
+def clean_path(path: list[tuple[datetime, Any, str]], as_of: datetime) -> tuple[list[tuple[datetime, float, str]], int]:
+    """Point-in-time, finite, positive, de-duplicated, time-ordered price path. Returns (path, n_dropped)."""
+    out: dict[tuple[datetime, str], float] = {}
+    dropped = 0
+    for ts, p, src in path:
+        x = num(p)
+        if ts is None or ts > as_of or x is None or x <= 0:
+            dropped += 1
+            continue
+        if (ts, src) in out:
+            dropped += 1
+        out[(ts, src)] = x
+    return sorted(((ts, x, src) for (ts, src), x in out.items()), key=lambda r: (r[0], r[2])), dropped
 
 
 def price_at(path: list[tuple[datetime, float, str]], t: datetime, *, max_gap_s: float | None = None) -> float | None:
@@ -95,9 +131,11 @@ def _w(early: dict[str, Any] | None, w: str, *keys: str) -> Any:
     return cur
 
 
-def realized_vol_pct(path: list[tuple[datetime, float, str]], since: datetime) -> tuple[float | None, int]:
-    """Std-dev of log returns between consecutive points since `since`, scaled to a per-15-minute move (%)."""
-    pts = [(ts, p) for ts, p, _ in path if ts >= since and p > 0]
+def realized_vol_pct(path: list[tuple[datetime, float, str]], since: datetime, until: datetime
+                     ) -> tuple[float | None, int]:
+    """Std-dev of log returns between consecutive points in [since, until], scaled to a per-15-minute move (%).
+    `until` is the evaluation time: points after it are never read."""
+    pts = sorted((ts, p) for ts, p, _ in path if since <= ts <= until and p > 0)
     if len(pts) < 4:
         return None, len(pts)
     rs, dts = [], []
@@ -120,14 +158,27 @@ def build(ctx: Ctx) -> dict[str, Any]:
     t = ctx.as_of
     snap = (ctx.snapshot or {}).get("features") or {}
     missing: dict[str, str] = {}
+    invalid: list[str] = []
     f: dict[str, Any] = {"version": FEATURE_VERSION, "as_of": t.isoformat()}
 
     def put(name: str, value: Any, why: str = "not available") -> None:
-        if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
-            value = None
+        if value is not None and not isinstance(value, str):
+            x = num(value)
+            if x is None:
+                invalid.append(name)
+                why = "invalid value (NaN, Infinity or not a number)"
+            value = None if x is None else (int(x) if isinstance(value, int) and not isinstance(value, bool) else x)
         f[name] = value
         if value is None:
             missing[name] = why
+
+    for name, ts in (("created_at", ctx.created_at), ("pool_created_at", ctx.pool_created_at),
+                     ("first_trade_at", ctx.first_trade_at), ("discovered_at", ctx.discovered_at),
+                     ("first_smart_entry_at", ctx.first_smart_entry_at), ("snapshot_at", ctx.snapshot_at),
+                     ("security_at", ctx.security_at), ("early_at", ctx.early_at), ("sm_at", ctx.sm_at),
+                     ("last_tick_at", ctx.last_tick_at)):
+        if ts is not None and ts > t:
+            invalid.append(f"{name} after as_of")
 
     created = ctx.created_at or ctx.pool_created_at
     put("age_s", _age(t, created), "creation time unknown")
@@ -136,7 +187,7 @@ def build(ctx: Ctx) -> dict[str, Any]:
     put("since_discovery_s", _age(t, ctx.discovered_at), "discovery time unknown")
     put("since_smart_entry_s", _age(t, ctx.first_smart_entry_at), "no qualified smart-wallet entry")
 
-    path = sorted(ctx.price_path, key=lambda x: x[0])
+    path, dropped_px = clean_path(ctx.price_path, t)
     p_now = price_at(path, t, max_gap_s=900)
     put("price_now_usd", p_now, "no chart price within 15 minutes")
     last_pt = max((ts for ts, _, _ in path if ts <= t), default=None)
@@ -148,25 +199,28 @@ def build(ctx: Ctx) -> dict[str, Any]:
     for name, sec in (("ret_5m_pct", 300), ("ret_15m_pct", 900), ("ret_1h_pct", 3600)):
         put(name, _ret(price_at(path, t - timedelta(seconds=sec), max_gap_s=sec), p_now),
             f"no chart price {sec // 60} minutes earlier")
-    if f.get("ret_5m_pct") is None and snap.get("price_change_m5") is not None:
-        f["ret_5m_pct"] = float(snap["price_change_m5"])
+    if f.get("ret_5m_pct") is None and num(snap.get("price_change_m5")) is not None:
+        f["ret_5m_pct"] = num(snap["price_change_m5"])
         f["ret_5m_source"] = "dexscreener_change"
         missing.pop("ret_5m_pct", None)
-    if f.get("ret_1h_pct") is None and snap.get("price_change_h1") is not None:
-        f["ret_1h_pct"] = float(snap["price_change_h1"])
+    if f.get("ret_1h_pct") is None and num(snap.get("price_change_h1")) is not None:
+        f["ret_1h_pct"] = num(snap["price_change_h1"])
         f["ret_1h_source"] = "dexscreener_change"
         missing.pop("ret_1h_pct", None)
     hi = max((p for ts, p, _ in path if t - timedelta(hours=1) <= ts <= t), default=None)
     put("high_1h_usd", hi, "no chart prices in the last hour")
     put("drawdown_from_high_pct", _ret(hi, p_now) if hi else None, "no recent high")
-    vol, n_pts = realized_vol_pct(path, t - timedelta(hours=1))
+    vol, n_pts = realized_vol_pct(path, t - timedelta(hours=1), t)
     put("vol_15m_pct", vol, f"too few price points ({n_pts}) for volatility")
     f["n_price_points_1h"] = n_pts
 
-    liq = sorted(ctx.liq_path, key=lambda x: x[0])
-    l_now = next((v for ts, v in reversed(liq) if ts <= t and (t - ts).total_seconds() <= 900), None)
-    if l_now is None and snap.get("liquidity_usd") is not None:
-        l_now = float(snap["liquidity_usd"])
+    liq_in = [(ts, num(v)) for ts, v in ctx.liq_path]
+    liq = sorted(((ts, v) for ts, v in liq_in if ts is not None and ts <= t and v is not None and v >= 0),
+                 key=lambda x: x[0])
+    dropped_liq = len(liq_in) - len(liq)
+    l_now = next((v for ts, v in reversed(liq) if (t - ts).total_seconds() <= 900), None)
+    if l_now is None and num(snap.get("liquidity_usd")) is not None:
+        l_now = num(snap["liquidity_usd"])
     put("liquidity_usd", l_now, "no liquidity reading")
     l_disc = next((v for ts, v in liq if ctx.discovered_at and ts >= ctx.discovered_at and ts <= t), None)
     put("liq_change_since_discovery_pct", _ret(l_disc, l_now), "no liquidity at discovery")
@@ -183,13 +237,15 @@ def build(ctx: Ctx) -> dict[str, Any]:
     put("persistence_5m", _w(ctx.early, "300", "persistence", "positive_share"), "no curve state stream")
     put("volume_accel_5m", _w(ctx.early, "300", "volume", "acceleration"), "no trade stream")
     sp = _w(ctx.early, "300", "sell_pressure", "sell_to_buy")
-    if sp is None and snap.get("buys_h1") and snap.get("sells_h1") is not None:
-        sp = round(float(snap["sells_h1"]) / max(1.0, float(snap["buys_h1"])), 4)
+    b_h1, s_h1 = num(snap.get("buys_h1")), num(snap.get("sells_h1"))
+    if sp is None and b_h1 and s_h1 is not None and b_h1 > 0 and s_h1 >= 0:
+        sp = round(s_h1 / max(1.0, b_h1), 4)
         f["sell_pressure_source"] = "dexscreener_h1_counts"
     put("sell_pressure", sp, "no buy / sell counts")
     va = f.get("volume_accel_5m")
-    if va is None and snap.get("volume_m5") is not None and snap.get("volume_h1"):
-        va = round(float(snap["volume_m5"]) * 12 / max(1e-9, float(snap["volume_h1"])), 4)
+    v_m5, v_h1 = num(snap.get("volume_m5")), num(snap.get("volume_h1"))
+    if va is None and v_m5 is not None and v_m5 >= 0 and v_h1 is not None and v_h1 > 0:
+        va = round(v_m5 * 12 / v_h1, 4)
         f["volume_accel_source"] = "dexscreener_m5_vs_h1"
         missing.pop("volume_accel_5m", None)
         f["volume_accel_5m"] = va
@@ -197,8 +253,9 @@ def build(ctx: Ctx) -> dict[str, Any]:
 
     risk_summary = ((ctx.early or {}).get("risk") or {}).get("summary") or {}
     vol_s = risk_summary.get("volume") or {}
-    gross, organic = vol_s.get("gross_lamports"), vol_s.get("organic_estimate_lamports")
-    put("organic_share", round(organic / gross, 4) if gross and organic is not None else None,
+    gross, organic = num(vol_s.get("gross_lamports")), num(vol_s.get("organic_estimate_lamports"))
+    put("organic_share", round(min(1.0, max(0.0, organic / gross)), 4) if gross and gross > 0 and organic is not None
+        else None,
         "no organic volume estimate (needs the trade stream)")
 
     acc = (ctx.sm or {}).get("accumulation") or {}
@@ -224,10 +281,13 @@ def build(ctx: Ctx) -> dict[str, Any]:
     put("tick_age_s", _age(t, ctx.last_tick_at), "no ticks")
     f["resolution"] = "tick" if f.get("tick_age_s") is not None and f["tick_age_s"] <= 120 else \
         "snapshot" if f.get("snapshot_age_s") is not None else "none"
-    f["coverage"] = ctx.coverage
-    f["v1_score"] = (ctx.snapshot or {}).get("score_total")
+    cov = num(ctx.coverage)
+    f["coverage"] = None if cov is None else min(1.0, max(0.0, cov))
+    f["v1_score"] = num((ctx.snapshot or {}).get("score_total"))
     f["v1_hard_fail"] = (ctx.snapshot or {}).get("score_hard_fail")
     f["dex_id"] = snap.get("dex_id")
     f["curve_status"] = snap.get("curve_status")
     f["missing"] = missing
+    f["invalid"] = sorted(set(invalid))
+    f["dropped"] = {"price_points": dropped_px, "liquidity_points": dropped_liq}
     return f

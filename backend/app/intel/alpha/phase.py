@@ -33,7 +33,9 @@ def _inactive(f, x):
     age = f.get("price_age_s")
     rate = f.get("trade_rate_per_s")
     ok = age is not None and age > 1800 and (rate is None or rate == 0)
-    return ok, 1.0, [f"last chart price {age:.0f}s ago" if age is not None else "", "no trades in 5 min"]
+    # without a trade stream a silent chart may be a data gap, not inactivity: lower strength
+    return ok, 1.0 if rate == 0 else 0.5, [f"last chart price {age:.0f}s ago" if age is not None else "",
+                                            "no trades in 5 min" if rate == 0 else "no trade stream (data gap?)"]
 
 
 def _liq_det(f, x):

@@ -6,14 +6,26 @@ confidence is NOT the probability of profit.
 
 from __future__ import annotations
 
+import math
 import statistics
 from typing import Any
 
 from app.intel.alpha import CONFIDENCE_VERSION, OPPORTUNITY_VERSION, RISK_VERSION
+from app.intel.alpha.features import num
 
 
 def _clip(x: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    if not math.isfinite(x):
+        raise ValueError("non-finite score component")
     return max(lo, min(hi, x))
+
+
+def liquidity_level(liq: float | None) -> float | None:
+    """0-100 on a log scale: $1k = 20, $10k = 40, $100k = 60, $1m = 80, $10m = 100."""
+    x = num(liq)
+    if x is None:
+        return None
+    return _clip((math.log10(max(1.0, x)) - 2.0) * 20.0)
 
 
 def _r(x: float | None, n: int = 1) -> float | None:
@@ -42,8 +54,8 @@ def opportunity(f: dict[str, Any], cfg: dict[str, Any], *, fresh: dict[str, Any]
     oc = cfg["opportunity"]
     c: dict[str, float | None] = {k: None for k in oc["weights"]}
     notes: list[str] = []
-    c["early_discovery"] = f.get("early_score")
-    c["smart_money"] = f.get("sm_v2_score")
+    c["early_discovery"] = None if num(f.get("early_score")) is None else _clip(num(f.get("early_score")))
+    c["smart_money"] = None if num(f.get("sm_v2_score")) is None else _clip(num(f.get("sm_v2_score")))
     ind, smb, ng = f.get("sm_independent_buyers"), f.get("sm_persistence_buckets"), f.get("independent_net_groups_5m")
     acc = []
     if ind is not None:
@@ -77,9 +89,9 @@ def opportunity(f: dict[str, Any], cfg: dict[str, Any], *, fresh: dict[str, Any]
     elif va is not None:
         notes.append("volume acceleration ignored: volume not shown to be organic")
     c["momentum_quality"] = statistics.fmean(mq) if mq else None
-    rep = f.get("deployer_reputation")
-    c["deployer"] = rep     # None when there is no history: no history is not bad history
-    c["freshness"] = fresh.get("score")
+    rep = num(f.get("deployer_reputation"))
+    c["deployer"] = None if rep is None else _clip(rep)    # None when there is no history: not bad history
+    c["freshness"] = num(fresh.get("score"))
     _ = ub
     w = oc["weights"]
     share = float(oc["group_others_share"])
@@ -92,10 +104,11 @@ def opportunity(f: dict[str, Any], cfg: dict[str, Any], *, fresh: dict[str, Any]
         used |= set(members)
         if not known:
             continue
-        top = max(v for _, v in known)
-        others = [v for _, v in known if v != top] or []
-        val = top if not others else (1 - share) * top + share * statistics.fmean(others)
-        val = min(val, top)
+        ranked = sorted((v for _, v in known), reverse=True)
+        top, others = ranked[0], ranked[1:]
+        # the strongest member counts fully and the overlapping ones only at `share`; the group never scores
+        # above its strongest member, so three views of the same wallets cannot add up
+        val = top if not others else min(top, (1 - share) * top + share * statistics.fmean(others))
         parts.append((val, wsum))
         group_detail[g] = {"members": dict(known), "combined": _r(val), "weight": round(wsum, 3)}
     for k, v in c.items():
@@ -104,24 +117,26 @@ def opportunity(f: dict[str, Any], cfg: dict[str, Any], *, fresh: dict[str, Any]
         parts.append((float(v), float(w[k])))
     wk = sum(wt for _, wt in parts)
     score = sum(v * wt for v, wt in parts) / wk if wk else None
-    coverage = sum(w[k] for k, v in c.items() if v is not None) / sum(w.values())
+    total_w = sum(w.values())
+    coverage = sum(w[k] for k, v in c.items() if v is not None) / total_w if total_w > 0 else 0.0
     return {"score": _r(score), "coverage": round(coverage, 3), "components": {k: _r(v) for k, v in c.items()},
             "groups": group_detail, "weights": w, "notes": notes, "version": OPPORTUNITY_VERSION,
             "calibrated": False}
 
 
 def smart_money(f: dict[str, Any], sm: dict[str, Any] | None) -> dict[str, Any]:
-    if not sm or sm.get("v2_score") is None:
-        return {"score": None, "reason": "no Smart Money V2 score", "version": (sm or {}).get("version")}
-    acc = sm.get("accumulation") or {}
-    return {"score": _r(float(sm["v2_score"])), "components": sm.get("components"),
-            "qualified_buyers": acc.get("qualified_buyers"), "independent_buyers": acc.get("independent_buyers"),
-            "net_flow_usd": acc.get("net_flow_usd"), "version": sm.get("version"), "calibrated": False}
+    """The Smart Money V2 dimension, read from the point-in-time features (already sanitised: no NaN / Infinity)."""
+    score = num(f.get("sm_v2_score"))
+    if score is None:
+        why = "no Smart Money V2 score" if not sm or sm.get("v2_score") is None else "invalid Smart Money V2 score"
+        return {"score": None, "reason": why, "version": (sm or {}).get("version")}
+    return {"score": _r(_clip(score)), "components": (sm or {}).get("components"),
+            "qualified_buyers": f.get("sm_qualified_buyers"), "independent_buyers": f.get("sm_independent_buyers"),
+            "net_flow_usd": f.get("sm_net_flow_usd"), "version": (sm or {}).get("version"), "calibrated": False}
 
 
 def liquidity_execution(f: dict[str, Any], ex: dict[str, Any]) -> dict[str, Any]:
-    liq = f.get("liquidity_usd")
-    lvl = None if liq is None else _clip((len(str(int(max(1.0, liq)))) - 3) * 20)     # $1k=20 ... $10m=100
+    lvl = liquidity_level(f.get("liquidity_usd"))
     trend = None if f.get("liq_change_15m_pct") is None else _clip(50 + f["liq_change_15m_pct"] * 2)
     parts = [(v, wt) for v, wt in ((ex.get("score"), 0.6), (lvl, 0.25), (trend, 0.15)) if v is not None]
     score = sum(v * wt for v, wt in parts) / sum(wt for _, wt in parts) if parts else None
@@ -142,6 +157,7 @@ def security_view(snapshot: dict[str, Any] | None, chain: str) -> dict[str, Any]
     providers = feats.get("security_providers")
     out = {k: feats.get(k) for k in SEC_KEYS}
     out["providers"] = providers
+    # known = a provider answered. Missing individual fields stay None (unknown), never False (safe).
     out["known"] = bool(providers) and providers != "none"
     out["hard_fail"] = (snapshot or {}).get("score_hard_fail")
     out["n_danger_risks"] = feats.get("n_danger_risks")
@@ -180,24 +196,25 @@ def risk(f: dict[str, Any], cfg: dict[str, Any], *, sec: dict[str, Any], early: 
             why.append("freeze authority active")
         if sec.get("hidden_owner") is True or sec.get("transfer_pausable") is True:
             s = max(s, 60.0)
-        if sec.get("n_danger_risks"):
-            s = max(s, min(85.0, 40.0 + 15.0 * float(sec["n_danger_risks"])))
+        ndr = num(sec.get("n_danger_risks"))
+        if ndr:
+            s = max(s, min(85.0, 40.0 + 15.0 * ndr))
         d["authorities_and_flags"] = s
-        bt, st = sec.get("buy_tax"), sec.get("sell_tax")
+        bt, st = num(sec.get("buy_tax")), num(sec.get("sell_tax"))
         d["taxes"] = None if bt is None and st is None else \
-            _clip(max(float(bt or 0) / float(rc["max_buy_tax_pct"]), float(st or 0) / float(rc["max_sell_tax_pct"])) * 60)
-        top10 = sec.get("top10_holders_pct")
-        d["holder_concentration"] = None if top10 is None else _clip(float(top10) / float(rc["top10_high_pct"]) * 60)
+            _clip(max((bt or 0) / float(rc["max_buy_tax_pct"]), (st or 0) / float(rc["max_sell_tax_pct"])) * 60)
+        top10 = num(sec.get("top10_holders_pct"))
+        d["holder_concentration"] = None if top10 is None else _clip(top10 / float(rc["top10_high_pct"]) * 60)
         d["honeypot"] = 100.0 if sec.get("is_honeypot") is True else (0.0 if sec.get("is_honeypot") is False else None)
     else:
         for k in ("authorities_and_flags", "taxes", "holder_concentration", "honeypot"):
             d[k] = None
         why.append("security unknown (not treated as safe)")
-    liq = f.get("liquidity_usd")
-    lch = f.get("liq_change_15m_pct")
+    lch = num(f.get("liq_change_15m_pct"))
     lr = []
-    if liq is not None:
-        lr.append(_clip(100 - (len(str(int(max(1.0, liq)))) - 3) * 20))
+    lvl = liquidity_level(f.get("liquidity_usd"))
+    if lvl is not None:
+        lr.append(_clip(100 - lvl))
     if lch is not None and lch < 0:
         lr.append(_clip(-lch * 2))
     d["liquidity"] = max(lr) if lr else None
@@ -207,16 +224,16 @@ def risk(f: dict[str, Any], cfg: dict[str, Any], *, sec: dict[str, Any], early: 
     for mine, theirs in (("wash", "wash_trading"), ("coordination", "coordination"), ("bundle", "bundle"),
                          ("insider", "insider_concentration"), ("distribution", "distribution"),
                          ("liquidity_manipulation", "liquidity")):
-        v = edims.get(theirs)
-        d[mine] = None if v is None else float(v)
+        v = num(edims.get(theirs))
+        d[mine] = None if v is None else _clip(v)
     for i in indicators:
         why.append(f"{i.get('kind')} ({i.get('status')}, {i.get('severity')})")
-    dep_r, dep_c = f.get("deployer_risk"), f.get("deployer_confidence")
-    d["deployer"] = None if dep_r is None else float(dep_r) * (dep_c if dep_c is not None else 0.0) + \
-        30.0 * (1 - (dep_c if dep_c is not None else 0.0))
-    smp = f.get("sm_selling_pressure")
+    dep_r, dep_c = num(f.get("deployer_risk")), num(f.get("deployer_confidence"))
+    dep_c = None if dep_c is None else min(1.0, max(0.0, dep_c))
+    d["deployer"] = None if dep_r is None else _clip(_clip(dep_r) * (dep_c or 0.0) + 30.0 * (1 - (dep_c or 0.0)))
+    smp = num(f.get("sm_selling_pressure"))
     if smp is not None:
-        d["distribution"] = max(d.get("distribution") or 0.0, float(smp) * 70)
+        d["distribution"] = max(d.get("distribution") or 0.0, _clip(smp * 70))
     d["execution"] = {"INFEASIBLE": 100.0, "MARGINAL": 50.0, "FEASIBLE": 10.0}.get(ex.get("status") or "")
     known = {k: v for k, v in d.items() if v is not None}
     unknown = sorted(k for k, v in d.items() if v is None)
@@ -261,15 +278,16 @@ def data_confidence(f: dict[str, Any], cfg: dict[str, Any], *, sec: dict[str, An
     factors["security_coverage"] = 0.0 if not sec.get("known") else \
         min(1.0, 0.6 + 0.2 * len(str(sec.get("providers") or "").split(","))) * \
         (age_factor(f.get("security_age_s"), ma["security"]) or 0.5)
-    cov = f.get("coverage")
-    factors["stream_coverage"] = float(cov) if cov is not None else None
+    cov = num(f.get("coverage"))
+    factors["stream_coverage"] = None if cov is None else min(1.0, max(0.0, cov))
     factors["tick_resolution"] = {"tick": 1.0, "snapshot": 0.6}.get(f.get("resolution"), 0.2)
     n_pts = f.get("n_price_points_1h") or 0
     factors["sample_size"] = min(1.0, n_pts / 12)
     sm_age = age_factor(f.get("sm_age_s"), ma["smart_money"])
     factors["wallet_eligibility"] = None if f.get("sm_v2_score") is None else (sm_age or 0.5)
-    factors["cluster_confidence"] = ctx_counts.get("cluster_confidence")
-    factors["provider_agreement"] = ctx_counts.get("source_agreement")
+    for k, src in (("cluster_confidence", "cluster_confidence"), ("provider_agreement", "source_agreement")):
+        v = num(ctx_counts.get(src))
+        factors[k] = None if v is None else min(1.0, max(0.0, v))
     factors["quote_availability"] = {"quote": 1.0, "curve_reserves": 0.9, "reported_liquidity": 0.5}.get(
         ex.get("basis") or "", 0.0)
     known = {k: v for k, v in factors.items() if v is not None}

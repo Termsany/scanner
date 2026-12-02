@@ -34,6 +34,7 @@ _BASE: dict[str, Any] = {
                         "HEALTHY_PULLBACK": 75, "REACCUMULATION": 80, "OVEREXTENDED": 15, "EXHAUSTION": 10,
                         "DISTRIBUTION": 0, "LIQUIDITY_DETERIORATION": 0, "INACTIVE": 5, "UNKNOWN": None},
         "enter_min": 60.0, "watch_min": 40.0, "too_late_extension": 80.0, "pullback_extension": 60.0,
+        "min_coverage": 0.5,
     },
     "extension": {
         # extension is measured in volatility units, not a fixed percentage; age / liquidity / chain scale it
@@ -41,7 +42,10 @@ _BASE: dict[str, Any] = {
         "min_vol_pct": {"<15m": 25.0, "15m-1h": 15.0, "1h-6h": 8.0, "6h-24h": 5.0, ">24h": 3.0},
     },
     "freshness": {"fresh_s": 300, "weakening_s": 900, "stale_s": 1800, "half_life_s": 600,
-                  "max_drift_pct": 30.0, "evidence_max_age_s": 1800},
+                  "max_drift_pct": 30.0, "evidence_max_age_s": 1800, "invalidate_liq_drop_pct": -40.0,
+                  "invalidate_risk_rise": 20.0,
+                  # a signal episode expires this long after it was created unless invalidated first
+                  "signal_ttl_s": 1800},
     "execution": {
         "position_sol": 0.5, "position_usd": 100.0,
         "fees_pct": {"solana_curve": 1.0, "solana_amm": 0.3, "evm_amm": 0.3},          # assumptions, per side
@@ -79,10 +83,66 @@ def config_hash(body: dict[str, Any]) -> str:
     return hashlib.sha256(canonical(body).encode()).hexdigest()[:16]
 
 
-def get(config_id: str) -> dict[str, Any]:
+class ConfigError(ValueError):
+    pass
+
+
+def _numbers(obj: Any, path: str = "") -> list[tuple[str, Any]]:
+    if isinstance(obj, dict):
+        return [x for k, v in obj.items() for x in _numbers(v, f"{path}.{k}" if path else str(k))]
+    if isinstance(obj, (list, tuple)):
+        return [x for i, v in enumerate(obj) for x in _numbers(v, f"{path}[{i}]")]
+    return [(path, obj)] if isinstance(obj, (int, float)) and not isinstance(obj, bool) else []
+
+
+def validate(body: dict[str, Any]) -> None:
+    """Refuse a configuration that could produce NaN, a division by zero or an inverted threshold."""
+    import math
+
+    for path, v in _numbers(body):
+        if not math.isfinite(float(v)):
+            raise ConfigError(f"{path} is not finite")
+    for dim in ("opportunity", "entry"):
+        w = body[dim]["weights"]
+        if any(float(x) < 0 for x in w.values()) or sum(float(x) for x in w.values()) <= 0:
+            raise ConfigError(f"{dim}.weights must be non-negative and sum above 0")
+    for g, members in body["opportunity"]["groups"].items():
+        if any(m not in body["opportunity"]["weights"] for m in members):
+            raise ConfigError(f"opportunity group {g} names an unknown component")
+    if not 0 <= float(body["opportunity"]["group_others_share"]) <= 1:
+        raise ConfigError("group_others_share must be within 0..1")
+    e = body["entry"]
+    if not (0 <= float(e["watch_min"]) <= float(e["enter_min"]) <= 100):
+        raise ConfigError("entry thresholds must satisfy 0 <= watch_min <= enter_min <= 100")
+    if not (0 <= float(e["pullback_extension"]) <= float(e["too_late_extension"]) <= 100):
+        raise ConfigError("pullback_extension must not exceed too_late_extension")
+    g = body["gates"]
+    if not (0 <= float(g["opportunity_watch_min"]) <= float(g["opportunity_min"]) <= 100):
+        raise ConfigError("gate thresholds must satisfy opportunity_watch_min <= opportunity_min")
+    fr = body["freshness"]
+    if not (0 < float(fr["fresh_s"]) <= float(fr["stale_s"])) or float(fr["half_life_s"]) <= 0 \
+            or float(fr["signal_ttl_s"]) <= 0:
+        raise ConfigError("freshness windows must be positive and fresh_s <= stale_s")
+    if float(body["extension"]["z_full"]) <= 0 or any(float(v) <= 0 for v in body["extension"]["min_vol_pct"].values()):
+        raise ConfigError("extension scales must be positive")
+    x = body["execution"]
+    if float(x["position_sol"]) <= 0 or float(x["position_usd"]) <= 0 or float(x["curve_virtual_sol"]) <= 0:
+        raise ConfigError("execution sizes must be positive")
+    if not 0 <= float(body["confidence"]["min"]) <= 1:
+        raise ConfigError("confidence.min must be within 0..1")
+
+
+def get(config_id: str, *, position_sol: float | None = None, position_usd: float | None = None) -> dict[str, Any]:
+    """A configuration by id, validated, with its content hash. Research position sizes from the settings are part
+    of the body (so they are part of the hash): two runs with different sizes are two configurations."""
     if config_id not in PRIORS:
         raise KeyError(f"unknown Alpha V2 config {config_id!r}")
     c = copy.deepcopy(PRIORS[config_id])
+    if position_sol is not None:
+        c["body"]["execution"]["position_sol"] = float(position_sol)
+    if position_usd is not None:
+        c["body"]["execution"]["position_usd"] = float(position_usd)
+    validate(c["body"])
     c["hash"] = config_hash(c["body"])
     return c
 
@@ -119,4 +179,6 @@ def effective(body: dict[str, Any], *, chain: str, age_s: float | None, liquidit
         if o:
             eff = _merge(eff, o)
             applied.append(f"{kind}:{key}")
+    if applied:
+        validate(eff)
     return eff, applied

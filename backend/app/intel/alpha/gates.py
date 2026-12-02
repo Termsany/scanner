@@ -51,7 +51,10 @@ def evaluate(*, cfg: dict[str, Any], f: dict[str, Any], opp: dict[str, Any], ris
     gate("security", not hard, "REJECTED_SECURITY", [f"SEC_{h.upper()}" for h in hard])
     miss = conf.get("missing_critical") or []
     data_missing = [m for m in miss if m in ("price", "liquidity")]
-    gate("data", not data_missing, "INSUFFICIENT_DATA", [f"DATA_MISSING_{m.upper()}" for m in data_missing])
+    bad = [x for x in (f.get("invalid") or []) if "after as_of" in x]       # future-stamped inputs
+    gate("data", not data_missing and not bad, "INSUFFICIENT_DATA",
+         [f"DATA_MISSING_{m.upper()}" for m in data_missing] +
+         [f"DATA_INVALID_{x.split()[0].upper()}" for x in bad])
     blocked = [i for i in indicators if i.get("status") == "observed" and i.get("severity") == "high"
                and i.get("kind") in BLOCK_OBSERVED_HIGH]
     rs = risk.get("score")
@@ -89,7 +92,7 @@ def evaluate(*, cfg: dict[str, Any], f: dict[str, Any], opp: dict[str, Any], ris
         gate("opportunity", False, "WATCH", [f"OPP_{os_:.0f}_BELOW_{g['opportunity_min']:.0f}"])
     else:
         gate("opportunity", True, None, [f"OPP_{os_:.0f}"])
-    cv = conf.get("value", 0.0)
+    cv = float(conf.get("value") or 0.0)
     conf_ok = cv >= float(cc["min"]) or "confidence" in skip
     gate("confidence", conf_ok, "INSUFFICIENT_DATA" if cv < float(cc["min"]) / 2 else "WATCH",
          [] if conf_ok else [f"CONF_{cv:.2f}_BELOW_{cc['min']}"] + [f"CONF_{x}" for x in conf.get("low_reasons", [])[:4]])

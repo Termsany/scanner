@@ -12,18 +12,28 @@ from typing import Any
 
 from sqlalchemy import func, select
 
-from app.intel.alpha.features import Ctx
+from app.intel.alpha.features import Ctx, num
 from app.intel.features import utc
 
 LOOKBACK = timedelta(hours=2)
+SCORE_LOOKBACK = timedelta(hours=6)       # older Smart Money / phase rows are stale evidence: never loaded
 TERMINAL = ("EXPIRED", "INVALIDATED")
+TICK_BUCKET_S = 10
 
 
 def _f(v: Any) -> float | None:
-    try:
-        return None if v is None else float(v)
-    except (TypeError, ValueError):
-        return None
+    return num(v)
+
+
+def _at(series: list[tuple[datetime, float]], t: datetime, max_gap_s: float = 1200) -> float | None:
+    """The last SOL/USD price at or before t, within max_gap_s (point in time)."""
+    best = None
+    for ts, p in series:
+        if ts <= t:
+            best = (ts, p)
+        else:
+            break
+    return best[1] if best is not None and (t - best[0]).total_seconds() <= max_gap_s else None
 
 
 def _coverage(gaps: list[tuple[datetime, datetime | None]], a: datetime, b: datetime) -> float:
@@ -39,14 +49,15 @@ def _coverage(gaps: list[tuple[datetime, datetime | None]], a: datetime, b: date
 async def sol_usd_at(session: Any, t: datetime) -> tuple[float | None, list[tuple[datetime, float]]]:
     from app.intel.sm.sync import sol_price_series
 
-    series = [(ts, float(p)) for ts, p in await sol_price_series(session, t - timedelta(hours=6), t) if ts <= t]
+    series = sorted((utc(ts), float(p)) for ts, p in await sol_price_series(session, t - timedelta(hours=6), t)
+                    if utc(ts) <= t and num(p) is not None and float(p) > 0)
     recent = [p for ts, p in series if (t - ts).total_seconds() <= 1200]
     return (recent[-1] if recent else None), series
 
 
 async def load_contexts(session: Any, chain: str, tokens: list[str], as_of: datetime
                         ) -> tuple[dict[str, Ctx], dict[str, dict[str, Any]]]:
-    from app.intel.alpha.models import Av2Evaluation, Av2Signal
+    from app.intel.alpha.models import Av2Evaluation, Av2Episode, Av2Transition
     from app.intel.early.models import EdEvent, EdLaunch, EdManipulation, EdStreamGap, EdTick, EdTokenScore
     from app.intel.models import CandidateObservation, FeatureSnapshot, PriceObservation
     from app.intel.sm.models import SmTokenScore
@@ -54,7 +65,7 @@ async def load_contexts(session: Any, chain: str, tokens: list[str], as_of: date
     start = as_of - LOOKBACK
     ctx = {t: Ctx(chain=chain, token=t, as_of=as_of) for t in tokens}
     counts: dict[str, dict[str, Any]] = {t: {} for t in tokens}
-    sol, _series = await sol_usd_at(session, as_of) if chain == "solana" else (None, [])
+    sol, sol_series = await sol_usd_at(session, as_of) if chain == "solana" else (None, [])
     gaps = [(utc(a), utc(b)) for a, b in (await session.execute(
         select(EdStreamGap.started_at, EdStreamGap.ended_at).where(
             EdStreamGap.started_at <= as_of,
@@ -73,10 +84,10 @@ async def load_contexts(session: Any, chain: str, tokens: list[str], as_of: date
             c = ctx[tok]
             at = utc(at)
             feats = feats or {}
-            if feats.get("price_usd"):
-                c.price_path.append((at, float(feats["price_usd"]), "snapshot"))
-            if feats.get("liquidity_usd") is not None:
-                c.liq_path.append((at, float(feats["liquidity_usd"])))
+            if _f(feats.get("price_usd")):
+                c.price_path.append((at, _f(feats["price_usd"]), "snapshot"))
+            if _f(feats.get("liquidity_usd")) is not None:
+                c.liq_path.append((at, _f(feats["liquidity_usd"])))
             c.snapshot = {"features": feats, "score_total": total, "score_hard_fail": hard}
             c.snapshot_at = at
             sec = ((prov or {}).get("sources") or {}).get("security") or {}
@@ -85,9 +96,9 @@ async def load_contexts(session: Any, chain: str, tokens: list[str], as_of: date
                     c.security_at = utc(datetime.fromisoformat(sec["fetched_at"]))
                 except ValueError:
                     pass
-            age = feats.get("token_age_minutes")
-            if age is not None and c.pool_created_at is None:
-                c.pool_created_at = at - timedelta(minutes=float(age))
+            age = _f(feats.get("token_age_minutes"))
+            if age is not None and age >= 0 and c.pool_created_at is None:
+                c.pool_created_at = at - timedelta(minutes=age)
         # price observations (outcome tracker / DexScreener): usable once ingested
         for tok, ts, px, liq in (await session.execute(select(
                 PriceObservation.token_address, PriceObservation.ts, PriceObservation.price_usd,
@@ -95,18 +106,26 @@ async def load_contexts(session: Any, chain: str, tokens: list[str], as_of: date
                 PriceObservation.chain == chain, PriceObservation.token_address.in_(part),
                 PriceObservation.ts <= as_of, PriceObservation.ts >= start, PriceObservation.ingested_at <= as_of,
                 PriceObservation.interval_s == 0))).all():
-            if px is not None:
-                ctx[tok].price_path.append((utc(ts), float(px), "price_obs"))
-            if liq is not None:
-                ctx[tok].liq_path.append((utc(ts), float(liq)))
-        # discovery: first time the scanner saw the token, and the sources then
-        for tok, first, srcs in (await session.execute(select(
-                CandidateObservation.token_address, func.min(CandidateObservation.observed_at),
-                func.max(CandidateObservation.discovery_sources)).where(
+            if _f(px) is not None:
+                ctx[tok].price_path.append((utc(ts), _f(px), "price_obs"))
+            if _f(liq) is not None:
+                ctx[tok].liq_path.append((utc(ts), _f(liq)))
+        # discovery: first time the scanner saw the token, and the sources it was seen through then. (No aggregate
+        # over the JSON column: PostgreSQL has no max(json).)
+        firsts = dict((await session.execute(select(
+                CandidateObservation.token_address, func.min(CandidateObservation.observed_at)).where(
                 CandidateObservation.chain == chain, CandidateObservation.token_address.in_(part),
-                CandidateObservation.observed_at <= as_of).group_by(CandidateObservation.token_address))).all():
-            ctx[tok].discovered_at = utc(first)
-            ctx[tok].discovery_sources = list(srcs or []) if isinstance(srcs, list) else []
+                CandidateObservation.observed_at <= as_of).group_by(CandidateObservation.token_address))).all())
+        if firsts:
+            for tok, at, srcs in (await session.execute(select(
+                    CandidateObservation.token_address, CandidateObservation.observed_at,
+                    CandidateObservation.discovery_sources).where(
+                    CandidateObservation.chain == chain, CandidateObservation.token_address.in_(list(firsts)),
+                    CandidateObservation.observed_at.in_(list(firsts.values()))))).all():
+                if utc(at) != utc(firsts.get(tok)):
+                    continue
+                ctx[tok].discovered_at = utc(at)
+                ctx[tok].discovery_sources = sorted({str(x) for x in srcs}) if isinstance(srcs, list) else []
         for ln in (await session.execute(select(EdLaunch).where(
                 EdLaunch.chain == chain, EdLaunch.token_address.in_(part), EdLaunch.created_at <= as_of))).scalars():
             ctx[ln.token_address].created_at = utc(ln.created_at)
@@ -129,13 +148,14 @@ async def load_contexts(session: Any, chain: str, tokens: list[str], as_of: date
         # Smart Money V2: latest token score as of
         for r in (await session.execute(select(SmTokenScore).where(
                 SmTokenScore.chain == chain, SmTokenScore.token_address.in_(part),
-                SmTokenScore.available_at <= as_of).order_by(SmTokenScore.available_at))).scalars():
+                SmTokenScore.available_at <= as_of, SmTokenScore.available_at >= as_of - SCORE_LOOKBACK)
+                .order_by(SmTokenScore.available_at))).scalars():
             c = ctx[r.token_address]
             c.sm = {"v2_score": r.v2_score, "components": r.components, "accumulation": r.accumulation,
                     "version": r.version}
             c.sm_at = utc(r.available_at)
-            m = (r.accumulation or {}).get("minutes_since_first_qualified_entry")
-            c.first_smart_entry_at = utc(r.observed_at) - timedelta(minutes=float(m)) if m is not None else None
+            m = _f((r.accumulation or {}).get("minutes_since_first_qualified_entry"))
+            c.first_smart_entry_at = utc(r.observed_at) - timedelta(minutes=m) if m is not None and m >= 0 else None
             counts[r.token_address]["cluster_confidence"] = 1.0 if (r.evidence or {}).get("clusters_loaded") else None
         # manipulation indicators: latest per kind as of
         latest: dict[tuple[str, str], Any] = {}
@@ -148,29 +168,58 @@ async def load_contexts(session: Any, chain: str, tokens: list[str], as_of: date
             ctx[tok].indicators.append({"kind": r.kind, "status": r.status, "severity": r.severity,
                                         "confidence": r.confidence, "coverage": r.coverage,
                                         "observed_at": utc(r.observed_at).isoformat()})
-        # ticks: USD path from native prices (SOL/USD as of each tick), last curve state
+        # ticks: USD path (the tick's own USD price, else its native price x SOL/USD as of that tick), last curve
+        # state. Bounded to 30 minutes. Ticks carry no ingestion time: a tick counts as known at its own timestamp
+        # (the stream's delay is seconds); replays of old as_of values inherit that assumption (documented).
         if chain == "solana":
-            for tok, ts, kind, pn, liqraw in (await session.execute(select(
-                    EdTick.token_address, EdTick.ts, EdTick.kind, EdTick.price_native, EdTick.liquidity_native_raw)
+            for tok, ts, kind, pn, pu, liqraw in (await session.execute(select(
+                    EdTick.token_address, EdTick.ts, EdTick.kind, EdTick.price_native, EdTick.price_usd,
+                    EdTick.liquidity_native_raw)
                     .where(EdTick.chain == chain, EdTick.token_address.in_(part), EdTick.ts <= as_of,
-                           EdTick.ts >= as_of - timedelta(minutes=30)).order_by(EdTick.ts))).all():
+                           EdTick.ts >= as_of - timedelta(minutes=30))
+                    .order_by(EdTick.ts))).all():
                 c = ctx[tok]
                 ts = utc(ts)
                 c.last_tick_at = ts
-                if pn is not None and sol:
-                    c.price_path.append((ts, float(Decimal(pn)) * sol, "tick"))
+                usd = _f(pu)
+                if usd is None and pn is not None:
+                    s_at = _at(sol_series, ts)
+                    usd = float(Decimal(pn)) * s_at if s_at else None
+                if usd is not None and usd > 0:
+                    # at most one tick price per TICK_BUCKET_S (the last one): bounds the stored input snapshot
+                    b = int(ts.timestamp() // TICK_BUCKET_S)
+                    if c.price_path and c.price_path[-1][2] == "tick" and \
+                            int(c.price_path[-1][0].timestamp() // TICK_BUCKET_S) == b:
+                        c.price_path[-1] = (ts, usd, "tick")
+                    else:
+                        c.price_path.append((ts, usd, "tick"))
                 if kind == "curve_state" and liqraw is not None:
                     c.curve = {"real_sol_lamports": int(liqraw), "price_native": _f(pn), "ts": ts.isoformat()}
-        # the active research signal (for decay and invalidation)
-        for s in (await session.execute(select(Av2Signal).where(
-                Av2Signal.chain == chain, Av2Signal.token_address.in_(part)).order_by(Av2Signal.episode))).scalars():
-            c = ctx[s.token_address]
-            c.prior = {"signal_id": s.id, "status": s.status, "episode": s.episode, "created_at": utc(s.created_at),
-                       "expires_at": utc(s.expires_at), "terminal_at": utc(s.terminal_at),
-                       **(s.snapshot or {})}
+        # the latest research signal episode created by as_of, with its status AS OF as_of (rebuilt from the
+        # append-only transitions, so re-running an old as_of never sees a later expiry or invalidation)
+        sigs: dict[str, Any] = {}
+        for s in (await session.execute(select(Av2Episode).where(
+                Av2Episode.chain == chain, Av2Episode.token_address.in_(part), Av2Episode.created_at <= as_of)
+                .order_by(Av2Episode.episode))).scalars():
+            sigs[s.token_address] = s
+        status_at: dict[int, tuple[str, datetime]] = {}
+        if sigs:
+            for sid, to, at in (await session.execute(select(Av2Transition.signal_id, Av2Transition.to_status,
+                                                             Av2Transition.at).where(
+                    Av2Transition.signal_id.in_([s.id for s in sigs.values()]), Av2Transition.at <= as_of)
+                    .order_by(Av2Transition.at, Av2Transition.id))).all():
+                status_at[sid] = (to, utc(at))
+        for tok, s in sigs.items():
+            st, st_at = status_at.get(s.id, (s.status, utc(s.updated_at)))
+            ctx[tok].prior = {"signal_id": s.id, "status": st, "episode": s.episode, "created_at": utc(s.created_at),
+                              "expires_at": utc(s.expires_at),
+                              "terminal_at": st_at if st in TERMINAL else None, **(s.snapshot or {})}
+        last_phase: dict[str, str] = {}
         for tok, ph in (await session.execute(select(Av2Evaluation.token_address, Av2Evaluation.phase).where(
-                Av2Evaluation.chain == chain, Av2Evaluation.token_address.in_(part), Av2Evaluation.as_of < as_of)
-                .order_by(Av2Evaluation.as_of))).all():
+                Av2Evaluation.chain == chain, Av2Evaluation.token_address.in_(part), Av2Evaluation.as_of < as_of,
+                Av2Evaluation.as_of >= as_of - SCORE_LOOKBACK).order_by(Av2Evaluation.as_of))).all():
+            last_phase[tok] = ph
+        for tok, ph in last_phase.items():
             if ctx[tok].prior is None:
                 ctx[tok].prior = {"phase_only": True}
             ctx[tok].prior["phase"] = ph
@@ -187,11 +236,17 @@ async def load_contexts(session: Any, chain: str, tokens: list[str], as_of: date
             counts[t]["source_agreement"] = round(max(0.0, 1 - abs(a - b) / max(b, 1e-18) / 0.2), 3)
         if c.prior and c.prior.get("phase_only"):
             c.prior = {"phase": c.prior.get("phase")}
+        if c.prior is not None and c.prior.get("status") in TERMINAL:
+            # an ended episode: only its end and phase matter (it is never revived)
+            c.prior = {k: c.prior.get(k) for k in ("signal_id", "status", "episode", "terminal_at", "phase")}
     return ctx, counts
 
 
-async def candidates(session: Any, now: datetime, lookback: timedelta, limit: int) -> dict[str, list[str]]:
-    """Tokens the scanner captured or early discovery scored recently, most recent first, per chain."""
+async def candidates(session: Any, now: datetime, lookback: timedelta, limit: int
+                     ) -> dict[str, list[tuple[str, datetime]]]:
+    """Tokens the scanner captured or early discovery scored recently, most recent first, per chain, with the time
+    of their newest evidence (so the engine can skip tokens with nothing new since their last evaluation).
+    Selection depends only on evidence times, never on load: throttling postpones a pass, it never re-samples."""
     from app.intel.early.models import EdTokenScore
     from app.intel.models import FeatureSnapshot
 
@@ -207,10 +262,10 @@ async def candidates(session: Any, now: datetime, lookback: timedelta, limit: in
             .group_by(EdTokenScore.chain, EdTokenScore.token_address))).all():
         k = (ch, tok)
         seen[k] = max(seen.get(k, utc(at)), utc(at))
-    picked = sorted(seen.items(), key=lambda kv: kv[1], reverse=True)[:limit]
-    out: dict[str, list[str]] = defaultdict(list)
-    for (ch, tok), _ in picked:
-        out[ch].append(tok)
+    picked = sorted(seen.items(), key=lambda kv: (kv[1], kv[0]), reverse=True)[:limit]
+    out: dict[str, list[tuple[str, datetime]]] = defaultdict(list)
+    for (ch, tok), at in picked:
+        out[ch].append((tok, at))
     return dict(out)
 
 
