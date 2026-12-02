@@ -335,3 +335,87 @@ def test_redis_gecko_budget_window():
         return ok, blocked
     ok, blocked = asyncio.run(go())
     assert sum(ok) == API_SHARE and blocked is False
+
+
+@pg
+def test_pg_research_pool_is_bounded_limited_and_cannot_starve_the_scanner_pool():
+    """The research engine has its own fixed pool with server-side limits; when research holds every research
+    connection, more research waits and times out while the scanner's pool still answers at once."""
+    async def go():
+        from app.config import get_settings
+        from app.intel.db import research_engine
+
+        st = get_settings().model_copy(update={"intel_db_pool_size": 2, "intel_db_pool_timeout_s": 0.5,
+                                               "intel_db_statement_timeout_ms": 300})
+        reng = research_engine(st, PG)
+        seng = create_async_engine(PG)
+        try:
+            async with reng.connect() as c:
+                limits = {k: (await c.execute(text(f"show {k}"))).scalar()
+                          for k in ("statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout",
+                                    "application_name")}
+                cancelled = False
+                try:
+                    await c.execute(text("select pg_sleep(2)"))
+                except Exception as e:      # QueryCanceledError: statement timeout
+                    cancelled = "timeout" in str(e).lower() or "cancel" in str(e).lower()
+            held = [await reng.connect() for _ in range(2)]
+            t = asyncio.get_running_loop().time()
+            exhausted = False
+            try:
+                async with reng.connect():
+                    pass
+            except Exception:
+                exhausted = True
+            waited = asyncio.get_running_loop().time() - t
+            async with seng.connect() as c:                       # scanner pool unaffected
+                ok = (await c.execute(text("select 1"))).scalar() == 1
+            for h in held:
+                await h.close()
+            return limits, cancelled, exhausted, waited, ok
+        finally:
+            await reng.dispose()
+            await seng.dispose()
+    limits, cancelled, exhausted, waited, ok = asyncio.run(go())
+    assert limits["statement_timeout"] == "300ms" and limits["application_name"] == "sirb-intel"
+    assert limits["lock_timeout"] == "2s" and limits["idle_in_transaction_session_timeout"] == "1min"
+    assert cancelled                                      # a slow research statement is cancelled
+    assert exhausted and waited < 2.0                     # no overflow connections for research
+    assert ok
+
+
+@pg
+def test_pg_research_batches_commit_so_scanner_writes_never_wait_for_a_whole_step():
+    """While the SM engine runs on the research pool, a scanner-pool write to a table the engine also reads
+    commits promptly (each research batch is its own short transaction)."""
+    async def body(eng, sf):
+        from app.config import get_settings
+        from app.intel.db import research_engine
+        from app.intel.sm.engine import SmartMoneyEngine
+        from app.models import SmartWallet
+        from tests.test_sm_engine import seed
+
+        await seed(sf, n=40)
+        st = get_settings().model_copy(update={"intel_sm_enabled": True, "intel_batch_rows": 20})
+        reng = research_engine(st, PG)
+        rsf = async_sessionmaker(reng, expire_on_commit=False)
+        lat = []
+
+        async def scanner_writes():
+            for i in range(30):
+                t = asyncio.get_running_loop().time()
+                async with sf() as s:
+                    w = (await s.execute(select(SmartWallet).limit(1))).scalar_one()
+                    w.label = f"n{i}"
+                    await s.commit()
+                lat.append(asyncio.get_running_loop().time() - t)
+                await asyncio.sleep(0.01)
+        try:
+            r, _ = await asyncio.gather(SmartMoneyEngine(st, rsf).run_once(T0 + timedelta(days=6)),
+                                        scanner_writes())
+        finally:
+            await reng.dispose()
+        return r, max(lat)
+    r, worst = run_pg(body)
+    assert not [k for k, v in r.items() if isinstance(v, dict) and "error" in v], r
+    assert worst < 1.0, worst

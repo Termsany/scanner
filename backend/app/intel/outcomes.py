@@ -291,22 +291,26 @@ class OutcomeTracker:
         self.budget = RequestBudget(per_minute=settings.intel_outcome_requests_per_minute)
 
     async def run_once(self, now: datetime | None = None) -> dict[str, int]:
+        """Three phases, each in short transactions: read what to price; fetch prices with no transaction open
+        (network time never holds locks or a connection) and write each batch; evaluate events in batches."""
         from app.intel.models import FeatureSnapshot
-
+        from app.intel.pace import Pacer
         from app.intel.store import intel_slot
 
         now = now or datetime.now(timezone.utc)
+        pacer = Pacer.from_settings(self.settings)
+        per = max(1, int(getattr(self.settings, "intel_batch_rows", 250)))
         stats = {"priced": 0, "absent": 0, "events": 0, "rows": 0, "errors": 0}
         async with intel_slot(self.settings), self.session_factory() as session:
-            events = (await session.execute(
-                select(SignalEvent).where(SignalEvent.state == State.TRACKING)
-                .order_by(SignalEvent.signal_time).limit(20_000))).scalars().all()
+            tracking = (await session.execute(
+                select(SignalEvent.id, SignalEvent.chain, SignalEvent.token_address, SignalEvent.signal_time,
+                       SignalEvent.track_until).where(SignalEvent.state == State.TRACKING)
+                .order_by(SignalEvent.signal_time).limit(20_000))).all()
             youngest: dict[tuple[str, str], float] = {}
-            for ev in events:
-                if now <= utc(ev.track_until or now):
-                    k = (ev.chain, ev.token_address)
-                    age = (now - utc(ev.signal_time)).total_seconds()
-                    youngest[k] = min(age, youngest.get(k, age))
+            for _, c, a, st, tu in tracking:
+                if now <= utc(tu or now):
+                    age = (now - utc(st)).total_seconds()
+                    youngest[(c, a)] = min(age, youngest.get((c, a), age))
             last_px: dict[tuple[str, str], datetime] = {}
             keys = list(youngest)
             for i in range(0, len(keys), 500):
@@ -316,45 +320,60 @@ class OutcomeTracker:
                         .where(PriceObservation.source == "dexscreener", PriceObservation.token_address.in_(part))
                         .group_by(PriceObservation.chain, PriceObservation.token_address))).all():
                     last_px[(c, a)] = utc(ts)
-            tokens: dict[str, list[str]] = {}
-            for (c, a), age in sorted(youngest.items(), key=lambda kv: kv[1]):     # youngest (tightest) first
-                lp = last_px.get((c, a))
-                if lp is None or (now - lp).total_seconds() + 1 >= cadence_s(age):
-                    tokens.setdefault(c, []).append(a)
-            stats["skipped_cadence"] = len(youngest) - sum(len(v) for v in tokens.values())
-            n = 0
-            for chain, addrs in tokens.items():
-                addrs = addrs[: max(0, self.settings.intel_outcome_max_tokens - n)]
-                n += len(addrs)
-                for i in range(0, len(addrs), 30):
-                    batch = addrs[i:i + 30]
-                    try:
-                        await self.budget.take()
-                        got = await self.price_fetch(chain, batch)
-                    except Exception as e:
-                        stats["errors"] += 1
-                        dq(session, "provider_error", provider="dexscreener", chain=chain, detail={"error": repr(e)[:200]})
-                        continue
-                    rows = []
-                    for a in batch:
-                        g = got.get(a)
-                        present = g is not None and g.get("price") is not None
-                        stats["priced" if present else "absent"] += 1
-                        rows.append({"chain": chain, "token_address": a, "ts": now, "interval_s": 0,
-                                     "price_usd": Decimal(str(g["price"])) if present else None,
-                                     "liquidity_usd": Decimal(str(g["liquidity"])) if present and g.get("liquidity")
-                                     is not None else None, "present": present, "source": "dexscreener"})
-                    await insert_ignore(session, PriceObservation, rows, ["chain", "token_address", "ts", "source"])
-            await session.flush()
-            snap_ids = [ev.feature_snapshot_id for ev in events if ev.feature_snapshot_id]
-            feats = {}
-            for i in range(0, len(snap_ids), 500):
-                feats.update(dict((await session.execute(
+        tokens: dict[str, list[str]] = {}
+        for (c, a), age in sorted(youngest.items(), key=lambda kv: kv[1]):     # youngest (tightest) first
+            lp = last_px.get((c, a))
+            if lp is None or (now - lp).total_seconds() + 1 >= cadence_s(age):
+                tokens.setdefault(c, []).append(a)
+        stats["skipped_cadence"] = len(youngest) - sum(len(v) for v in tokens.values())
+        n = 0
+        for chain, addrs in tokens.items():
+            addrs = addrs[: max(0, self.settings.intel_outcome_max_tokens - n)]
+            n += len(addrs)
+            for i in range(0, len(addrs), 30):
+                batch = addrs[i:i + 30]
+                err = None
+                try:
+                    await self.budget.take()
+                    got = await self.price_fetch(chain, batch)      # no transaction is open here
+                except Exception as e:
+                    stats["errors"] += 1
+                    got, err = None, e
+                async with intel_slot(self.settings), self.session_factory() as session:
+                    if got is None:
+                        dq(session, "provider_error", provider="dexscreener", chain=chain,
+                           detail={"error": repr(err)[:200]})
+                    else:
+                        rows = []
+                        for a in batch:
+                            g = got.get(a)
+                            present = g is not None and g.get("price") is not None
+                            stats["priced" if present else "absent"] += 1
+                            rows.append({"chain": chain, "token_address": a, "ts": now, "interval_s": 0,
+                                         "price_usd": Decimal(str(g["price"])) if present else None,
+                                         "liquidity_usd": Decimal(str(g["liquidity"])) if present and
+                                         g.get("liquidity") is not None else None, "present": present,
+                                         "source": "dexscreener"})
+                        await insert_ignore(session, PriceObservation, rows,
+                                            ["chain", "token_address", "ts", "source"])
+                    await session.commit()
+                await pacer.tick()
+        ids = [r[0] for r in tracking]
+        for i in range(0, len(ids), per):
+            async with intel_slot(self.settings), self.session_factory() as session:
+                events = (await session.execute(select(SignalEvent).where(SignalEvent.id.in_(ids[i:i + per]))
+                                                .order_by(SignalEvent.signal_time))).scalars().all()
+                snap_ids = [ev.feature_snapshot_id for ev in events if ev.feature_snapshot_id]
+                feats = dict((await session.execute(
                     select(FeatureSnapshot.id, FeatureSnapshot.features)
-                    .where(FeatureSnapshot.id.in_(snap_ids[i:i + 500])))).all()))
-            for ev in events:
-                stats["rows"] += await evaluate_event(session, ev, now, feats.get(ev.feature_snapshot_id))
-                stats["events"] += 1
+                    .where(FeatureSnapshot.id.in_(snap_ids or [-1])))).all())
+                for ev in events:
+                    stats["rows"] += await evaluate_event(session, ev, now, feats.get(ev.feature_snapshot_id))
+                    stats["events"] += 1
+                    await pacer.tick()
+                await session.commit()
+            await pacer.pause()
+        async with intel_slot(self.settings), self.session_factory() as session:
             await heartbeat(session, "worker:outcomes", **stats)
             await session.commit()
         return stats

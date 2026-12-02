@@ -11,6 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.intel.models import DataQualityEvent, JobCheckpoint
 
 
+INSERT_CHUNK = 200
+
+
 def _insert(session: AsyncSession, model: Any):
     name = session.bind.dialect.name if session.bind is not None else "sqlite"
     if name == "postgresql":
@@ -43,10 +46,18 @@ async def insert_ignore(session: AsyncSession, model: Any, rows: list[dict[str, 
             d = cols[k].default
             r[k] = None if d is None else (d.arg(None) if d.is_callable else d.arg)
     inserted = 0
-    for i in range(0, len(uniq), 500):
-        stmt = _insert(session, model).values(uniq[i:i + 500]).on_conflict_do_nothing(index_elements=conflict)
-        res = await session.execute(stmt)
-        inserted += max(res.rowcount or 0, 0)
+    # One cached statement executed for many rows ("insertmanyvalues"): compiled once instead of one multi-row
+    # VALUES statement per chunk (that compilation was the largest event-loop stall in the contention benchmark).
+    # RETURNING the primary key gives the exact number of new rows on both PostgreSQL and SQLite.
+    import asyncio
+
+    pk = list(model.__table__.primary_key.columns)
+    stmt = _insert(session, model.__table__).on_conflict_do_nothing(index_elements=conflict).returning(*pk)
+    for i in range(0, len(uniq), INSERT_CHUNK):
+        res = await session.execute(stmt, uniq[i:i + INSERT_CHUNK])
+        inserted += len(res.all())
+        if i + INSERT_CHUNK < len(uniq):
+            await asyncio.sleep(0)
     return inserted
 
 

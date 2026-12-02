@@ -75,6 +75,20 @@ jobs:
         run: python -m pytest -q -rs tests/test_intel_pg.py
       - name: Synthetic benchmark on PostgreSQL (not a production measurement)
         run: python -m bench.intel_bench --db "$TEST_PG_URL" --cycles 60
+      - name: Checkout the pre-optimisation code (3e2105d) for the contention comparison
+        uses: actions/checkout@v4
+        with:
+          ref: 3e2105d18d37adbe832099ec6333d94e6ad1bbc0
+          path: before
+          persist-credentials: false
+      - name: Contention benchmark, before vs after, same synthetic workload (3 runs each, medians)
+        run: |
+          cp bench/intel_bench.py ../before/backend/bench/
+          for i in 1 2 3; do
+            (cd ../before/backend && python -m bench.intel_bench --db "$TEST_PG_URL" --only contention --out "$GITHUB_WORKSPACE/before_$i.json" > /dev/null)
+            python -m bench.intel_bench --db "$TEST_PG_URL" --only contention --out "$GITHUB_WORKSPACE/after_$i.json" > /dev/null
+          done
+          python bench/compare.py "$GITHUB_WORKSPACE"/before_*.json -- "$GITHUB_WORKSPACE"/after_*.json
 
   frontend:
     runs-on: ubuntu-latest

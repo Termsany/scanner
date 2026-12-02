@@ -34,7 +34,7 @@ GECKO_RESOLUTION_S = 900
 
 async def load_moves(session: AsyncSession, chain: str, *, wallets: list[str] | None = None,
                      token: str | None = None, until: datetime | None = None, since: datetime | None = None,
-                     limit: int = 200_000) -> list[Any]:
+                     limit: int = 200_000, tokens: list[str] | None = None) -> list[Any]:
     from app.intel.sm.models import SmWalletTx as X
     from app.intel.sm.reconstruct import movement_from_row
 
@@ -43,6 +43,8 @@ async def load_moves(session: AsyncSession, chain: str, *, wallets: list[str] | 
         q = q.where(X.wallet.in_(wallets or ["-"]))
     if token is not None:
         q = q.where(X.token_address == token)
+    if tokens is not None:
+        q = q.where(X.token_address.in_(tokens or ["-"]))
     if until is not None:
         q = q.where(X.detected_at <= until)
     if since is not None:
@@ -147,13 +149,8 @@ class SmartMoneyEngine:
 
     async def evaluate_wallets(self, session: AsyncSession, now: datetime) -> dict[str, int]:
         from app.intel.sm import WALLET_SCORE_VERSION
-        from app.intel.sm.classify import classify_wallet
-        from app.intel.sm.copyability import CopyEntry, copy_curve
-        from app.intel.sm.metrics import trade_returns, wallet_metrics
         from app.intel.sm.models import SmWallet, SmWalletMetrics
-        from app.intel.sm.reconstruct import Ledger
         from app.intel.sm.registry import S, decide, transition
-        from app.intel.sm.scoring import score_wallet
         from app.intel.sm.sync import price_at, sol_price_series
         from app.intel.store import insert_ignore
 
@@ -165,19 +162,18 @@ class SmartMoneyEngine:
         native = (lambda t: price_at(series, t)) if series else None
         cl_cache: dict[str, Any] = {}
         bucket = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H")     # hourly, fits String(20)
-        for w in ws:
+        from app.intel.pace import Pacer, offload
+
+        pacer = Pacer.from_settings(self.s)
+        batch = max(1, int(self.s.intel_batch_rows) // 10)
+        infra = set(self.s.intel_sm_infra_addresses)
+        for n_done, w in enumerate(ws, 1):
             moves = await load_moves(session, w.chain, wallets=[w.address], until=now)
             if w.outcome_conditioned:     # forward-only evidence for wallets picked from rallies
                 fo = utc(w.first_observed_at)
                 moves = [m for m in moves if m.time >= fo]
-            led = Ledger().apply_all(moves)
-            camps = led.campaigns
-            toks = sorted({c.token for c in camps})
+            toks = sorted({m.token for m in moves})
             ticks = await ticks_for(session, w.chain, toks, now - timedelta(days=self.s.intel_sm_history_days), now)
-            entries = [CopyEntry(c.opened_at, c.closed_at, c.return_pct, float(c.entry_size_usd or 100), c.token)
-                       for c in camps if c.closed and c.known_cost and c.closed_detected_at <= now]
-            copy = copy_curve(entries, ticks)
-            m = wallet_metrics(camps, now, copy=copy, native_usd=native)
             if w.chain not in cl_cache:
                 cl_cache[w.chain] = await clustering_at(session, w.chain, now)
             cl = cl_cache[w.chain]
@@ -186,14 +182,13 @@ class SmartMoneyEngine:
             if cl is not None and w.address in cl.member_of:
                 c = next(x for x in cl.clusters if x["cluster_key"] == cl.member_of[w.address])
                 size, conf = c["size"], c["confidence"]
-            labels = classify_wallet(m, moves, infra=set(self.s.intel_sm_infra_addresses), cluster_size=size,
-                                     cluster_confidence=conf)
-            sc = score_wallet(m, trade_returns(camps, now), now, copyability=copy["copyability"],
-                              cluster_size=size if cl is not None else None)
+            # the CPU-heavy part runs in a worker thread so the scanner's event loop keeps running
+            m, led_summary, copy, labels, sc = await offload(
+                _evaluate_one, moves, ticks, now, native, infra, size, conf, cl is not None)
             await insert_ignore(session, SmWalletMetrics, [{
                 "chain": w.chain, "wallet": w.address, "as_of": now, "bucket": bucket,
                 "score_version": WALLET_SCORE_VERSION, "n_closed": m["closed_trades"],
-                "metrics": {**m, "ledger": _jsonable(led.summary()), "copy": copy},
+                "metrics": {**m, "ledger": led_summary, "copy": copy},
                 "dimensions": sc.dimensions, "score": sc.score, "confidence": sc.confidence,
                 "copyability": copy["copyability"], "classification": {"labels": labels}}],
                 ["chain", "wallet", "bucket", "score_version"])
@@ -210,6 +205,9 @@ class SmartMoneyEngine:
             w.last_score, w.last_confidence, w.last_evaluated_at = sc.score, sc.confidence, now
             w.score_version = WALLET_SCORE_VERSION
             w.classification = {"labels": labels}
+            if n_done % batch == 0:          # short transactions: publish and release locks every batch
+                await session.commit()
+                await pacer.pause()
         return stats
 
     async def graph_and_clusters(self, session: AsyncSession, now: datetime) -> dict[str, int]:
@@ -224,7 +222,10 @@ class SmartMoneyEngine:
             moves = await load_moves(session, chain, until=now,
                                      since=now - timedelta(days=self.s.intel_sm_graph_days),
                                      limit=self.s.intel_sm_graph_max_moves)
-            edges = build(moves, extra_infra=self.s.intel_sm_infra_addresses)[: self.s.intel_sm_graph_max_edges]
+            from app.intel.pace import offload
+
+            edges = (await offload(build, moves, extra_infra=self.s.intel_sm_infra_addresses)
+                     )[: self.s.intel_sm_graph_max_edges]
             stats["edges"] += await insert_ignore(session, SmEdge, [e.row() for e in edges], ["edge_key"])
             stored = (await session.execute(select(SmEdge).where(
                 SmEdge.chain == chain, SmEdge.available_at <= now,
@@ -234,7 +235,7 @@ class SmartMoneyEngine:
 
             plain = [SimpleNamespace(src=e.src, dst=e.dst, kind=e.kind, confidence=e.confidence,
                                      available_at=utc(e.available_at), evidence=e.evidence) for e in stored]
-            cl = cluster(plain, now, infra_set(self.s.intel_sm_infra_addresses))
+            cl = await offload(cluster, plain, now, infra_set(self.s.intel_sm_infra_addresses))
             prev = await clustering_at(session, chain, now - timedelta(seconds=1))
             changes = diff(prev.clusters if prev else [], cl.clusters)
             rows = [{"chain": chain, "algo_version": CLUSTER_VERSION, "as_of": now, "cluster_key": c["cluster_key"],
@@ -248,57 +249,76 @@ class SmartMoneyEngine:
         return stats
 
     async def token_scores(self, session: AsyncSession, now: datetime) -> dict[str, int]:
+        """Batched: per batch of snapshots, each token's movements, the buyers' registry events and metrics are
+        read once and looked up as of each snapshot's availability time. One short transaction per batch."""
         from app.intel.features import key
         from app.intel.models import FeatureSnapshot
+        from app.intel.pace import Pacer
         from app.intel.sm import SM_SCORE_VERSION
         from app.intel.sm.accumulation import WalletView, accumulation, sm_score_v2
         from app.intel.sm.insider import indicators
-        from app.intel.sm.models import SmInsiderSignal, SmTokenScore, SmWalletMetrics
+        from app.intel.sm.models import SmInsiderSignal, SmTokenScore
+        from app.intel.sm.pit import ClusterIndex, metrics_index
         from app.intel.sm.registry import events_for, state_at
         from app.intel.store import checkpoint, insert_ignore
 
-        cp = await checkpoint(session, "sm:token_scores")
-        since = int(cp.cursor or 0)
-        snaps = (await session.execute(select(FeatureSnapshot).where(FeatureSnapshot.id > since)
-                                       .order_by(FeatureSnapshot.id).limit(self.s.intel_sm_rows_per_step))
-                 ).scalars().all()
-        stats = {"snapshots": len(snaps), "scores": 0, "insider": 0}
-        if not snaps:
-            return stats
-        rows, ins = [], []
-        for snap in snaps:
-            t = utc(snap.available_at)
-            chain, tok = snap.chain, snap.token_address
-            moves = await load_moves(session, chain, token=tok, until=t)
-            buyers = sorted({m.wallet for m in moves})
-            evs = await events_for(session, chain, buyers, until=t)
-            views: dict[str, WalletView] = {}
-            for w in buyers:
-                met = (await session.execute(select(SmWalletMetrics.score, SmWalletMetrics.confidence,
-                                                    SmWalletMetrics.copyability).where(
-                    SmWalletMetrics.chain == chain, SmWalletMetrics.wallet == w, SmWalletMetrics.as_of <= t)
-                    .order_by(SmWalletMetrics.as_of.desc()).limit(1))).first()
-                views[w] = WalletView(state_at(evs.get(w, []), t), *(met or (None, None, None)))
-            cl = await clustering_at(session, chain, t)
-            f = snap.features or {}
-            launch = None
-            if f.get("token_age_minutes") is not None:
-                launch = utc(snap.observed_at) - timedelta(minutes=float(f["token_age_minutes"]))
-            acc = accumulation(tok, moves, t, views, cl, launch_at=launch)
-            v2 = sm_score_v2(acc, views, data_missing=not moves)
-            comps = snap.score_components or {}
-            rows.append({"score_key": key(chain, tok, t.isoformat(), SM_SCORE_VERSION), "chain": chain,
-                         "token_address": tok, "observed_at": utc(snap.observed_at), "available_at": t,
-                         "version": SM_SCORE_VERSION, "feature_snapshot_id": snap.id,
-                         "v1_points": comps.get("smart_wallets"), "v1_hits": f.get("smart_wallet_hits"),
-                         "v2_score": v2["score"], "components": v2, "accumulation": acc,
-                         "evidence": {"txs": acc["evidence_txs"], "wallet_views": len(views)}})
-            if moves:
-                for i in indicators(tok, moves, as_of=t, launch_at=launch, member_of=cl.member_of if cl else None):
-                    ins.append(i.row(chain, tok, t))
-        stats["scores"] = await insert_ignore(session, SmTokenScore, rows, ["score_key"])
-        stats["insider"] = await insert_ignore(session, SmInsiderSignal, ins, ["signal_key"])
-        cp.cursor = str(snaps[-1].id)
+        pacer = Pacer.from_settings(self.s)
+        stats = {"snapshots": 0, "scores": 0, "insider": 0, "batches": 0}
+        per = max(10, int(self.s.intel_batch_rows) // 2)
+        left = int(self.s.intel_sm_rows_per_step)
+        while left > 0:
+            cp = await checkpoint(session, "sm:token_scores")
+            since = int(cp.cursor or 0)
+            snaps = (await session.execute(select(FeatureSnapshot).where(FeatureSnapshot.id > since)
+                                           .order_by(FeatureSnapshot.id).limit(min(per, left)))).scalars().all()
+            if not snaps:
+                break
+            left -= len(snaps)
+            stats["snapshots"] += len(snaps)
+            rows, ins = [], []
+            for chain in sorted({x.chain for x in snaps}):
+                group = [x for x in snaps if x.chain == chain]
+                hi = max(utc(x.available_at) for x in group)
+                tok_moves: dict[str, list] = defaultdict(list)
+                toks = sorted({x.token_address for x in group})
+                for i in range(0, len(toks), 200):            # one query per 200 tokens
+                    for m in await load_moves(session, chain, tokens=toks[i:i + 200], until=hi):
+                        tok_moves[m.token].append(m)
+                buyers = sorted({m.wallet for ms in tok_moves.values() for m in ms})
+                evs = await events_for(session, chain, buyers, until=hi)
+                mets = await metrics_index(session, chain, buyers, hi)
+                clusters = await ClusterIndex.load(session, chain, hi)
+                for snap in group:
+                    await pacer.tick()
+                    t = utc(snap.available_at)
+                    tok = snap.token_address
+                    moves = [m for m in tok_moves[tok] if m.detected_at <= t]
+                    views = {w: WalletView(state_at(evs.get(w, []), t), *(mets.get(w, t) or (None, None, None)))
+                             for w in sorted({m.wallet for m in moves})}
+                    cl = await clusters.at(t)
+                    f = snap.features or {}
+                    launch = None
+                    if f.get("token_age_minutes") is not None:
+                        launch = utc(snap.observed_at) - timedelta(minutes=float(f["token_age_minutes"]))
+                    acc = accumulation(tok, moves, t, views, cl, launch_at=launch)
+                    v2 = sm_score_v2(acc, views, data_missing=not moves)
+                    comps = snap.score_components or {}
+                    rows.append({"score_key": key(chain, tok, t.isoformat(), SM_SCORE_VERSION), "chain": chain,
+                                 "token_address": tok, "observed_at": utc(snap.observed_at), "available_at": t,
+                                 "version": SM_SCORE_VERSION, "feature_snapshot_id": snap.id,
+                                 "v1_points": comps.get("smart_wallets"), "v1_hits": f.get("smart_wallet_hits"),
+                                 "v2_score": v2["score"], "components": v2, "accumulation": acc,
+                                 "evidence": {"txs": acc["evidence_txs"], "wallet_views": len(views)}})
+                    if moves:
+                        for i in indicators(tok, moves, as_of=t, launch_at=launch,
+                                            member_of=cl.member_of if cl else None):
+                            ins.append(i.row(chain, tok, t))
+            stats["scores"] += await insert_ignore(session, SmTokenScore, rows, ["score_key"])
+            stats["insider"] += await insert_ignore(session, SmInsiderSignal, ins, ["signal_key"])
+            cp.cursor = str(snaps[-1].id)
+            await session.commit()               # one short transaction per batch, cursor with its rows
+            stats["batches"] += 1
+            await pacer.pause()
         return stats
 
     async def copy_outcomes(self, session: AsyncSession, now: datetime) -> dict[str, int]:
@@ -309,19 +329,31 @@ class SmartMoneyEngine:
         ents = (await session.execute(select(SmWalletEntry).where(
             SmWalletEntry.copy_outcomes.is_(None), SmWalletEntry.detected_at <= now - timedelta(hours=1))
             .limit(self.s.intel_sm_rows_per_step))).scalars().all()
+        from app.intel.pace import Pacer
+
+        pacer = Pacer.from_settings(self.s)
         n = 0
+        by_tok: dict[tuple[str, str], list] = defaultdict(list)
         for e in ents:
-            t0 = utc(e.trade_time) or utc(e.detected_at)
-            ticks = (await ticks_for(session, e.chain, [e.token_address], t0 - timedelta(minutes=1),
-                                     t0 + timedelta(hours=2))).get(e.token_address, [])
-            ce = CopyEntry(t0, None, None, float(e.size_usd or 100), e.token_address)
-            res = {}
-            for d in REFERENCE_DELAYS:
-                st, r = copy_return(ce, ticks, d, CopyCosts())
-                res[str(d)] = {"status": st, "net_pct": None if r is None else round(r, 4)}
-            ref = next((res[str(d)]["net_pct"] for d in REFERENCE_DELAYS if res[str(d)]["status"] == "ok"), None)
-            e.copy_outcomes = {"delays": res, "reference_net_pct": ref, "horizon_s": 3600}
-            n += 1
+            by_tok[(e.chain, e.token_address)].append(e)
+        for (chain, tok), group in by_tok.items():
+            t0s = [utc(e.trade_time) or utc(e.detected_at) for e in group]
+            all_ticks = (await ticks_for(session, chain, [tok], min(t0s) - timedelta(minutes=1),
+                                         max(t0s) + timedelta(hours=2))).get(tok, [])
+            for e, t0 in zip(group, t0s):
+                await pacer.tick()
+                ticks = [x for x in all_ticks if t0 - timedelta(minutes=1) <= x.ts <= t0 + timedelta(hours=2)]
+                ce = CopyEntry(t0, None, None, float(e.size_usd or 100), e.token_address)
+                res = {}
+                for d in REFERENCE_DELAYS:
+                    st, r = copy_return(ce, ticks, d, CopyCosts())
+                    res[str(d)] = {"status": st, "net_pct": None if r is None else round(r, 4)}
+                ref = next((res[str(d)]["net_pct"] for d in REFERENCE_DELAYS if res[str(d)]["status"] == "ok"), None)
+                e.copy_outcomes = {"delays": res, "reference_net_pct": ref, "horizon_s": 3600}
+                n += 1
+                if n % max(1, int(self.s.intel_batch_rows)) == 0:
+                    await session.commit()
+                    await pacer.pause()
         return {"entries": n}
 
     # ---- loop --------------------------------------------------------------------------------------------------
@@ -379,11 +411,25 @@ class SmartMoneyEngine:
         await step("graph", lambda s: self.graph_and_clusters(s, now))
 
         async def attr(session):
-            cp = await checkpoint(session, "sm:attribution")
-            res = await attribute_trades(session, self.s, since_id=int(cp.cursor or 0),
-                                         limit=self.s.intel_sm_rows_per_step, now=now)
-            cp.cursor = str(res["last_id"])
-            return res
+            from app.intel.pace import Pacer
+
+            pacer = Pacer.from_settings(self.s)
+            total: dict[str, int] = {}
+            left = int(self.s.intel_sm_rows_per_step)
+            while left > 0:                      # one short transaction per batch, cursor committed with it
+                cp = await checkpoint(session, "sm:attribution")
+                res = await attribute_trades(session, self.s, since_id=int(cp.cursor or 0),
+                                             limit=min(left, int(self.s.intel_batch_rows)), now=now, pacer=pacer)
+                cp.cursor = str(res["last_id"])
+                await session.commit()
+                for k, v in res.items():
+                    if k != "last_id":
+                        total[k] = total.get(k, 0) + v
+                if res["trades"] == 0:
+                    break
+                left -= res["trades"]
+                await pacer.pause()
+            return total
         await step("attribution", attr)
         await step("copy_outcomes", lambda s: self.copy_outcomes(s, now))
         await step("token_scores", lambda s: self.token_scores(s, now))
@@ -436,6 +482,27 @@ class SmartMoneyEngine:
             except Exception:
                 log.exception("intel sm pass failed")
             await asyncio.sleep(self.s.intel_sm_interval_seconds)
+
+
+def _evaluate_one(moves: list, ticks: dict, now: datetime, native: Any, infra: set, size: int,
+                  conf: float | None, have_clusters: bool) -> tuple:
+    """One wallet's pure computation (ledger, copy curve, metrics, labels, score). Runs in a worker thread."""
+    from app.intel.sm.classify import classify_wallet
+    from app.intel.sm.copyability import CopyEntry, copy_curve
+    from app.intel.sm.metrics import trade_returns, wallet_metrics
+    from app.intel.sm.reconstruct import Ledger
+    from app.intel.sm.scoring import score_wallet
+
+    led = Ledger().apply_all(moves)
+    camps = led.campaigns
+    entries = [CopyEntry(c.opened_at, c.closed_at, c.return_pct, float(c.entry_size_usd or 100), c.token)
+               for c in camps if c.closed and c.known_cost and c.closed_detected_at <= now]
+    copy = copy_curve(entries, ticks)
+    m = wallet_metrics(camps, now, copy=copy, native_usd=native)
+    labels = classify_wallet(m, moves, infra=infra, cluster_size=size, cluster_confidence=conf)
+    sc = score_wallet(m, trade_returns(camps, now), now, copyability=copy["copyability"],
+                      cluster_size=size if have_clusters else None)
+    return m, _jsonable(led.summary()), copy, labels, sc
 
 
 def _jsonable(v: Any) -> Any:

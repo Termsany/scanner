@@ -163,54 +163,136 @@ async def bench_capture(url: str, cycles: int, rng) -> dict:
     return res
 
 
+def research_factory(url: str):
+    """The intel session factory the worker would use: the dedicated research pool when this code has one
+    (app.intel.db), else the shared scanner pool (older code). Returns (engine or None, factory, label)."""
+    try:
+        from app.intel.db import research_engine
+    except ImportError:
+        return None, None, "shared_pool"
+    eng = research_engine(get_settings(), url)
+    return eng, async_sessionmaker(eng, expire_on_commit=False), "research_pool"
+
+
 async def bench_contention(url: str, rng) -> dict:
-    """Scanner-like small reads/writes on a non-intel table while capture writes and an SM pass run."""
+    """A scanner-like cycle (8 indexed reads, 1 write, ~3 ms of CPU) on the scanner pool, idle and while the intel
+    workloads run (10 capture writes + one Smart Money pass). Also the event-loop lag: how late a 10 ms timer
+    fires, which separates CPU starvation of the shared event loop from database waits."""
     from app.intel.sm.engine import SmartMoneyEngine
     from app.models import Token
 
     eng, sf = await fresh(url)
+    ieng, isf, pool = research_factory(url)
+    isf = isf or sf
     await seed_wallets(sf, wallets=30, trades=30)
-
+    async with sf() as s:
+        for i in range(400):
+            s.add(Token(chain=Chain.solana, address=f"Seed{i:040d}", symbol="S"))
+        await s.commit()
+    for i in range(10):                       # snapshots for the SM token-score step
+        async with isf() as s:
+            await write_capture(s, cycle(500 + i, rng), research_min_score=50, negative_rate=0.05)
+            await s.commit()
     errors = {"idle": 0, "busy": 0}
 
-    async def scanner_ops(n: int, lat: list, tag: str):
+    async def scanner_cycle(tag: str) -> float:
         from sqlalchemy.exc import OperationalError
 
-        for i in range(n):
-            t = time.perf_counter()
-            try:
-                async with sf() as s:
-                    s.add(Token(chain=Chain.solana, address=f"Scan{rng.random():.12f}{i}"[:44], symbol="S"))
-                    await s.flush()
-                    await s.execute(select(func.count()).select_from(Token))
-                    await s.commit()
-            except OperationalError:           # SQLite: "database is locked" (single writer)
-                errors[tag] += 1
-            lat.append((time.perf_counter() - t) * 1000)
-            await asyncio.sleep(0.005)
+        t = time.perf_counter()
+        try:
+            async with sf() as s:
+                for k in range(8):
+                    await s.execute(select(Token.id).where(Token.chain == Chain.solana,
+                                                           Token.address == f"Seed{rng.randrange(400):040d}"))
+                s.add(Token(chain=Chain.solana, address=f"Scan{rng.random():.12f}"[:44], symbol="S"))
+                await s.commit()
+        except OperationalError:              # SQLite: "database is locked" (single writer)
+            errors[tag] += 1
+        x = 0.0
+        for k in range(30_000):               # ~3 ms of scoring-like CPU
+            x += k * 0.5
+        return (time.perf_counter() - t) * 1000
 
-    idle: list = []
-    await scanner_ops(150, idle, "idle")
-    busy: list = []
+    lags: dict[str, list] = {"idle": [], "busy": [], "busy_capture": [], "busy_sm": []}
+    phase = ["idle"]
+    sub = ["capture"]
+    stop = asyncio.Event()
+
+    async def lag_monitor():
+        while not stop.is_set():
+            t = time.perf_counter()
+            await asyncio.sleep(0.01)
+            v = max(0.0, (time.perf_counter() - t) * 1000 - 10)     # Windows timers may fire early: clip at 0
+            lags[phase[0]].append(v)
+            if phase[0] == "busy":
+                lags["busy_" + sub[0]].append(v)
+
+    mon = asyncio.create_task(lag_monitor())
+    idle = [await scanner_cycle("idle") for _ in range(80)]
+    phase[0] = "busy"
     st = get_settings().model_copy(update={"intel_sm_enabled": True})
+    done = asyncio.Event()
+
+    load_caps = [cycle(1000 + i, rng) for i in range(10)]    # generated before timing (synthetic data is CPU)
 
     async def intel_load():
-        for i in range(10):
-            async with sf() as s:
-                await write_capture(s, cycle(1000 + i, rng), research_min_score=50, negative_rate=0.05)
-                await s.commit()
-        t = time.perf_counter()
-        r = await SmartMoneyEngine(st, sf).run_once(T0 + timedelta(days=5))
-        return (time.perf_counter() - t), r
+        try:
+            for cap in load_caps:
+                async with isf() as s:
+                    await write_capture(s, cap, research_min_score=50, negative_rate=0.05)
+                    await s.commit()
+            sub[0] = "sm"
+            t = time.perf_counter()
+            r = await SmartMoneyEngine(st, isf).run_once(T0 + timedelta(days=5))
+            return (time.perf_counter() - t), r
+        finally:
+            done.set()
 
-    (sm_s, sm_out), _ = await asyncio.gather(intel_load(), scanner_ops(150, busy, "busy"))
+    async def busy_cycles():
+        out = []
+        while not done.is_set() or len(out) < 80:
+            out.append(await scanner_cycle("busy"))
+        return out
+
+    (sm_s, sm_out), busy = await asyncio.gather(intel_load(), busy_cycles())
+    stop.set()
+    await mon
     await eng.dispose()
-    return {"scanner_op_ms_idle": {"p50": pct(idle, .5), "p95": pct(idle, .95)},
-            "scanner_op_ms_with_intel": {"p50": pct(busy, .5), "p95": pct(busy, .95)},
-            "scanner_op_errors": errors,
+    if ieng is not None:
+        await ieng.dispose()
+
+    def summ(xs):
+        return {"n": len(xs), "p50": pct(xs, .5), "p95": pct(xs, .95), "p99": pct(xs, .99),
+                "max": round(max(xs), 3) if xs else None}
+    p95i, p95b = pct(idle, .95), pct(busy, .95)
+    return {"intel_pool": pool,
+            "scanner_cycle_ms_idle": summ(idle), "scanner_cycle_ms_with_intel": summ(busy),
+            "scanner_cycle_p95_degradation_pct": round((p95b / p95i - 1) * 100, 1) if p95i else None,
+            "event_loop_lag_ms_idle": summ(lags["idle"]), "event_loop_lag_ms_with_intel": summ(lags["busy"]),
+            "event_loop_lag_ms_during_capture": summ(lags["busy_capture"]),
+            "event_loop_lag_ms_during_sm_pass": summ(lags["busy_sm"]),
+            "scanner_errors": errors,
             "sm_engine_pass_s": round(sm_s, 3),
             "sm_engine_steps_s": sm_out.get("_timing_s"),
             "sm_engine_errors": [k for k, v in sm_out.items() if isinstance(v, dict) and "error" in v]}
+
+
+async def bench_memory(rng) -> dict:
+    """Python heap growth over 40 capture builds (steady state: should stay flat)."""
+    import gc
+    import tracemalloc
+
+    from app.intel.capture import build_records
+
+    tracemalloc.start()
+    sizes = []
+    for i in range(40):
+        build_records(cycle(2000 + i, rng), research_min_score=50, negative_rate=0.05, shadow=False,
+                      max_rows=2000, full=True, recent=set())
+        gc.collect()
+        sizes.append(tracemalloc.get_traced_memory()[0])
+    tracemalloc.stop()
+    return {"heap_kb_after_10": round(sizes[9] / 1024), "heap_kb_after_40": round(sizes[-1] / 1024)}
 
 
 async def seed_wallets(sf, wallets: int, trades: int) -> None:
@@ -241,14 +323,18 @@ async def main() -> None:
     ap.add_argument("--db", default=None)
     ap.add_argument("--cycles", type=int, default=60)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--only", default=None, help="contention: run only the contention benchmark")
     a = ap.parse_args()
     url = a.db or "sqlite+aiosqlite:///" + os.path.join(tempfile.mkdtemp(), "bench.db").replace("\\", "/")
     rng = random.Random(42)
     out = {"synthetic": True, "note": "synthetic workload on this machine; not a production measurement",
            "db": url.split("://")[0], "python": sys.version.split()[0]}
-    out["handover"] = await bench_handover(rng)
-    out["capture"] = await bench_capture(url, a.cycles, rng)
+    if a.only != "contention":
+        out["handover"] = await bench_handover(rng)
+        out["capture"] = await bench_capture(url, a.cycles, rng)
     out["contention"] = await bench_contention(url, rng)
+    if a.only != "contention":
+        out["memory"] = await bench_memory(rng)
     txt = json.dumps(out, indent=1, default=str)
     print(txt)
     if a.out:

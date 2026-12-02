@@ -556,6 +556,16 @@ class Settings(BaseSettings):
     intel_sm_infra_addresses: list[str] = Field(default_factory=list)  # extra exchange / bridge / router addresses (never clustered)
     intel_sm_retention_days: int = 180           # wallet movements, edges, metrics, cluster snapshots
     intel_max_db_sessions: int = 2               # concurrent DB sessions all intel background work may hold
+    # Research database pool (Phase 5): intel work uses its own small pool, never the scanner's, with server-side
+    # limits so a slow research query is cancelled instead of holding locks or connections.
+    intel_db_pool_size: int = 2                  # research connections (no overflow)
+    intel_db_pool_timeout_s: float = 10.0        # wait for a research connection, then skip the step
+    intel_db_statement_timeout_ms: int = 15_000  # PostgreSQL: cancel a research statement after this
+    intel_db_lock_timeout_ms: int = 2_000        # PostgreSQL: never wait long on a lock the scanner holds
+    intel_db_idle_tx_timeout_ms: int = 60_000    # PostgreSQL: end a research transaction left idle
+    intel_batch_rows: int = 250                  # rows per research transaction (short transactions)
+    intel_yield_ms: float = 4.0                  # research CPU slice before yielding the event loop
+    intel_pause_ms: float = 5.0                  # pause between research batches (scanner goes first)
 
     log_level: str = "INFO"
 

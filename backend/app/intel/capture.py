@@ -224,8 +224,11 @@ async def write_capture(session: AsyncSession, cap: CycleCapture, *, research_mi
             select(SignalEvent.strategy_id, SignalEvent.chain, SignalEvent.token_address)
             .where(SignalEvent.signal_time > since, SignalEvent.signal_time <= t,
                    SignalEvent.token_address.in_(tl[i:i + 500])))).all())
-    rec = build_records(cap, research_min_score=research_min_score, negative_rate=negative_rate, shadow=shadow,
-                        max_rows=max_rows, full=full, recent=recent)
+    from app.intel.pace import offload
+
+    # building ~1,000 rows is pure CPU: a worker thread keeps the scanner's event loop free meanwhile
+    rec = await offload(build_records, cap, research_min_score=research_min_score, negative_rate=negative_rate,
+                        shadow=shadow, max_rows=max_rows, full=full, recent=recent)
     stats = {"observations": 0, "snapshots": 0, "events": 0, "duplicates": 0, "suppressed": rec["suppressed"]}
 
     snaps = rec["snapshots"]

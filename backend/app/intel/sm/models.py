@@ -94,7 +94,8 @@ class SmWalletTx(Base):
     __tablename__ = "intel_sm_wallet_txs"
     __table_args__ = (UniqueConstraint("tx_key", name="uq_intel_sm_tx_key"),
                       Index("ix_intel_sm_tx_wallet_time", "chain", "wallet", "block_time"),
-                      Index("ix_intel_sm_tx_token_time", "chain", "token_address", "block_time"))
+                      Index("ix_intel_sm_tx_token_time", "chain", "token_address", "block_time"),
+                      Index("ix_intel_sm_tx_chain_time", "chain", "block_time"))     # graph window scan
 
     id: Mapped[int] = mapped_column(BigId, primary_key=True, autoincrement=True)
     tx_key: Mapped[str] = mapped_column(String(64))          # sha256(chain|tx_hash|wallet|token|leg)
@@ -150,7 +151,7 @@ class SmEdge(Base):
     __tablename__ = "intel_sm_edges"
     __table_args__ = (UniqueConstraint("edge_key", name="uq_intel_sm_edge_key"),
                       Index("ix_intel_sm_edge_src", "chain", "src"), Index("ix_intel_sm_edge_dst", "chain", "dst"),
-                      Index("ix_intel_sm_edge_avail", "available_at"))
+                      Index("ix_intel_sm_edge_avail", "chain", "available_at"))
 
     id: Mapped[int] = mapped_column(BigId, primary_key=True, autoincrement=True)
     edge_key: Mapped[str] = mapped_column(String(64))
@@ -192,7 +193,8 @@ class SmWalletEntry(Base):
     __tablename__ = "intel_sm_wallet_entries"
     __table_args__ = (UniqueConstraint("entry_key", name="uq_intel_sm_entry_key"),
                       Index("ix_intel_sm_entry_wallet", "chain", "wallet"),
-                      Index("ix_intel_sm_entry_token", "chain", "token_address"))
+                      Index("ix_intel_sm_entry_token", "chain", "token_address"),
+                      Index("ix_intel_sm_entry_detected", "detected_at"))       # copy-outcome backlog
 
     id: Mapped[int] = mapped_column(BigId, primary_key=True, autoincrement=True)
     entry_key: Mapped[str] = mapped_column(String(64))       # sha256(chain|wallet|token|tx_hash)

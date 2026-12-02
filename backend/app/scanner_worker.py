@@ -655,7 +655,10 @@ class Scanner:
         # holds, written in the background; never blocks or changes scoring and signals.
         from app.intel.capture import CaptureDispatcher
 
-        self.intel = CaptureDispatcher(self.settings, SessionLocal)
+        from app.intel.db import research_sessionmaker
+
+        # research writes use their own small pool (app.intel.db), never the scanner's connections
+        self.intel = CaptureDispatcher(self.settings, research_sessionmaker(self.settings))
 
     # ---- 1. discovery ---------------------------------------------------
     async def discover(self, stats: CycleStats) -> dict[tuple[Chain, str], set[str]]:
@@ -1089,6 +1092,9 @@ async def _main(once: bool) -> None:
             from app.loop_watch import watch_loop
             from app.intel.outcomes import OutcomeTracker, dexscreener_fetch
             from app.intel.sm.engine import from_settings as sm_engine
+            from app.intel.db import research_sessionmaker
+
+            research = research_sessionmaker(scanner.settings)   # own small pool; scanner connections untouched
 
             await asyncio.gather(scanner.run_forever(), tracker.run_forever(),
                                  PerformanceTracker(scanner.gecko, scanner.settings).run_forever(),
@@ -1101,10 +1107,10 @@ async def _main(once: bool) -> None:
                                  PaperGrad(scanner.settings).run_forever(),
                                  PaperCurve(scanner.settings).run_forever(),
                                  # research only; returns at once unless INTEL_OUTCOMES_ENABLED
-                                 OutcomeTracker(scanner.settings, SessionLocal,
+                                 OutcomeTracker(scanner.settings, research,
                                                 dexscreener_fetch(scanner.dex)).run_forever(),
                                  # research only (shadow); returns at once unless INTEL_SM_ENABLED
-                                 sm_engine(scanner.settings, SessionLocal, scanner.cache).run_forever(),
+                                 sm_engine(scanner.settings, research, scanner.cache).run_forever(),
                                  watch_loop(scanner.settings))
     finally:
         await tracker.close()
