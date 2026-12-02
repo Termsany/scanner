@@ -380,15 +380,16 @@ def _check_code(user: User, code: str | None, request: Request) -> None:
     from app.accounts import decrypt_key
     from app.users import totp_check
 
-    if too_many("cf:" + str(user.id)):
+    if too_many("totp:" + str(user.id)):
         raise HTTPException(429, "Too many wrong codes, try again in 15 minutes")
     if not user.totp_enabled or not user.totp_secret_enc:
         raise HTTPException(403, "Turn on two-step codes first (Security, on this page)")
     step = totp_check(decrypt_key(get_settings(), user.totp_secret_enc), code or "", user.totp_last_step)
     if step is None:
-        failed("cf:" + str(user.id), "ip:" + ip_of(request))
+        failed("totp:" + str(user.id), "ip:" + ip_of(request))
         raise HTTPException(401, "Wrong or already used code: wait for the next one in your authenticator app")
     user.totp_last_step = step
+    cleared("totp:" + str(user.id))
 
 
 class SellIn(BaseModel):
