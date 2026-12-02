@@ -22,6 +22,12 @@ from app.intel.models import BigId, Dec, RawUnits
 from app.models import Base, utcnow
 
 
+def Price() -> Dec:  # noqa: N802 - reads like a type
+    """Tiny per-token prices (pump.fun ~1e-8 SOL): 40 decimal places keep a full 28-digit Decimal on PostgreSQL
+    (the default NUMERIC(38, 18) would keep only ~10 significant digits)."""
+    return Dec(60, 40)
+
+
 class EdEvent(Base):
     """One normalized discovery event (TOKEN_CREATED, POOL_CREATED, FIRST_TRADE, SWAP, LIQUIDITY_ADDED,
     LIQUIDITY_REMOVED, BONDING_CURVE_PROGRESS, TOKEN_GRADUATED, WALLET_ENTRY, WALLET_EXIT)."""
@@ -76,8 +82,8 @@ class EdTick(Base):
     token_raw: Mapped[Decimal | None] = mapped_column(RawUnits(), nullable=True)
     token_decimals: Mapped[int] = mapped_column(Integer, default=6)
     quote_raw: Mapped[Decimal | None] = mapped_column(RawUnits(), nullable=True)   # lamports
-    price_native: Mapped[Decimal | None] = mapped_column(Dec(), nullable=True)     # SOL per whole token
-    price_usd: Mapped[Decimal | None] = mapped_column(Dec(), nullable=True)
+    price_native: Mapped[Decimal | None] = mapped_column(Price(), nullable=True)     # SOL per whole token
+    price_usd: Mapped[Decimal | None] = mapped_column(Price(), nullable=True)
     usd_source: Mapped[str | None] = mapped_column(String(24), nullable=True)     # sol_series | None (missing)
     liquidity_native_raw: Mapped[Decimal | None] = mapped_column(RawUnits(), nullable=True)
     provider: Mapped[str] = mapped_column(String(32))
@@ -96,10 +102,10 @@ class EdTickBar(Base):
     token_address: Mapped[str] = mapped_column(String(64))
     minute: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     provider: Mapped[str] = mapped_column(String(32))
-    open_native: Mapped[Decimal | None] = mapped_column(Dec(), nullable=True)
-    high_native: Mapped[Decimal | None] = mapped_column(Dec(), nullable=True)
-    low_native: Mapped[Decimal | None] = mapped_column(Dec(), nullable=True)
-    close_native: Mapped[Decimal | None] = mapped_column(Dec(), nullable=True)
+    open_native: Mapped[Decimal | None] = mapped_column(Price(), nullable=True)
+    high_native: Mapped[Decimal | None] = mapped_column(Price(), nullable=True)
+    low_native: Mapped[Decimal | None] = mapped_column(Price(), nullable=True)
+    close_native: Mapped[Decimal | None] = mapped_column(Price(), nullable=True)
     n_ticks: Mapped[int] = mapped_column(Integer, default=0)
     n_swaps: Mapped[int] = mapped_column(Integer, default=0)
     buy_quote_raw: Mapped[Decimal | None] = mapped_column(RawUnits(), nullable=True)
