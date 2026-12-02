@@ -150,7 +150,7 @@ class FeatureSnapshot(Base):
     score_hard_fail: Mapped[str | None] = mapped_column(String(40), nullable=True)
     score_components: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)  # key -> points
     features: Mapped[dict[str, Any]] = mapped_column(JSON)          # name -> value (None = unknown)
-    provenance: Mapped[dict[str, Any]] = mapped_column(JSON)        # name -> {provider, fetched_at, status}
+    provenance: Mapped[dict[str, Any]] = mapped_column(JSON)        # compact: features.compact_provenance
     missing_fields: Mapped[list[Any]] = mapped_column(JSON, default=list)
     stale_fields: Mapped[list[Any]] = mapped_column(JSON, default=list)
     n_missing: Mapped[int] = mapped_column(Integer, default=0)

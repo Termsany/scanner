@@ -105,8 +105,15 @@ def regime(changes: list[float]) -> tuple[str, float | None, float | None]:
 
 
 def build_records(cap: CycleCapture, *, research_min_score: int, negative_rate: float,
-                  shadow: bool, max_rows: int) -> dict[str, list[dict[str, Any]]]:
-    """Pure: the rows one cycle produces. Events reference snapshots by snapshot_key (ids come later)."""
+                  shadow: bool, max_rows: int, full: bool = True,
+                  recent: set[tuple[str, str, str]] | None = None) -> dict[str, Any]:
+    """Pure: the rows one cycle produces. Events reference snapshots by snapshot_key (ids come later).
+
+    full=False (cycles between INTEL_CAPTURE_EVERY_N_CYCLES): only candidates that produce an event are written.
+    recent: (strategy, chain, token) that already had an event inside the cooldown -> no new event (V1 signals,
+    which mirror the real signals table, are never suppressed)."""
+    recent = recent or set()
+    suppressed = 0
     t = F.utc(cap.observed_at)
     obs: list[dict[str, Any]] = []
     snaps: dict[str, dict[str, Any]] = {}
@@ -123,16 +130,19 @@ def build_records(cap: CycleCapture, *, research_min_score: int, negative_rate: 
                 "chain": _cv(chain), "token_address": addr, "discovery_sources": sources, "observed_at": t,
                 "provider": "dexscreener", "symbol": (getattr(m, "symbol", "") or "")[:64] if m else ""}
         if m is None:
-            obs.append({**base, "stage": "DISCOVERED", "reject_reason": "no_market_data"})
+            if full:
+                obs.append({**base, "stage": "DISCOVERED", "reject_reason": "no_market_data"})
             continue
         snap = F.build_features(m, s.sec if s else None, s.sm if s else None, s.score if s else None, t)
-        snaps[snap["snapshot_key"]] = snap
         if s is None:
-            obs.append({**base, "stage": "REJECTED", "reject_reason": cap.rejected.get(k, "filtered"),
-                        "_snap": snap["snapshot_key"]})
+            if full:
+                snaps[snap["snapshot_key"]] = snap
+                obs.append({**base, "stage": "REJECTED", "reject_reason": cap.rejected.get(k, "filtered"),
+                            "_snap": snap["snapshot_key"]})
             continue
+        n_before = len(events)
         total = int(s.score.total)
-        obs.append({**base, "stage": "EVALUATED", "reject_reason": None if s.signal_id else s.reason,
+        this_obs = ({**base, "stage": "EVALUATED", "reject_reason": None if s.signal_id else s.reason,
                     "score_total": total, "score_version": s.score.version, "signalled": s.signal_id is not None,
                     "legacy_signal_id": s.signal_id, "_snap": snap["snapshot_key"]})
         common = {"chain": _cv(chain), "token_address": addr, "symbol": base["symbol"], "signal_time": t,
@@ -154,7 +164,9 @@ def build_records(cap: CycleCapture, *, research_min_score: int, negative_rate: 
                 weight = 1.0
             elif sampled(ek, negative_rate):
                 weight = 1.0 / negative_rate
-            if weight is not None:
+            if weight is not None and (sid, _cv(chain), addr) in recent:
+                suppressed += 1
+            elif weight is not None:
                 events.append({**common, "event_key": ek, "strategy_id": sid, "strategy_version": ver,
                                "mode": "research", "decision": "rejected", "score": float(total),
                                "sample_weight": weight, "state": State.TRACKING,
@@ -168,6 +180,9 @@ def build_records(cap: CycleCapture, *, research_min_score: int, negative_rate: 
                     val = None
                 if val is None or val < sc.threshold:
                     continue
+                if (sc.strategy_id, _cv(chain), addr) in recent:
+                    suppressed += 1
+                    continue
                 events.append({**common, "event_key": F.key(sc.strategy_id, sc.version, _cv(chain), addr,
                                                             cap.cycle_id),
                                "strategy_id": sc.strategy_id, "strategy_version": sc.version, "mode": "shadow",
@@ -175,29 +190,43 @@ def build_records(cap: CycleCapture, *, research_min_score: int, negative_rate: 
                                "state": State.TRACKING,
                                "state_history": path([State.DISCOVERED, State.EVALUATED, State.SIGNALLED,
                                                       State.TRACKING], t)})
+        if full or len(events) > n_before:
+            snaps[snap["snapshot_key"]] = snap
+            obs.append(this_obs)
 
     regimes = []
     by_chain: dict[str, list[float]] = {}
     for m in cap.with_market.values():
         by_chain.setdefault(_cv(m.chain), []).append(m.price_change_h1)
     bucket = t.replace(minute=t.minute - t.minute % REGIME_BUCKET_MIN, second=0, microsecond=0)
-    for chain, changes in by_chain.items():
+    for chain, changes in (by_chain.items() if full else ()):
         label, med, up = regime(changes)
         vol = sum((m.volume_h1 or 0.0) for m in cap.with_market.values() if _cv(m.chain) == chain)
         regimes.append({"chain": chain, "bucket_start": bucket, "method_version": REGIME_VERSION, "regime": label,
                         "n_candidates": len(changes), "median_change_h1": med, "share_up_h1": up,
                         "total_volume_h1": _dec(round(vol, 2)), "observed_at": t})
-    return {"observations": obs, "snapshots": list(snaps.values()), "events": events, "regimes": regimes}
+    return {"observations": obs, "snapshots": list(snaps.values()), "events": events, "regimes": regimes,
+            "suppressed": suppressed}
 
 
 async def write_capture(session: AsyncSession, cap: CycleCapture, *, research_min_score: int = 50,
                         negative_rate: float = 0.05, shadow: bool = False, cooldown_s: int = 3600,
-                        max_rows: int = 2000) -> dict[str, int]:
+                        max_rows: int = 2000, full: bool = True) -> dict[str, int]:
     """Write one cycle idempotently. Re-running the same cycle inserts nothing new."""
-    rec = build_records(cap, research_min_score=research_min_score, negative_rate=negative_rate, shadow=shadow,
-                        max_rows=max_rows)
     t = F.utc(cap.observed_at)
-    stats = {"observations": 0, "snapshots": 0, "events": 0, "duplicates": 0, "suppressed": 0}
+    # duplicate suppression: one event per (strategy, token) per cooldown, across cycles and restarts
+    since = t - timedelta(seconds=cooldown_s)
+    tokens = {a for _, a in cap.candidates}
+    recent: set[tuple[str, str, str]] = set()
+    tl = list(tokens)
+    for i in range(0, len(tl), 500):
+        recent |= set((await session.execute(
+            select(SignalEvent.strategy_id, SignalEvent.chain, SignalEvent.token_address)
+            .where(SignalEvent.signal_time > since, SignalEvent.signal_time <= t,
+                   SignalEvent.token_address.in_(tl[i:i + 500])))).all())
+    rec = build_records(cap, research_min_score=research_min_score, negative_rate=negative_rate, shadow=shadow,
+                        max_rows=max_rows, full=full, recent=recent)
+    stats = {"observations": 0, "snapshots": 0, "events": 0, "duplicates": 0, "suppressed": rec["suppressed"]}
 
     snaps = rec["snapshots"]
     stats["snapshots"] = await insert_ignore(session, FeatureSnapshot, snaps, ["snapshot_key"])
@@ -211,21 +240,10 @@ async def write_capture(session: AsyncSession, cap: CycleCapture, *, research_mi
     stats["observations"] = await insert_ignore(session, CandidateObservation, obs, ["observation_key"])
     stats["duplicates"] += len(obs) - stats["observations"]
 
-    # duplicate suppression: one event per (strategy, token) per cooldown, across cycles and restarts
     events = rec["events"]
     if events:
-        since = t - timedelta(seconds=cooldown_s)
-        recent = set((await session.execute(
-            select(SignalEvent.strategy_id, SignalEvent.chain, SignalEvent.token_address)
-            .where(SignalEvent.signal_time > since, SignalEvent.signal_time <= t,
-                   SignalEvent.token_address.in_({e["token_address"] for e in events}))
-        )).all())
         keep = []
         for e in events:
-            # V1 signals mirror the real signals table (its own cooldown already applied): never suppressed here
-            if e["mode"] != "production_v1" and (e["strategy_id"], e["chain"], e["token_address"]) in recent:
-                stats["suppressed"] += 1
-                continue
             e = dict(e)
             e["feature_snapshot_id"] = sid.get(e.pop("_snap", None) or "")
             keep.append(e)
@@ -260,6 +278,7 @@ class CaptureDispatcher:
         self.session_factory = session_factory
         self._task: asyncio.Task | None = None
         self.dropped = 0
+        self._n = 0
 
     @property
     def enabled(self) -> bool:
@@ -272,7 +291,10 @@ class CaptureDispatcher:
             self.dropped += 1
             log.warning("intel capture still running; cycle %s dropped (%d so far)", cap.cycle_id, self.dropped)
             return False
-        self._task = asyncio.create_task(self._run(cap), name="intel-capture")
+        every = max(1, int(getattr(self.settings, "intel_capture_every_n_cycles", 1)))
+        full = self._n % every == 0
+        self._n += 1
+        self._task = asyncio.create_task(self._run(cap, full), name="intel-capture")
         return True
 
     async def _note_drop(self, cycle_id: str) -> None:
@@ -283,7 +305,7 @@ class CaptureDispatcher:
         except Exception:
             log.debug("could not record dropped capture", exc_info=True)
 
-    async def _run(self, cap: CycleCapture) -> None:
+    async def _run(self, cap: CycleCapture, full: bool = True) -> None:
         s = self.settings
         try:
             async with asyncio.timeout(s.intel_capture_timeout_seconds):
@@ -291,7 +313,8 @@ class CaptureDispatcher:
                     stats = await write_capture(
                         session, cap, research_min_score=s.intel_research_min_score,
                         negative_rate=s.intel_negative_sample_rate, shadow=s.intel_shadow_enabled,
-                        cooldown_s=s.intel_research_cooldown_seconds, max_rows=s.intel_capture_max_per_cycle)
+                        cooldown_s=s.intel_research_cooldown_seconds, max_rows=s.intel_capture_max_per_cycle,
+                        full=full)
                     if self.dropped:
                         dq(session, "capture_dropped", count=self.dropped, detail={"before": cap.cycle_id})
                         self.dropped = 0

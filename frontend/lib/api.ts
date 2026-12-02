@@ -37,6 +37,10 @@ import type {
   CurveBotIn,
   CurveRuleIn,
   CurveRuleOut,
+  ResearchBaseline,
+  ResearchHealth,
+  BacktestRunOut,
+  BacktestDetail,
 } from "./types";
 
 // Empty string = same origin (production behind nginx: /api and /ws are proxied to the backend).
@@ -471,4 +475,16 @@ export const api = {
       body: JSON.stringify({ chain, address }),
       signal,
     }),
+
+  // ---- research (admin + second factor; simulated results are labelled as such) ----
+  researchHealth: (password: string, signal?: AbortSignal) =>
+    request<ResearchHealth>("/api/research/health", { ...adm(password), signal }),
+  researchBaseline: (password: string, horizon: string, signal?: AbortSignal) =>
+    request<ResearchBaseline>(`/api/research/baseline${qs({ horizon })}`, { ...adm(password), signal }),
+  researchBacktests: (password: string, signal?: AbortSignal) =>
+    request<{ items: BacktestRunOut[] }>("/api/research/backtests", { ...adm(password), signal }),
+  researchBacktest: (password: string, runId: string, signal?: AbortSignal) =>
+    request<BacktestDetail>(`/api/research/backtests/${encodeURIComponent(runId)}?trades=0`, { ...adm(password), signal }),
+  researchRunBacktest: (password: string, body: Record<string, unknown>) =>
+    request<BacktestRunOut>("/api/research/backtests", { method: "POST", body: JSON.stringify(body), ...adm(password) }),
 };

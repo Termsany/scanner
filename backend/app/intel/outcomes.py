@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Iterable
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.intel import OUTCOME_VERSION
@@ -44,7 +44,14 @@ GAP_LIMIT_S = 300
 RUG_LIQ_DROP_PCT = 80.0
 RUG_PRICE_DROP_PCT = 90.0
 MIN_SELLABLE_LIQ_USD = 1_000.0
-DEFAULT_ROUNDTRIP_COST_PCT = 2.5     # 2 x (0.25 % DEX fee + ~1 % slippage) for a small research-sized order
+DEFAULT_ROUNDTRIP_COST_PCT = 2.5
+# how often a tracked token is priced, by the age of its youngest open event (storage: see DATA_DICTIONARY.md).
+# Each step stays inside the tolerance of the horizons it serves (tolerance_s).
+CADENCE = ((3600, 0), (24 * 3600, 300), (10**9, 1800))     # (age below, seconds between prices)
+
+
+def cadence_s(age_s: float) -> int:
+    return next(c for limit, c in CADENCE if age_s < limit)     # 2 x (0.25 % DEX fee + ~1 % slippage) for a small research-sized order
 
 
 def tolerance_s(h: int) -> int:
@@ -292,10 +299,27 @@ class OutcomeTracker:
             events = (await session.execute(
                 select(SignalEvent).where(SignalEvent.state == State.TRACKING)
                 .order_by(SignalEvent.signal_time).limit(20_000))).scalars().all()
-            tokens: dict[str, list[str]] = {}
+            youngest: dict[tuple[str, str], float] = {}
             for ev in events:
-                if now <= utc(ev.track_until or now) and ev.token_address not in tokens.get(ev.chain, []):
-                    tokens.setdefault(ev.chain, []).append(ev.token_address)
+                if now <= utc(ev.track_until or now):
+                    k = (ev.chain, ev.token_address)
+                    age = (now - utc(ev.signal_time)).total_seconds()
+                    youngest[k] = min(age, youngest.get(k, age))
+            last_px: dict[tuple[str, str], datetime] = {}
+            keys = list(youngest)
+            for i in range(0, len(keys), 500):
+                part = [a for _, a in keys[i:i + 500]]
+                for c, a, ts in (await session.execute(
+                        select(PriceObservation.chain, PriceObservation.token_address, func.max(PriceObservation.ts))
+                        .where(PriceObservation.source == "dexscreener", PriceObservation.token_address.in_(part))
+                        .group_by(PriceObservation.chain, PriceObservation.token_address))).all():
+                    last_px[(c, a)] = utc(ts)
+            tokens: dict[str, list[str]] = {}
+            for (c, a), age in sorted(youngest.items(), key=lambda kv: kv[1]):     # youngest (tightest) first
+                lp = last_px.get((c, a))
+                if lp is None or (now - lp).total_seconds() + 1 >= cadence_s(age):
+                    tokens.setdefault(c, []).append(a)
+            stats["skipped_cadence"] = len(youngest) - sum(len(v) for v in tokens.values())
             n = 0
             for chain, addrs in tokens.items():
                 addrs = addrs[: max(0, self.settings.intel_outcome_max_tokens - n)]

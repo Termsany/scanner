@@ -111,7 +111,7 @@ def test_legacy_import_is_point_in_time_idempotent_and_resumable():
     assert len(snaps) == 6
     for sn in snaps:
         assert sn.features["is_honeypot"] is None                         # later audit never leaks back
-        assert sn.provenance["is_honeypot"]["status"] == "not_point_in_time"
+        assert F.field_provenance(sn.provenance, "is_honeypot")["status"] == "not_point_in_time"
         assert sn.source == "legacy_import" and F.utc(sn.available_at) <= F.utc(sn.observed_at)
         assert sn.features["curve_status"] == "graduated"
     v1 = [e for e in evs if e.strategy_id == "v1_baseline"]

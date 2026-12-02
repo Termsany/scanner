@@ -103,7 +103,7 @@ def legacy_snapshot(token: Any, rec: Any, snap: Any | None, audit: Any | None) -
              getattr(rec.badge, "value", rec.badge), "score_hard_fail": bd.get("hard_fail"), "score_components": comps}
     return {"snapshot_key": F.key(_cv(token.chain), token.address, t.isoformat(), FEATURE_SCHEMA_VERSION),
             "chain": _cv(token.chain), "token_address": token.address,
-            "feature_schema_version": FEATURE_SCHEMA_VERSION, **score, "features": feats, "provenance": prov,
+            "feature_schema_version": FEATURE_SCHEMA_VERSION, **score, "features": feats, "provenance": F.compact_provenance(prov),
             "missing_fields": missing, "stale_fields": [], "n_missing": len(missing),
             "content_hash": F.canonical_hash({"features": feats, **score}), "observed_at": t, "available_at": available,
             "event_time": None, "source": "legacy_import", "_lookahead_blocked": lookahead_blocked}

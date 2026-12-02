@@ -514,6 +514,7 @@ class Settings(BaseSettings):
     intel_capture_enabled: bool = False          # snapshot every scanner candidate (rejected ones too)
     intel_capture_timeout_seconds: float = 20.0  # a capture batch that takes longer is dropped (scanner unaffected)
     intel_capture_max_per_cycle: int = 2_000     # candidates written per cycle at most
+    intel_capture_every_n_cycles: int = 5        # all candidates every Nth cycle; event-producing ones every cycle
     intel_research_min_score: int = 50           # evaluated candidates at/above this get a tracked research event
     intel_negative_sample_rate: float = 0.05     # share of lower-scored candidates tracked too (recall estimates)
     intel_research_cooldown_seconds: int = 3_600 # one research event per token per hour (duplicate suppression)

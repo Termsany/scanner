@@ -1013,3 +1013,105 @@ export interface CurveBotIn {
   exit_at: number | null;
   tp_pct: number | null;
 }
+
+// ---- Research (Intelligence V2, admin only) ----------------------------------------------------------------
+export interface ResearchGroup {
+  n_events: number;
+  n_complete: number;
+  n_unavailable: number;
+  n_pending: number;
+  insufficient: boolean;
+  gross_mean_pct: number | null;
+  net_mean_pct: number | null;
+  net_mean_ci: [number, number] | null;
+  net_median_pct: number | null;
+  net_win_rate: number | null;
+  net_win_rate_ci: [number, number] | null;
+  target_before_stop_rate: number | null;
+  target_before_stop_ci: [number, number] | null;
+  n_ambiguous: number;
+  rug_rate: number | null;
+}
+
+export interface ResearchBaseline {
+  measured: boolean;
+  simulated: boolean;
+  horizon: string;
+  label: string;
+  period: [string | null, string | null];
+  n_events: number;
+  n_v1_signals: number;
+  enough_data: boolean;
+  note: string;
+  overall_v1: ResearchGroup;
+  signal_level: {
+    n_labelled: number;
+    n_unknown_label: number;
+    precision: number | null;
+    precision_ci: [number, number] | null;
+    recall: number | null;
+    fpr: number | null;
+    recall_valid: boolean;
+    insufficient: boolean;
+  };
+  breakdowns: Record<string, Record<string, ResearchGroup>>;
+}
+
+export interface ResearchHealth {
+  flags: Record<string, boolean | number>;
+  throughput: { observations_1h: number; observations_24h: number; events_24h_by_mode: Record<string, number> };
+  freshness: { last_observation_age_s: number | null; last_outcome_age_s: number | null };
+  missing_feature_rate_24h: number | null;
+  provider_failures_24h: Record<string, number>;
+  rate_limited_24h: Record<string, number>;
+  duplicates_24h: number;
+  captures_dropped_24h: number;
+  outcome_backlog: { tracking: number; overdue: number };
+  backtests: { queued: number; running: number; failed_recent: number; duration_s_avg: number | null; duration_s_max: number | null };
+  storage_rows: Record<string, number>;
+  workers: Record<string, { status: string; heartbeat_age_s: number | null; cursor: string | null }>;
+}
+
+export interface BacktestRunOut {
+  run_id: string;
+  status: "queued" | "running" | "done" | "failed";
+  simulated: true;
+  strategy_id: string;
+  strategy_version: string;
+  dataset_version: string | null;
+  config_hash: string;
+  seed: number;
+  git_commit: string | null;
+  split: string | null;
+  n_events: number | null;
+  n_trades: number | null;
+  error: string | null;
+  created_at: string;
+  duration_s: number | null;
+}
+
+export interface TradeStats {
+  n: number;
+  insufficient: boolean;
+  win_rate: number | null;
+  mean_pct: number | null;
+  mean_pct_ci: [number, number] | null;
+  total_usd: number;
+  profit_factor: number | null;
+  max_drawdown_usd: number;
+}
+
+export interface BacktestDetail extends BacktestRunOut {
+  assumptions: Record<string, string>;
+  metrics: {
+    gross: TradeStats;
+    net: TradeStats & { failed_tx_fees_usd: number };
+    n_filled: number;
+    n_failed: number;
+    n_partial: number;
+    skipped: Record<string, number>;
+    exit_reasons: Record<string, number>;
+    baseline_random_same_count?: { net: TradeStats };
+    sensitivity?: { cost: { multiplier: number; net_mean_pct: number | null; n: number }[] };
+  } | null;
+}

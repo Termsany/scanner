@@ -39,6 +39,44 @@ FEATURE_NAMES = (
 )
 
 
+FIELD_GROUP: dict[str, str] = {
+    **{f: "market" for f in MARKET_FIELDS}, "token_age_minutes": "market", "dex_id": "market", "quote_symbol": "market",
+    "n_discovery_sources": "scanner", "curve_status": "derived",
+    **{f: "security" for f in SECURITY_FIELDS}, "n_danger_risks": "security", "security_providers": "security",
+    "smart_wallet_hits": "smart", "smart_inferred": "smart", "avg_trade_usd_h1": "derived",
+    "vol_liq_h1": "derived", "buy_sell_ratio_h1": "derived", "mcap_liq": "derived", "hour_utc": "clock",
+    "weekday_utc": "clock",
+}
+
+
+def compact_provenance(per_field: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Store provenance once per source group instead of once per field (~45 fields -> ~300 bytes).
+
+    {"sources": {group: {provider, fetched_at}}, "status": {field: status != ok}, "overrides": {field: {...}}}"""
+    sources: dict[str, dict[str, Any]] = {}
+    status: dict[str, str] = {}
+    overrides: dict[str, dict[str, Any]] = {}
+    for name, p in per_field.items():
+        g = FIELD_GROUP.get(name, "other")
+        src = {"provider": p.get("provider"), "fetched_at": p.get("fetched_at")}
+        if g not in sources:
+            sources[g] = src
+        elif sources[g] != src:
+            overrides[name] = src
+        if p.get("status", "ok") != "ok":
+            status[name] = p["status"]
+    out: dict[str, Any] = {"sources": sources, "status": status}
+    if overrides:
+        out["overrides"] = overrides
+    return out
+
+
+def field_provenance(prov: dict[str, Any], name: str) -> dict[str, Any]:
+    """Expand one field's provenance from the compact form."""
+    src = (prov.get("overrides") or {}).get(name) or (prov.get("sources") or {}).get(FIELD_GROUP.get(name, "other"), {})
+    return {**src, "status": (prov.get("status") or {}).get(name, "ok")}
+
+
 def utc(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
@@ -171,7 +209,7 @@ def build_features(
     return {
         "snapshot_key": key(chain, address, obs_iso, FEATURE_SCHEMA_VERSION),
         "chain": chain, "token_address": address, "feature_schema_version": FEATURE_SCHEMA_VERSION,
-        **score_rec, "features": feats, "provenance": prov, "missing_fields": missing, "stale_fields": stale,
+        **score_rec, "features": feats, "provenance": compact_provenance(prov), "missing_fields": missing, "stale_fields": stale,
         "n_missing": len(missing), "content_hash": canonical_hash(body), "observed_at": observed_at,
         "available_at": available_at, "event_time": None,
     }

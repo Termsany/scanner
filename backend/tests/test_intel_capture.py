@@ -60,7 +60,9 @@ def test_missing_values_stay_unknown_and_are_listed():
     f = snap["features"]
     assert f["liquidity_usd"] is None and f["token_age_minutes"] is None and f["is_honeypot"] is None
     assert {"liquidity_usd", "token_age_minutes", "is_honeypot", "smart_wallet_hits"} <= set(snap["missing_fields"])
-    assert snap["provenance"]["is_honeypot"]["status"] == "missing"
+    assert F.field_provenance(snap["provenance"], "is_honeypot")["status"] == "missing"
+    assert F.field_provenance(snap["provenance"], "price_usd") == {"provider": "dexscreener",
+                                                                 "fetched_at": T0.isoformat(), "status": "ok"}
     assert snap["score_total"] is None                     # no score was computed: none is invented
     nan = F.build_features(metrics("X2", vol=float("nan")), None, None, None, T0)
     assert nan["features"]["volume_h1"] is None and "volume_h1" in nan["missing_fields"]
@@ -70,7 +72,10 @@ def test_stale_security_is_flagged():
     m = metrics("S1")
     snap = F.build_features(m, security("S1", fetched=T0 - timedelta(hours=5)), None, None, T0)
     assert "is_honeypot" in snap["stale_fields"]
-    assert snap["provenance"]["is_honeypot"]["status"] == "stale"
+    p = F.field_provenance(snap["provenance"], "is_honeypot")
+    assert p["status"] == "stale" and p["fetched_at"] == (T0 - timedelta(hours=5)).isoformat()
+    import json
+    assert len(json.dumps(snap["provenance"], separators=(",", ":"))) < 1400   # once per source, not per field
 
 
 def test_capture_is_idempotent_and_counts_duplicates():
@@ -179,3 +184,39 @@ def test_capture_never_creates_live_signals():
             await s.commit()
             return (await s.execute(select(func.count()).select_from(Signal))).scalar()
     assert run_db(body) == 0
+
+
+def test_between_full_cycles_only_event_candidates_are_written():
+    rec = build_records(_cycle(), research_min_score=0, negative_rate=0.0, shadow=False, max_rows=100, full=False)
+    assert {o["token_address"] for o in rec["observations"]} == {"GOOD1111", "MIDSCORE"}   # both produce events
+    assert {s["token_address"] for s in rec["snapshots"]} == {"GOOD1111", "MIDSCORE"}
+    assert rec["regimes"] == []
+    # inside the cooldown the research candidate has no event, so it is not written either
+    rec = build_records(_cycle(), research_min_score=0, negative_rate=0.0, shadow=False, max_rows=100, full=False,
+                        recent={("v1_research", "solana", "MIDSCORE")})
+    assert {o["token_address"] for o in rec["observations"]} == {"GOOD1111"} and rec["suppressed"] == 1
+
+
+def test_dispatcher_writes_everything_every_nth_cycle():
+    async def go():
+        seen = []
+        on = Settings(intel_capture_enabled=True, intel_capture_every_n_cycles=3)
+        d = CaptureDispatcher(on, None)
+
+        async def fake_run(cap, full=True):
+            seen.append(full)
+        d._run = fake_run
+        for _ in range(7):
+            d.submit(_cycle())
+            await d.wait()
+        return seen
+    assert asyncio.run(go()) == [True, False, False, True, False, False, True]
+
+
+def test_price_cadence_tiers_stay_inside_horizon_tolerances():
+    from app.intel.outcomes import HORIZONS, cadence_s, tolerance_s
+
+    assert cadence_s(10) == 0 and cadence_s(2 * 3600) == 300 and cadence_s(3 * 86400) == 1800
+    for _, h in HORIZONS:
+        if h >= 3600:     # a horizon served by a sparser tier still has a price within its tolerance
+            assert cadence_s(h - 1) <= 2 * tolerance_s(h)
