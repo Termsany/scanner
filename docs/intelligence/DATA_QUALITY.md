@@ -1,0 +1,42 @@
+# Data quality (Intelligence V2)
+
+## Rules enforced in code (each has a test)
+
+| Rule | Where | Test |
+|---|---|---|
+| Unknown stays unknown (None), listed in `missing_fields`; NaN becomes unknown | `features.build_features` | `test_missing_values_stay_unknown_and_are_listed` |
+| Stale values kept but flagged with their fetch time | `features.build_features` | `test_stale_security_is_flagged` |
+| No look-ahead: `available_at` = latest input time; loaders drop features with `available_at > t` | `features`, `runner.load_events`, `report.load_rows` | `test_security_fetched_later_pushes_availability_later`, `test_backtest_loader_blocks_lookahead_and_keeps_dead_tokens` |
+| Latest-only security audit never used for an earlier score | `backfill.legacy_snapshot` | `test_legacy_import_is_point_in_time_idempotent_and_resumable` |
+| Idempotent ingestion (unique keys + ON CONFLICT DO NOTHING), duplicates counted | `store.insert_ignore`, `capture.write_capture` | `test_capture_is_idempotent_and_counts_duplicates` |
+| Out-of-order cycles accepted at their own time | `capture.write_capture` | `test_research_events_are_suppressed_within_the_cooldown_and_out_of_order_cycles_are_fine` |
+| Duplicate suppression (one event per strategy/token/cooldown) | `capture` | same |
+| Missing outcome data never a success; nothing-hit with gaps is `unknown` | `outcomes.compute_horizon` | `test_missing_data_is_never_a_success` |
+| Dead tokens kept as −100 % and rug | `outcomes`, `backtest` | `test_dead_token_is_a_total_loss_not_dropped`, `test_trailing_stop_and_dead_token` |
+| Target/stop order unknown → `ambiguous` | `outcomes.first_hits` | `test_same_candle_or_after_a_gap_is_ambiguous` |
+| Wallet snapshots only from trades known then | `wallets.wallet_rows` | `test_wallet_snapshots_are_point_in_time_and_idempotent` |
+| Negative token age (future creation time) → unknown | `features` | `test_negative_token_age_is_unknown` |
+
+## Known biases and how V2 handles them
+
+* **Survivorship.** V1's market snapshots stop when a token leaves the filters. V2 follows every tracked event for
+  7 days whatever the token does (pair vanishes → `present=false` → dead). The **legacy reconstruction** cannot do
+  this for non-signalled tokens, so it is stored under its own strategy id `v1_research_legacy` and excluded from the
+  baseline headline (opt-in with `include_legacy=true`).
+* **Look-ahead in smart money.** `smart_wallets` are chosen from tokens that later rallied. Never re-score history
+  with the current registry; use the `smart_wallet_hits` recorded in the snapshot at the time.
+* **Selection.** V1 signals are only positives. Recall and FPR are computed only from live research events
+  (scores ≥ 50 plus a 5 % deterministic sample below, weighted 1/rate); with no sampled negatives they are `None`.
+* **Entry price optimism.** Outcomes use the observed price at the signal (a research reference). The backtester
+  never fills at that price: first observed price after latency + delay.
+* **Sampling resolution.** Points every pass (~60 s) in the first hour, 5 min to 24h, 30 min to 7 days; candles
+  15 min. Intra-interval moves are invisible; a first crossing after a gap > 5 min is `ambiguous`.
+* **Timestamps.** DexScreener gives no per-value time; `observed_at` is when the cycle's market data arrived, so
+  values may be up to one provider cache period old. Insert times are never used as market times.
+
+## Monitoring
+
+`GET /api/research/health` (dashboard: Research → Pipeline health): ingestion throughput (1h / 24h), freshness
+(last observation, last outcome), missing-feature rate (24h), provider failures and rate limits by provider,
+duplicates, dropped captures, outcome backlog (tracking / overdue), backtest queue and durations, row counts per
+table (storage growth), worker heartbeats and checkpoints.

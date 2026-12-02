@@ -369,7 +369,10 @@ class OutcomeTracker:
                 await self.run_once()
                 today = datetime.now(timezone.utc).date()
                 if last_daily != today:
+                    from app.intel.wallets import snapshot_wallets
+
                     async with self.session_factory() as session:
+                        await snapshot_wallets(session)
                         await apply_retention(session, self.settings)
                         await session.commit()
                     last_daily = today

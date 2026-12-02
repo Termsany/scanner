@@ -5,7 +5,7 @@
   python -m app.intel.cli outcomes-once
   python -m app.intel.cli backtest [--config cfg.json] [--split all|train|validation|test] [--final]
   python -m app.intel.cli baseline [--horizon 24h] [--legacy]
-  python -m app.intel.cli coverage | health | retention
+  python -m app.intel.cli coverage | health | retention | wallets
 
 All of it is read-only towards trading: no order, no signal, no executor.
 """
@@ -44,8 +44,12 @@ async def _main(a: argparse.Namespace) -> None:
                 from app.models import Chain, Token
                 from app.scanner_worker import GeckoTerminalClient, GeckoUnavailable, Http
 
+                from app.cache import Cache
+
                 http = Http(s)
-                gecko = GeckoTerminalClient(http)
+                # the server-wide GeckoTerminal budget (Redis window shared with the worker and the API), plus
+                # this job's own smaller cap: the backfill never takes the scanner's quota
+                gecko = GeckoTerminalClient(http, Cache(s.redis_url))
 
                 async def fetch(chain, pool, before):
                     try:
@@ -92,6 +96,12 @@ async def _main(a: argparse.Namespace) -> None:
                 from app.intel.monitoring import health
 
                 _dump(await health(session, s))
+            elif a.cmd == "wallets":
+                from app.intel.wallets import snapshot_wallets
+
+                n = await snapshot_wallets(session)
+                await session.commit()
+                _dump({"wallet_snapshots": n})
             elif a.cmd == "retention":
                 from app.intel.retention import apply_retention
 
@@ -118,7 +128,7 @@ def main() -> None:
     r = sub.add_parser("baseline")
     r.add_argument("--horizon", default="24h")
     r.add_argument("--legacy", action="store_true")
-    for name in ("coverage", "health", "retention"):
+    for name in ("coverage", "health", "retention", "wallets"):
         sub.add_parser(name)
     asyncio.run(_main(p.parse_args()))
 

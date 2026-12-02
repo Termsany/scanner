@@ -190,3 +190,27 @@ def test_request_budget_and_backoff():
     asyncio.run(go())
     import random
     assert all(0 <= backoff_delay(a, rng=random.Random(1)) <= min(60, 2 ** a) for a in range(10))
+
+
+def test_wallet_snapshots_are_point_in_time_and_idempotent():
+    from app.intel.models import WalletPerformanceSnapshot
+    from app.intel.wallets import snapshot_wallets
+    from app.models import WalletTrade
+
+    async def body(factory):
+        async with factory() as s:
+            def tr(i, side, pnl, at):
+                return WalletTrade(chain=Chain.solana, wallet="W1", token_address=f"T{i}", tx_hash=f"h{i}",
+                                   side=side, pnl_usd=pnl, detected_at=at)
+            s.add_all([tr(1, "buy", None, T0 - timedelta(days=2)), tr(2, "sell", 50.0, T0 - timedelta(days=1)),
+                       tr(3, "sell", -20.0, T0 - timedelta(hours=1)), tr(4, "sell", 999.0, T0 + timedelta(hours=1))])
+            await s.commit()
+            a = await snapshot_wallets(s, at=T0)
+            b = await snapshot_wallets(s, at=T0)
+            await s.commit()
+            return a, b, (await s.execute(select(WalletPerformanceSnapshot)
+                                          .where(WalletPerformanceSnapshot.window_days == 7))).scalar_one()
+    a, b, row = run_db(body)
+    assert a == 2 and b == 0
+    assert row.trades == 3 and row.closed_trades == 2 and row.wins == 1         # the later +999 is not known yet
+    assert row.realized_pnl_usd == Decimal("30.0")
