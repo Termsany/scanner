@@ -1,6 +1,6 @@
 import { Coins, Lock, Percent, ShieldAlert, ShieldCheck, Snowflake } from "lucide-react";
 
-import { BADGE_LABEL, CHAIN_SHORT } from "@/lib/format";
+import { BADGE_LABEL, CHAIN_SHORT, safeUrl } from "@/lib/format";
 import type { Badge, Chain, SecurityBadges as SB } from "@/lib/types";
 
 const CHAIN_DOT: Record<Chain, string> = {
@@ -98,7 +98,8 @@ export function SecurityBadges({ b }: { b: SB }) {
   );
 }
 
-export function TokenAvatar({ symbol, image, size = 32 }: { symbol: string; image?: string | null; size?: number }) {
+export function TokenAvatar({ symbol, image: raw, size = 32 }: { symbol: string; image?: string | null; size?: number }) {
+  const image = safeUrl(raw);
   if (image) {
     // eslint-disable-next-line @next/next/no-img-element
     return (

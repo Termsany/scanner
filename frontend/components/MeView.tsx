@@ -526,7 +526,7 @@ function SettingsCard({ a, onSaved }: { a: MyAccount; onSaved: () => void }) {
   );
 }
 
-function WalletCard({ a, onDone, totp }: { a: MyAccount; onDone: () => void; totp: boolean }) {
+function WalletCard({ a, onDone, totp, lockHours }: { a: MyAccount; onDone: () => void; totp: boolean; lockHours: number }) {
   const { t, srv } = useT();
   const [pw, setPw] = useState("");
   const [code, setCode] = useState("");
@@ -613,7 +613,9 @@ function WalletCard({ a, onDone, totp }: { a: MyAccount; onDone: () => void; tot
                 setMsg(null);
                 try {
                   const r = await api.withdraw(pw, to.trim(), sol, code);
-                  setMsg({ ok: true, text: t("w.sent", { a: r.sol.toFixed(4), s: r.signature.slice(0, 12) }) });
+                  // "unknown": broadcast but not confirmed yet. Never offer a resend: the server refuses one anyway
+                  setMsg({ ok: true, text: t(r.status === "unknown" ? "w.pending" : "w.sent",
+                    { a: r.sol.toFixed(4), s: r.signature.slice(0, 12) }) });
                   setPw("");
                   setCode("");
                   onDone();
@@ -626,12 +628,13 @@ function WalletCard({ a, onDone, totp }: { a: MyAccount; onDone: () => void; tot
               <ArrowUpRight className="size-3.5" /> {t("w.withdraw")}
             </button>
             {!a.key_revealed && (
-              <button type="button" disabled={busy || !pw || (totp && code.length !== 6)}
+              <button type="button" disabled={busy || !pw || !totp || lockHours > 0 || code.length !== 6}
+                title={!totp ? t("w.key_need_2fa") : lockHours > 0 ? t("w.key_locked", { h: Math.ceil(lockHours) }) : undefined}
                 className="inline-flex items-center gap-1 rounded-md border border-line px-3 py-1.5 text-xs hover:bg-raised disabled:opacity-40"
                 onClick={async () => {
                   setMsg(null);
                   try {
-                    const r = await api.revealKey(pw, totp ? code : null);
+                    const r = await api.revealKey(pw, code);
                     setCode("");
                     setSecret(r.secret);
                     setPw("");
@@ -644,6 +647,10 @@ function WalletCard({ a, onDone, totp }: { a: MyAccount; onDone: () => void; tot
               </button>
             )}
           </div>
+          {!a.key_revealed && !totp && <p className="text-[11px] text-warn">{t("w.key_need_2fa")}</p>}
+          {!a.key_revealed && totp && lockHours > 0 && (
+            <p className="text-[11px] text-warn">{t("w.key_locked", { h: Math.ceil(lockHours) })}</p>
+          )}
           {msg && <span className={`text-xs ${msg.ok ? "text-bull" : "text-bear"}`}>{msg.text}</span>}
         </div>
       </div>
@@ -756,7 +763,8 @@ function Page() {
             }} />
           </section>
           <SettingsCard a={a} onSaved={() => load()} />
-          <WalletCard a={a} onDone={() => load()} totp={data!.security.totp_enabled} />
+          <WalletCard a={a} onDone={() => load()} totp={data!.security.totp_enabled}
+            lockHours={data!.security.withdraw_lock_hours} />
           <TelegramCard me={data!} onDone={() => load()} />
           <SecurityCard me={data!} onDone={() => load()} />
           <section className="card">

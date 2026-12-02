@@ -355,13 +355,14 @@ export const api = {
       method: "PATCH", credentials: "include", body: JSON.stringify(body),
     }),
 
-  revealKey: (password: string, code: string | null) =>
+  revealKey: (password: string, code: string) =>
     request<{ secret: string; pubkey: string }>("/api/me/account/reveal-key", {
       method: "POST", credentials: "include", body: JSON.stringify({ password, code }),
     }),
 
   withdraw: (password: string, to: string, sol: number | null, code: string) =>
-    request<{ ok: boolean; sol: number; signature: string }>("/api/me/account/withdraw", {
+    request<{ ok: boolean; sol: number; signature: string; status?: "confirmed" | "unknown"; message?: string }>(
+      "/api/me/account/withdraw", {
       method: "POST", credentials: "include", body: JSON.stringify({ password, to, sol, all: sol == null, code }),
     }),
 

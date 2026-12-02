@@ -1,5 +1,18 @@
 import type { Badge, Chain } from "./types";
 
+/** A link or image address from a data provider (DexScreener, token metadata): untrusted. Only plain https
+ * URLs are used; anything else (javascript:, data:, http:, garbage) is dropped, so a token can't inject a
+ * script link into the page. */
+export function safeUrl(u: string | null | undefined): string | null {
+  if (!u) return null;
+  try {
+    const p = new URL(u);
+    return p.protocol === "https:" ? p.href : null;
+  } catch {
+    return null;
+  }
+}
+
 export function usd(v: number | null | undefined, opts: { compact?: boolean } = {}): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
   const a = Math.abs(v);
