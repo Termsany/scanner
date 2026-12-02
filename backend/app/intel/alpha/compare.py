@@ -22,7 +22,7 @@ coverage.
 
 Uncertainty. Means and rates carry 95 % intervals from a token-clustered bootstrap (rows of the same token are
 resampled together: they are not independent). Below stats.MIN_N complete outcomes a variant is "descriptive
-only". No p-value is reported for picking a winner among 13 variants; the number of variants is shown so readers
+only". No p-value is reported for picking a winner among 12 variants; the number of variants is shown so readers
 can apply a multiple-testing correction. Nothing here is a calibrated probability.
 
 Leakage. Only the chronologically first `dev_share` of rows is used ("development"); the rest is the untouched

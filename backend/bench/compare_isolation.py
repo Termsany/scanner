@@ -1,6 +1,11 @@
 """Median of repeated isolation runs: research on the scanner loop vs in its own process (synthetic).
 
-    python bench/compare_isolation.py iso_1.json iso_2.json iso_3.json
+    python bench/compare_isolation.py iso_1.json iso_2.json iso_3.json [--enforce]
+
+Prints the medians and an explicit PASS / FAIL against the Phase 7 engineering targets (unchanged):
+  scanner cycle p95 degradation < 5 %, hand-over p95 < 1 ms, ordinary query p95 <= 2x idle, no capture loss,
+  bounded backlog, exactly-once after a worker restart.
+Synthetic numbers on a shared CI runner: a FAIL is reported, not hidden. --enforce exits 1 on any FAIL.
 """
 
 from __future__ import annotations
@@ -15,7 +20,8 @@ KEYS = [("scanner_cycle_ms_idle", "p95"), ("scanner_cycle_ms_with_research", "p5
         ("query_ms_idle", "p95"), ("query_ms_with_research", "p95"), ("query_p95_ratio_to_idle", None),
         ("event_loop_lag_ms_with_research", "p99"), ("event_loop_lag_ms_with_research", "max"),
         ("handover_us", "p95"), ("captures_s", None), ("sm_pass_s", None),
-        ("scanner_process_cpu_s_during_research", None), ("captures_written", None), ("scanner_errors", None)]
+        ("scanner_process_cpu_s_during_research", None), ("captures_written", None), ("scanner_errors", None),
+        ("captures_submitted", None)]
 EXTRA = [("max_backlog", None), ("research_wall_s", None), ("worker", "throughput_captures_per_s"),
          ("worker", "cpu_s"), ("worker", "rss_mb"), ("recovery", "restart_to_drained_s"),
          ("recovery", "recovered_pending"), ("recovery", "exactly_once"), ("publisher", "dropped_backlog"),
@@ -57,7 +63,35 @@ def main() -> None:
         b = med([get(r.get("isolated", {}), k, sub) for r in runs])
         out["metrics"][name] = {"isolated": b}
         print(f"{name:<52}{'':>14}{str(b):>14}")
+    out["acceptance"] = acceptance(out["metrics"])
+    print("\n== acceptance (isolated mode, medians; targets unchanged)")
+    for k, v in out["acceptance"].items():
+        print(f"{k:<52}{v['value']!s:>14}  target {v['target']:<10} {'PASS' if v['pass'] else 'FAIL'}")
     print(json.dumps(out))
+    if "--enforce" in sys.argv and not all(v["pass"] for v in out["acceptance"].values()):
+        sys.exit(1)
+
+
+def acceptance(m: dict) -> dict:
+    iso = {k: (v or {}).get("isolated") for k, v in m.items()}
+    wrote, sent = iso.get("captures_written"), iso.get("captures_submitted")
+
+    def chk(value, ok, target):
+        return {"value": value, "target": target, "pass": bool(value is not None and ok(value))}
+
+    return {
+        "scanner_cycle_p95_degradation_pct": chk(iso.get("scanner_cycle_p95_degradation_pct"), lambda v: v < 5, "< 5 %"),
+        "handover_us.p95": chk(iso.get("handover_us.p95"), lambda v: v < 1000, "< 1000 us"),
+        "query_p95_ratio_to_idle": chk(iso.get("query_p95_ratio_to_idle"), lambda v: v <= 2.0, "<= 2.0x"),
+        "capture_loss": chk(None if wrote is None or sent is None else sent - wrote, lambda v: v == 0, "0"),
+        # bounded backlog: the stream never holds more than the whole synthetic workload (no runaway growth)
+        "max_backlog": chk(iso.get("max_backlog"), lambda v: sent is not None and v <= sent, "<= submitted"),
+        "scanner_errors": chk(iso.get("scanner_errors"), lambda v: v == 0, "0"),
+        "publisher_drops": chk(sum(x or 0 for x in (iso.get("publisher.dropped_backlog"),
+                                                    iso.get("publisher.dropped_local_queue"),
+                                                    iso.get("publisher.dropped_error"))), lambda v: v == 0, "0"),
+        "recovery_exactly_once": chk(iso.get("recovery.exactly_once"), lambda v: v is True, "true"),
+    }
 
 
 if __name__ == "__main__":

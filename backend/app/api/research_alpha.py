@@ -110,6 +110,9 @@ async def alpha_overview(session: Session) -> dict[str, Any]:
         warnings.append(f"{low_conf} of {n_eval} evaluations in 24 h have data confidence below 0.5")
     for k, n in quality.items():
         warnings.append(f"{k}: {n} in 24 h")
+    from app.intel.worker import flag_warnings
+
+    warnings += flag_warnings(s)
     if wk is None or wk.heartbeat_at is None:
         warnings.append("no research worker heartbeat recorded")
     elif (_now() - wk.heartbeat_at.replace(tzinfo=wk.heartbeat_at.tzinfo or timezone.utc)).total_seconds() > 600:
@@ -126,7 +129,7 @@ async def alpha_overview(session: Session) -> dict[str, Any]:
                        "last": (hb.state or {}).get("last") if hb else None},
             "worker": {"heartbeat_at": _iso(wk.heartbeat_at) if wk else None,
                        **{k: wst.get(k) for k in ("consumer", "paused", "throttled", "db_ping_ms", "backlog",
-                                                  "rss_mb", "cpu_s", "streams", "jobs")}},
+                                                  "rss_mb", "cpu_s", "streams", "jobs", "flag_warnings")}},
             "data_quality_24h": quality, "warnings": warnings}
 
 

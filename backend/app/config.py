@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 
@@ -598,7 +600,9 @@ class Settings(BaseSettings):
     intel_bus_tap_batch: int = 500               # discovery-tap items per message
     intel_bus_tap_seconds: float = 1.0           # scanner side: forward the tap this often
     intel_worker_heartbeat_s: float = 10.0
-    intel_worker_health_file: str = "/tmp/sirb-intel-worker.hb"
+    # heartbeat file for the container healthcheck; written atomically (never through a planted symlink)
+    intel_worker_health_file: str = Field(
+        default_factory=lambda: os.path.join(tempfile.gettempdir(), "sirb-intel-worker.hb"))
     intel_worker_throttle_backlog: int = 500     # above this backlog the worker skips engine passes (recorded)
     intel_worker_throttle_db_ms: float = 250.0   # research DB ping slower than this: engine passes skipped (recorded)
     intel_database_url: str | None = None        # least-privilege research role (deploy/postgres/intel_role.sql)

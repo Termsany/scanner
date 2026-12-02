@@ -477,3 +477,21 @@ def test_research_worker_imports_no_trading_code():
                          timeout=120)
     assert out.returncode == 0, out.stderr[-2000:]
     assert out.stdout.strip() == ""
+
+
+def test_health_file_write_is_atomic_and_does_not_follow_a_symlink(tmp_path):
+    import json as _json
+
+    from app.intel.worker import write_health_file
+
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    link = tmp_path / "hb"
+    try:
+        os.symlink(victim, link)
+    except (OSError, NotImplementedError):
+        link = tmp_path / "hb"  # no symlink privilege (Windows): still check the plain write
+    write_health_file(str(link), {"at": 1.0, "paused": False})
+    assert victim.read_text() == "keep"
+    assert _json.loads(link.read_text())["at"] == 1.0
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".hb-")]

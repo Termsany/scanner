@@ -310,3 +310,14 @@ def test_shadow_results_never_reach_live_execution():
         if p.exists():
             assert "intel_av2" not in p.read_text(encoding="utf-8") and "alpha.engine" not in p.read_text(
                 encoding="utf-8"), rel
+
+
+def test_flag_warnings_name_missing_inputs_and_switch_nothing():
+    from app.intel.worker import flag_warnings
+
+    s = settings(intel_alpha_v2_enabled=True, intel_capture_enabled=False, intel_outcomes_enabled=False,
+                 intel_sm_enabled=False, intel_early_enabled=False)
+    w = flag_warnings(s)
+    assert any("CAPTURE" in x for x in w) and any("OUTCOMES" in x for x in w) and any("Smart Money" in x for x in w)
+    assert s.intel_alpha_v2_enabled is True  # validation reports, it does not switch flags
+    assert flag_warnings(settings(intel_alpha_v2_enabled=False, intel_early_enabled=False)) == []

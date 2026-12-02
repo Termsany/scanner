@@ -264,6 +264,7 @@ class ResearchWorker:
                             "checkpoint_seq": c.cp.seq if c.cp else None} for k, c in self.consumers.items()},
             "jobs": {j.name: {"enabled": j.enabled(), "runs": j.runs, "skipped": j.skipped, "failures": j.failures,
                               "last_s": j.last_s, "interval_s": j.interval_s} for j in self.jobs},
+            "flag_warnings": flag_warnings(self.s),
         }
 
     async def beat(self) -> None:
@@ -275,9 +276,7 @@ class ResearchWorker:
         except Exception:
             log.debug("heartbeat to redis failed", exc_info=True)
         try:
-            path = str(self.s.intel_worker_health_file)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(json.dumps({"at": st["at"], "paused": st["paused"]}))
+            write_health_file(str(self.s.intel_worker_health_file), {"at": st["at"], "paused": st["paused"]})
         except Exception:
             log.debug("heartbeat file failed", exc_info=True)
         if self.health.beats % 6 == 1:
@@ -384,12 +383,32 @@ class ResearchWorker:
                  self.consumer, self.s.intel_capture_enabled, self.s.intel_discovery_enabled,
                  self.s.intel_outcomes_enabled, self.s.intel_sm_enabled, self.s.intel_early_enabled,
                  self.s.intel_alpha_v2_enabled)
+        for w in flag_warnings(self.s):
+            log.warning("feature flags: %s", w)
         await self.beat()
         await asyncio.gather(self.consume_forever(), self.jobs_forever(), self.beat_forever())
         log.info("research worker %s stopped", self.consumer)
 
     def stop(self) -> None:
         self.stop_event.set()
+
+
+def flag_warnings(s: Any) -> list[str]:
+    """Feature-flag validation: combinations that run work without the inputs it needs, or flags with no effect.
+    Logged at start and shown on the research dashboard (worker status); nothing is switched on or off here."""
+    out = []
+    if s.intel_alpha_v2_enabled:
+        if not s.intel_capture_enabled:
+            out.append("INTEL_ALPHA_V2_ENABLED without INTEL_CAPTURE_ENABLED: no V1 snapshots, few candidates")
+        if not s.intel_outcomes_enabled:
+            out.append("INTEL_ALPHA_V2_ENABLED without INTEL_OUTCOMES_ENABLED: shadow events get no measured outcome")
+        if not (s.intel_sm_enabled or s.intel_early_enabled):
+            out.append("INTEL_ALPHA_V2_ENABLED without Smart Money or early discovery: opportunity evidence is thin")
+    if s.intel_early_enabled and not s.intel_discovery_enabled:
+        out.append("INTEL_EARLY_ENABLED without INTEL_DISCOVERY_ENABLED: no discovery tap, no ticks")
+    if getattr(s, "intel_quotes_enabled", False):
+        out.append("INTEL_QUOTES_ENABLED has no effect in Phase 8 (no quote client in the research worker)")
+    return out
 
 
 def default_jobs(settings: Any, sf: Any, cache: Any, dex: Any) -> list[Job]:
@@ -430,6 +449,25 @@ async def _daily(s: Any, sf: Any) -> dict[str, Any]:
         await apply_retention(session, s)
         await session.commit()
     return {"ok": True}
+
+
+def write_health_file(path: str, body: dict) -> None:
+    """Atomic write: a private temp file in the same directory, then rename over the target. A rename replaces a
+    symlink planted at `path` instead of writing through it, and a reader never sees a half-written file."""
+    import tempfile
+
+    d = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".hb-", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(body))
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def health_check(settings: Any, now: float | None = None) -> tuple[bool, str]:
