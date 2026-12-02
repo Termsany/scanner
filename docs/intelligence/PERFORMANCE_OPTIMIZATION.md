@@ -121,4 +121,60 @@ puts a message on a bounded local queue.
 CI prints a FAIL rather than failing the job, because the runner is shared and noisy. `--enforce` exits 1 on any
 FAIL (for staging).
 
-<!-- PHASE7_RESULTS -->
+### Results: CI run 46996397105 (commit 5043b52), PostgreSQL 16 + Redis 7, 2-vCPU runner, synthetic, median of 3
+
+| Metric | In-process (before Phase 7) | Isolated worker (Phase 7) |
+|---|---|---|
+| Scanner cycle p95, idle | 7.64 ms | 7.54 ms |
+| Scanner cycle p50 / p95 / p99 / max while research runs | 12.48 / 20.78 / 39.81 / 119.16 ms | 8.71 / 10.45 / 21.16 / 92.99 ms |
+| **Scanner cycle p95 degradation** | **173.9 %** | **36.0 %** |
+| Ordinary query p95, idle → under research | 0.78 → 2.11 ms (2.7×) | 0.77 → 0.99 ms (1.28×) |
+| Event-loop lag p99 / max | 11.75 / 80.11 ms | 4.08 / 58.48 ms |
+| Hand-over p95 | 13.8 µs | 27.2 µs (queue + publisher) |
+| Scanner-process CPU during research | 5.2 s | 4.1 s |
+| Captures written / submitted, scanner errors | 10 / 10, 0 | 10 / 10, 0 |
+| Max stream backlog, publisher drops | — | 9, 0 |
+| Worker: throughput, CPU, RSS | — | 9.35 captures/s, 4.03 s, 122 MB |
+| Restart recovery: exactly once, time to drained | — | true, 61.9 s |
+
+**Acceptance (targets unchanged):**
+
+| Target | Result |
+|---|---|
+| Scanner cycle p95 degradation < 5 % | **FAIL**: 36.0 % (was 173.9 %) |
+| Hand-over p95 < 1 ms | PASS: 27 µs |
+| Ordinary query p95 ≤ 2× idle | PASS: 1.28× (was 2.7×) |
+| No capture loss | PASS |
+| No publisher drops | PASS |
+| Bounded backlog | PASS: 9 |
+| No scanner errors | PASS |
+| Exactly once after a restart | PASS |
+
+The restart drain takes about 62 s because a dead consumer's pending messages are claimed after
+`INTEL_BUS_CLAIM_IDLE_MS` (60 s). That is by design. Lowering it would risk reclaiming from a slow, live consumer.
+
+### Why the scanner target is still not met (bottleneck)
+
+* **Not the event loop.** The scanner process no longer runs research. Lag p99 is 4 ms and query p95 is 1.28×
+  idle.
+* **Shared CPU on a 2-vCPU runner.** The worker used 4.0 s of CPU in a 5.4 s pass, about 0.75 of a core.
+  PostgreSQL served 3.4 M tuple fetches and 11.8 k inserts in the same window, and the benchmark's scanner needs
+  its own CPU. Three busy processes on two cores stretch a cycle of 8 reads, 1 write and about 3 ms of CPU. The
+  median rises 23 % and the tail more.
+* **Shared PostgreSQL.** Research reads and writes use the same buffers and WAL as the scanner. Block reads stayed
+  low (43): this is CPU and lock time in PostgreSQL, not disk.
+
+The two cannot be separated on this runner, so staging on the VPS must measure them
+([STAGING_CHECKLIST.md](STAGING_CHECKLIST.md) §2).
+
+**Smallest viable infrastructure change, in order (none applied; each needs the owner's approval):**
+
+1. **CPU placement, no new infrastructure.** Give `intel-worker` a `cpuset` on a core the API and PostgreSQL do not
+   prefer, and lower its quota from `cpus: 1.0` to 0.5. Research passes take longer; they are bounded and run in
+   the background. Measure in staging.
+2. **Throttle on scanner latency.** The worker already skips passes when the research database ping exceeds
+   `INTEL_WORKER_THROTTLE_DB_MS`. That threshold (250 ms) could be lowered to a value near the scanner's own query
+   p95. A config change, measured in staging.
+3. **Only if 1 and 2 are not enough:** a PostgreSQL streaming read replica for research reads. That is new
+   production infrastructure and is not proposed without approval.
+

@@ -1,5 +1,64 @@
 # Test report (Intelligence V2)
 
+## Phase 7 & 8 (research worker, Alpha Scoring V2): 2026-12-03
+
+| Run | Where | Result |
+|---|---|---|
+| Full backend suite | local, SQLite (Windows, Python 3.12) | **774 passed, 20 skipped**, 0 failed, in 646 s. The skips are the PostgreSQL/Redis tests, which need a server. |
+| Full backend suite | GitHub Actions, run 46996397105 (5043b52) | **774 passed, 20 skipped** |
+| PostgreSQL 16 + Redis 7 (`tests/test_intel_pg.py`) | GitHub Actions, same run | **20 passed**, 0 skipped. Includes the Alpha V2 schema and precision test, the concurrent-engine and reproducibility test, and the worker pause/resume test. |
+| Bandit (medium and high) | local and CI | clean |
+| pip-audit | CI | passed |
+| Frontend build (Alpha V2 tab) | CI; local `tsc --noEmit` | passed |
+| Isolation benchmark (3 runs) | GitHub Actions, same run | 7 of 8 targets met. Scanner p95 degradation **FAIL**: 36 % against a < 5 % target (in-process: 173.9 %). See PERFORMANCE_OPTIMIZATION.md. |
+
+All three CI jobs (backend, intel-integration, frontend) are green on 5043b52.
+
+**Earlier failure.** CI run 46959622293 (12931f9, Phase 7) failed the backend job. Bandit B108 flagged the
+hard-coded `/tmp` heartbeat path. Fixed in 30dfa6c: the default comes from `tempfile.gettempdir()`, and the file is
+written atomically and never through a symlink. The test is
+`test_health_file_write_is_atomic_and_does_not_follow_a_symlink`.
+
+**Local note.** On this Windows machine, Application Control sometimes blocks a native DLL (`_bitarray`) that
+`test_eth_trader` needs. That is the environment, not the code: the test passes in CI.
+
+### Defects found by the Phase 8 audit (all fixed, with tests)
+
+| Defect | Fix |
+|---|---|
+| Infinity reached the smart-money score, qualified buyers, net flow and the explanation | Values are read from sanitised features. `features.num` rejects NaN, Infinity and bool. |
+| A future timestamp clamped to age 0 made evidence look fresh | It is now invalid input: a data-gate failure (`DATA_INVALID_*`), never fresher. |
+| `execution.on_curve` checked `"bonding_curve"`; the status is `"bonding"` | Corrected: the curve path was never used before. |
+| A far-extended token with an unknown phase came out as INSUFFICIENT_DATA instead of TOO_LATE | `classify` decides lateness before "phase unknown". |
+| Realised volatility dropped unsorted points | It sorts and is bounded by `until`. |
+| A correlated-group combination dropped tied values | A `ranked` combination: `min(top, 0.75·top + 0.25·mean(others))`. |
+| A token could re-signal on the evidence that ended its previous episode | Freshness is STALE unless the evidence is newer than the episode's end. |
+| The prior episode's status was read as of now, not as of `as_of` | It is rebuilt from the transitions at or before `as_of`. |
+| No configuration validation (a zero weight sum gives a division by zero) | `config.validate`, and position sizes are part of the hash. |
+| `price_usd` / `liquidity_usd` columns too narrow for pump.fun prices | NUMERIC(60,40) and NUMERIC(28,8); covered by the PostgreSQL precision test. |
+| `Av2Signal(` matched the isolation test's ban on creating trading `Signal(` rows | Renamed to `Av2Episode` instead of weakening the test. |
+
+### Coverage of the brief's test list (Phase 7 and 8)
+
+| Area | Tests |
+|---|---|
+| Point-in-time correctness, future data, NaN/Infinity, duplicates | `tests/test_alpha_v2.py` (adversarial-input and look-ahead tests) |
+| Entry timing, freshness, re-signal, expiry | `tests/test_alpha_v2.py` (timing and lifecycle tests) |
+| Gates order, unknown security never a candidate, ablations | `tests/test_alpha_v2.py` (gate tests) |
+| Engine idempotency, duplicates, restart, concurrency, reproduction | `tests/test_alpha_v2_engine.py` (13), `test_pg_alpha_v2_engine_idempotent_concurrent_and_reproducible` |
+| Shadow events, sampling weights, retention | `tests/test_alpha_v2_engine.py` |
+| Worker bus, dead letters, claim, gaps, throttling, pause/resume, health | `tests/test_research_worker.py`, `test_pg_redis_alpha_v2_job_in_the_worker_pauses_and_resumes` |
+| Feature-flag validation | `test_flag_warnings_name_missing_inputs_and_switch_nothing` |
+| API authorization (401 / 403 without MFA / 200) and labels | `tests/test_intel_api.py` (the Alpha V2 paths) |
+| No path to trading | `tests/test_intel_isolation.py`, which now scans `research_alpha.py` too |
+| Least-privilege role on the Alpha V2 tables | `test_intel_pg.py` role test |
+
+### Not covered
+
+* Nothing ran on production data, so there is no statistical result: [SCORING_VALIDATION.md](SCORING_VALIDATION.md).
+* The isolation numbers are synthetic, from a 2-vCPU shared runner. Staging must measure the VPS.
+* There is no browser test of the Alpha V2 tab; only the build and type-check.
+
 ## Phase 5 & 6 (Early Discovery + Anti-Manipulation): 2026-12-02
 
 | Run | Where | Result |
