@@ -97,8 +97,13 @@ class EthChain:
     async def eth_usd(self) -> float:
         probe = await self.route(NATIVE, "0xdAC17F958D2ee523a2206206994597C13D831ec7", 10 ** 16)
         px = float(probe["amountInUsd"]) * 100 if probe else 0.0
-        if px <= 0:
+        from app.risk import finite
+
+        if not finite(px) or px <= 0:
             raise EthError("no ETH price")
+        if not self.s.eth_usd_sane_min <= px <= self.s.eth_usd_sane_max:
+            # 2026-12 audit: one bad quote here sized the buy (wei = usd / price), so a tiny price meant a huge buy
+            raise EthError(f"ETH price ${px:,.2f} outside the sane range: quote not trusted")
         return px
 
     async def balance_of(self, token: str, owner: str) -> int:
@@ -156,9 +161,17 @@ class EthSignalTrader:
             return
         log.info("Ethereum signal trader started: %s, $%.0f a trade%s", self.mode, self.s.eth_trade_usd,
                  f", wallet {self.address}" if self.address else "")
+        from app.live import hold_lease, lease_holder_id
+
+        holder = lease_holder_id()
         while True:
             try:
-                await self.step()
+                async with self.Session() as session:
+                    leased = await hold_lease(session, "eth-trader", holder)
+                if leased:
+                    await self.step()
+                else:
+                    log.warning("eth trader: another worker holds the trading lease; waiting")
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -188,6 +201,10 @@ class EthSignalTrader:
                                       .where(Signal.id > since).order_by(Signal.id))).all()
         bought = 0
         for sig, tok in rows:
+            # cursor first (at most once): a restart in the middle of a swap never buys the same signal twice
+            row = await session.get(TrackerCursor, CURSOR)
+            row.value = str(sig.id)
+            await session.commit()
             chain = tok.chain.value if isinstance(tok.chain, Chain) else str(tok.chain)
             if chain == "ethereum" and sig.score >= self.s.eth_min_score:
                 why = await self.skip_reason(session, tok)
@@ -200,9 +217,6 @@ class EthSignalTrader:
                     except Exception as exc:
                         log.warning("eth: buy %s failed: %s", tok.symbol, exc)
                         await self.notify(f"[eth] ❌ Buy ${tok.symbol} failed: {str(exc)[:200]}\n{tok.address}")
-            row = await session.get(TrackerCursor, CURSOR)
-            row.value = str(sig.id)
-            await session.commit()
         return bought
 
     async def skip_reason(self, session, tok: Token) -> str | None:
@@ -212,6 +226,8 @@ class EthSignalTrader:
             return "paused (/live on to resume)"
         if tok.is_honeypot:
             return "honeypot"
+        if tok.is_honeypot is None and self.s.eth_require_known_security:
+            return "no honeypot verdict (security data missing)"
         tax = (tok.buy_tax or 0.0) + (tok.sell_tax or 0.0)
         if tax > self.s.eth_max_tax_pct:
             return f"tax {tax:.1f}%"
@@ -234,6 +250,9 @@ class EthSignalTrader:
         return None
 
     async def buy(self, session, tok: Token, sig: Signal) -> bool:
+        from app.risk import check_buy
+
+        check_buy(self.s.eth_trade_usd, None, self.s.eth_slippage_bps, self.s)
         eth_usd = await self.chain.eth_usd()
         wei = int(self.s.eth_trade_usd / eth_usd * 1e18)
         q = await self.chain.route(NATIVE, tok.address, wei)
@@ -244,7 +263,7 @@ class EthSignalTrader:
             h, tokens = f"dry-{int(time.time() * 1000)}", int(q["amountOut"])
         else:
             before = await self.chain.balance_of(tok.address, self.address)
-            h = await self.send_swap(q)
+            h = await self.send_swap(q, value_wei=wei)
             tokens = await self.chain.balance_of(tok.address, self.address) - before
             if tokens <= 0:
                 raise EthError(f"buy {h} returned no tokens")
@@ -333,7 +352,7 @@ class EthSignalTrader:
             eth_usd = await self.chain.eth_usd()
             before = int(await self.chain.rpc("eth_getBalance", [self.address, "latest"]), 16)
             await self.ensure_allowance(p.token_address, q)
-            h = await self.send_swap(q)
+            h = await self.send_swap(q, value_wei=0)
             after = int(await self.chain.rpc("eth_getBalance", [self.address, "latest"]), 16)
             got_usd = (after - before) / 1e18 * eth_usd       # net of the gas actually paid
         p.tokens_raw = "0"
@@ -353,7 +372,7 @@ class EthSignalTrader:
     # ---- live sending ---------------------------------------------------------------------------------------
     async def ensure_allowance(self, token: str, q: dict[str, Any]) -> None:
         built = await self.chain.build(q, self.address)
-        spender = built["routerAddress"]
+        spender = self._router(built)
         need = int(q.get("amountIn") or 0)
         if await self.chain.allowance(token, self.address, spender) >= need:
             return
@@ -361,10 +380,27 @@ class EthSignalTrader:
         h = await self.send_tx(token, data, 0, 80_000)
         log.info("eth: approved %s for the KyberSwap router (%s)", token[:10], h)
 
-    async def send_swap(self, q: dict[str, Any]) -> str:
+    def _router(self, built: dict[str, Any]) -> str:
+        """The aggregator's router, only if it is on ETH_ROUTER_ALLOWLIST (its answer is untrusted input)."""
+        router = str(built.get("routerAddress") or "")
+        if router.lower() not in {a.lower() for a in self.s.eth_router_allowlist}:
+            raise EthError(f"router {router[:12]} is not on ETH_ROUTER_ALLOWLIST: not signing")
+        return router
+
+    async def send_swap(self, q: dict[str, Any], value_wei: int) -> str:
+        """Build through the aggregator and sign, but only for an allowed router and exactly the ETH we meant to
+        send (value_wei: the buy amount, 0 for a sell)."""
         built = await self.chain.build(q, self.address)
+        router = self._router(built)
+        value = int(built.get("transactionValue") or 0)
+        if value != value_wei:
+            raise EthError(f"aggregator asked to send {value} wei, expected {value_wei}: not signing")
+        if int(q.get("amountIn") or 0) not in (0, value_wei) and value_wei:
+            raise EthError("aggregator route is for another amount: not signing")
         gas = int(int(built.get("gas") or 400_000) * 1.3)
-        return await self.send_tx(built["routerAddress"], built["data"], int(built.get("transactionValue") or 0), gas)
+        if not 21_000 <= gas <= 3_000_000:
+            raise EthError(f"gas {gas} out of range: not signing")
+        return await self.send_tx(router, built["data"], value, gas)
 
     async def send_tx(self, to: str, data: str, value: int, gas: int) -> str:
         """Sign an EIP-1559 transaction, send it through ETH_SEND_URL, wait for its receipt on ETH_RPC_URL."""

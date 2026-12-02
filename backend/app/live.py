@@ -810,33 +810,78 @@ class JupiterExecutor:
                 raise SwapError(f"{method}: HTTP {exc.response.status_code}") from None
         raise SwapError("unreachable")
 
-    async def transfer_sol(self, to: str, lamports: int) -> str:
-        """Send SOL from this wallet (owner's withdrawal). Returns the signature once confirmed."""
+    async def sign_transfer(self, to: str, lamports: int) -> tuple[str, str, int | None]:
+        """A signed SOL transfer that has NOT been sent: (base64 transaction, signature, last valid block height).
+        The caller stores the signature before broadcasting, so a crash or timeout can always be settled later."""
         from solders.hash import Hash
         from solders.message import Message
         from solders.pubkey import Pubkey
         from solders.system_program import TransferParams, transfer
         from solders.transaction import Transaction
 
+        from app.risk import check_transfer
+
         if self.mode != "live" or self.kp is None:
             raise SwapError("withdrawals need live mode and the wallet key")
-        if lamports <= 0:
+        if isinstance(lamports, int) and lamports <= 0:
             raise SwapError("nothing to send")
+        check_transfer(lamports, self.s)
         bh = await self._rpc("getLatestBlockhash", [{"commitment": "confirmed"}])
         blockhash = Hash.from_string(bh["value"]["blockhash"])
+        last_valid = bh["value"].get("lastValidBlockHeight")
         ix = transfer(TransferParams(from_pubkey=self.kp.pubkey(), to_pubkey=Pubkey.from_string(to),
                                      lamports=lamports))
         tx = Transaction([self.kp], Message.new_with_blockhash([ix], self.kp.pubkey(), blockhash), blockhash)
-        sig = await self._rpc("sendTransaction", [base64.b64encode(bytes(tx)).decode(),
-                                                  {"encoding": "base64", "preflightCommitment": "confirmed"}])
-        for _ in range(40):
+        return base64.b64encode(bytes(tx)).decode(), str(tx.signatures[0]), (
+            int(last_valid) if last_valid is not None else None)
+
+    async def tx_state(self, sig: str, last_valid: int | None) -> str:
+        """confirmed | failed | expired (never landed and never can) | pending (may still land: do not resend)."""
+        st = await self._rpc("getSignatureStatuses", [[sig], {"searchTransactionHistory": True}])
+        v = ((st or {}).get("value") or [None])[0]
+        if v:
+            if v.get("err"):
+                return "failed"
+            if v.get("confirmationStatus") in ("confirmed", "finalized"):
+                return "confirmed"
+            return "pending"
+        if last_valid is not None:
+            height = await self._rpc("getBlockHeight", [{"commitment": "finalized"}])
+            if isinstance(height, int) and height > last_valid:
+                # the blockhash expired with no trace of the signature: check once more, history included
+                st = await self._rpc("getSignatureStatuses", [[sig], {"searchTransactionHistory": True}])
+                if not ((st or {}).get("value") or [None])[0]:
+                    return "expired"
+        return "pending"
+
+    async def broadcast_transfer(self, raw_b64: str, sig: str, last_valid: int | None,
+                                 wait_s: float = 40.0) -> str:
+        """Send an already signed transfer and wait: confirmed | failed | pending (outcome unknown). Never raises on a
+        send error: the transaction may have reached a node anyway, so the status decides."""
+        try:
+            await self._rpc("sendTransaction", [raw_b64, {"encoding": "base64", "preflightCommitment": "confirmed"}])
+        except Exception as exc:
+            log.warning("withdrawal %s: send answered %s; settling by status", sig[:12], str(exc)[:160])
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
             await asyncio.sleep(1)
-            st = await self._rpc("getSignatureStatuses", [[sig]])
-            v = ((st or {}).get("value") or [None])[0]
-            if v and v.get("err"):
-                raise SwapError(f"transfer failed on-chain: {v['err']}")
-            if v and v.get("confirmationStatus") in ("confirmed", "finalized"):
-                return sig
+            try:
+                state = await self.tx_state(sig, last_valid)
+            except Exception:
+                continue
+            if state in ("confirmed", "failed", "expired"):
+                return "failed" if state == "expired" else state
+        return "pending"
+
+    async def transfer_sol(self, to: str, lamports: int) -> str:
+        """Send SOL from this wallet. Returns the signature once confirmed (kept for scripts; the withdrawal endpoint
+        uses sign_transfer / broadcast_transfer so the signature is stored before the send)."""
+        raw, sig, last_valid = await self.sign_transfer(to, lamports)
+        state = await self.broadcast_transfer(raw, sig, last_valid)
+        if state == "confirmed":
+            return sig
+        if state == "failed":
+            raise SwapError(f"transfer {sig} failed on-chain")
         raise SwapError(f"transfer {sig} sent but not confirmed yet: check Solscan before trying again")
 
     async def token_prices(self, mints: list[str]) -> dict[str, dict[str, float]]:
@@ -1097,7 +1142,10 @@ class JupiterExecutor:
 
     async def buy(self, mint: str, usd: float, max_price: float | None = None,
                   slippage_bps: int | None = None) -> Fill:
+        from app.risk import check_buy
+
         bps = slippage_bps or self.s.live_slippage_bps
+        check_buy(usd, max_price, bps, self.s)          # last check before anything is built or signed
         timing: dict[str, float] = {}
         token = _TIMING.set(timing)
         t_start = time.monotonic()
@@ -1434,6 +1482,9 @@ class JupiterExecutor:
         return Fill(sig, max(sol0 - sol1, 0.0), got, px)
 
     async def sell(self, mint: str, tokens_raw: int) -> Fill:
+        from app.risk import check_sell
+
+        check_sell(tokens_raw)
         bps = self.s.live_slippage_bps
         for attempt in range(4):   # a dropped sell sold nothing: try again (fresh quote) rather than stay stuck
             try:
@@ -1654,6 +1705,63 @@ async def _put(session: AsyncSession, key: str, value: str) -> None:
         session.add(TrackerCursor(key=key, value=value))
     else:
         row.value = value
+
+
+LEASE_TTL_S = 120.0
+
+
+async def hold_lease(session: AsyncSession, name: str, holder: str, ttl: float = LEASE_TTL_S) -> bool:
+    """Take or renew the lease `name` for `holder` (compare-and-swap on one tracker_cursors row). Only the holder
+    trades: a second worker started by mistake (two containers, a manual run next to the service) waits instead
+    of signing the same wallets' swaps in parallel."""
+    from sqlalchemy import update
+    from sqlalchemy.exc import IntegrityError
+
+    key = "lease:" + name
+    now = time.time()
+    value = f"{holder} {now + ttl:.0f}"
+    row = await session.get(TrackerCursor, key)
+    if row is None:
+        session.add(TrackerCursor(key=key, value=value))
+        try:
+            await session.commit()
+            return True
+        except IntegrityError:
+            await session.rollback()
+            return False
+    old = row.value or ""
+    who, _, until = old.partition(" ")
+    try:
+        expired = float(until) < now
+    except ValueError:
+        expired = True
+    if who != holder and not expired:
+        return False
+    res = await session.execute(update(TrackerCursor).where(TrackerCursor.key == key, TrackerCursor.value == old)
+                                .values(value=value).execution_options(synchronize_session=False))
+    await session.commit()
+    if res.rowcount == 1:
+        row.value = value
+        return True
+    return False
+
+
+async def release_lease(session: AsyncSession, name: str, holder: str) -> None:
+    """Give the lease back (only if `holder` still has it)."""
+    from sqlalchemy import update
+
+    await session.execute(update(TrackerCursor).where(TrackerCursor.key == "lease:" + name,
+                                                      TrackerCursor.value.like(holder + " %"))
+                          .values(value="").execution_options(synchronize_session=False))
+    await session.commit()
+
+
+def lease_holder_id() -> str:
+    import os
+    import socket
+    import uuid
+
+    return f"{socket.gethostname()[:20]}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
 
 async def is_paused(session: AsyncSession) -> bool:
@@ -1952,13 +2060,17 @@ class CopyEngine:
                 select(WalletTrade).where(WalletTrade.id > since, WalletTrade.chain == Chain.solana)
                 .order_by(WalletTrade.id))).scalars().all()
             for t in trades:
+                # the cursor moves past this trade BEFORE its swap is sent (at most once): a crash or restart
+                # in the middle of a swap must never send it a second time. A swap that landed without its
+                # position being written is picked up by the wallet reconciliation (_reconcile / hand buys).
+                await _put(session, self.cursor, str(t.id))
+                await session.commit()
                 if t.wallet in self.wallets:
                     if (t.side or "buy") == "buy" and (t.kind or "buy") == "buy":
                         await self._on_buy(session, t)
                     elif (t.side or "") == "sell":
                         await self._on_sell(session, t)
-                await _put(session, self.cursor, str(t.id))
-                await session.commit()        # one trade at a time: a crash never repeats a swap
+                await session.commit()
             await _put(session, self.cursor, str(max_id))
             await session.commit()
         await self._housekeeping(session)
@@ -1973,6 +2085,10 @@ class CopyEngine:
             return "paused (/live on to resume)"
         if self.a.paused:
             return f"account {self.a.name} paused"
+        from app.risk import check_account_limits
+
+        if bad := check_account_limits(self._size(t.wallet), self.a.max_open_usd, self.a.max_daily_loss_usd):
+            return f"account {self.a.name} limits invalid ({bad})"     # fail closed: never buy without limits
         ld = self.a.leaders.get(t.wallet)
         if ld is not None and not ld.enabled:
             return "leader off on this account"
@@ -2011,10 +2127,10 @@ class CopyEngine:
             return "already traded this coin from this wallet (one buy per coin a day)"
         open_cost = (await session.execute(select(func.sum(LivePosition.cost_usd)).where(
             LivePosition.status == "open", *self._mine()))).scalar() or 0.0
-        if open_cost + size > self.a.max_open_usd + 1e-6:
+        if not open_cost + size <= self.a.max_open_usd + 1e-6:
             return f"limit: ${open_cost:,.0f} already open (max ${self.a.max_open_usd:,.0f})"
         loss = await realized_24h(session, self.x.mode, self.a.name)
-        if loss <= -self.a.max_daily_loss_usd:
+        if not loss > -self.a.max_daily_loss_usd:
             return f"daily loss limit hit (${loss:,.2f} in 24h)"
         if self.x.mode == "live":
             bal = await self.x.sol_balance()
@@ -2885,6 +3001,10 @@ class CopyEngine:
             return "paused (/live on to resume)"
         if self.a.paused:
             return f"account {self.a.name} paused"
+        from app.risk import check_account_limits
+
+        if bad := check_account_limits(size, self.a.max_open_usd, self.a.max_daily_loss_usd):
+            return f"account {self.a.name} limits invalid ({bad})"     # fail closed: never buy without limits
         if mint in self.s.blocked_mints():
             return "token blocked"
         if (await session.execute(select(LivePosition.id).where(
@@ -2892,10 +3012,10 @@ class CopyEngine:
             return "already holding"
         open_cost = (await session.execute(select(func.sum(LivePosition.cost_usd)).where(
             LivePosition.status == "open", *self._mine()))).scalar() or 0.0
-        if open_cost + size > self.a.max_open_usd + 1e-6:
+        if not open_cost + size <= self.a.max_open_usd + 1e-6:
             return f"limit: ${open_cost:,.0f} already open (max ${self.a.max_open_usd:,.0f})"
         loss = await realized_24h(session, self.x.mode, self.a.name)
-        if loss <= -self.a.max_daily_loss_usd:
+        if not loss > -self.a.max_daily_loss_usd:
             return f"daily loss limit hit (${loss:,.2f} in 24h)"
         if self.x.mode == "live":
             bal, px = await self.x.sol_balance(), await self.x.sol_price()
@@ -3280,9 +3400,30 @@ class LiveTrader:
             log.info("On-chain pool prices on (max %d coins at once)", self.s.live_pool_prices_max_coins)
         running: dict[str, tuple[asyncio.Task, str | None, CopyEngine]] = {}
         said: set[str] = set()                 # idle notices already sent
+        holder = lease_holder_id()
+        leased = False
         fast: tuple[asyncio.Task, frozenset[str]] | None = None
         try:
             while True:
+                try:
+                    async with SessionLocal() as session:
+                        got = await hold_lease(session, "live-trader", holder)
+                except Exception:
+                    log.exception("live: lease check failed")
+                    got = False
+                if not got:
+                    # another worker trades these wallets (or the database is unreachable): stop ours, never both
+                    if running or leased:
+                        log.error("live: lease lost or held by another worker: stopping all engines")
+                    for task, _, _ in running.values():
+                        task.cancel()
+                    running.clear()
+                    leased = False
+                    await asyncio.sleep(min(self.s.live_accounts_reload_seconds, LEASE_TTL_S / 4))
+                    continue
+                if not leased:
+                    log.info("live: trading lease taken (%s)", holder)
+                    leased = True
                 try:
                     async with SessionLocal() as session:
                         accounts = await load_accounts(session, self.s)
@@ -3293,12 +3434,20 @@ class LiveTrader:
                     accounts = None
                 if accounts is not None:
                     fast = await self._sync(accounts, mode, running, said, fast)
-                await asyncio.sleep(self.s.live_accounts_reload_seconds)
+                await asyncio.sleep(min(self.s.live_accounts_reload_seconds, LEASE_TTL_S / 4))
         finally:
             for task, _, _ in running.values():
                 task.cancel()
             if fast:
                 fast[0].cancel()
+            if leased:
+                # hand the lease back on a clean stop, so the next worker (a redeploy) trades at once instead
+                # of waiting for it to expire
+                try:
+                    async with SessionLocal() as session:
+                        await release_lease(session, "live-trader", holder)
+                except Exception:
+                    log.warning("live: lease not released (it expires on its own)", exc_info=True)
 
     async def _sync(self, accounts: list[Account], mode: str, running: dict, said: set, fast):
         want = {a.name: a for a in accounts}
