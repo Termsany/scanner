@@ -215,3 +215,12 @@ def test_wallet_sync_is_budgeted_checkpointed_and_resumes():
     r1, r2, n = run_db(body)
     assert r1["signatures"] == 5 and r1["movements"] == 5
     assert r2["signatures"] == 1 and n == 6                     # resumed from the checkpoint, no re-fetch
+
+
+def test_smart_money_docs_exist_and_say_experimental():
+    docs = APP.parents[1] / "docs" / "intelligence"
+    for name in ("SMART_MONEY_V2.md", "WALLET_SCORING.md", "WALLET_CLASSIFICATION.md", "WALLET_CLUSTERING.md",
+                 "COPY_LATENCY_RESEARCH.md", "SMART_MONEY_VALIDATION.md"):
+        assert (docs / name).is_file(), name
+    text_ = (docs / "WALLET_SCORING.md").read_text(encoding="utf-8")
+    assert "not a probability" in text_

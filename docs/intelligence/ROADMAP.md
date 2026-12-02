@@ -14,20 +14,30 @@ research framework, admin-only research API and dashboard, shadow mode, monitori
 3. Then `INTEL_OUTCOMES_ENABLED=true`; watch `outcome_backlog.overdue` and DexScreener 429s.
 4. Production with the same steps. Run `backfill-legacy` once, then `backfill-candles` in small budgets.
 
-## Phase 3: Smart Money Intelligence V2 (recommended next)
+## Phase 3 & 4: Smart Money Intelligence V2 (done on this branch, shadow, off)
 
-Why next: smart money is 30 of V1's 100 points, and its current registry is built from tokens that later rallied,
-which cannot be evaluated honestly without point-in-time data. V2 now records `smart_wallet_hits` per snapshot and
-daily point-in-time wallet performance (`intel_wallet_perf_snapshots`).
+Point-in-time versioned wallet registry (8 states), outcome-blind discovery, exact trade reconstruction,
+wallet metrics and scoring V2 with shrinkage and decay, classification with evidence, copy-latency research,
+relationship graph and explainable clustering, insider indicators, accumulation and SM Score V2 next to V1's
+component, wallet outcome attribution, validation framework, provider budgets, dashboard tab, PostgreSQL/Redis CI.
+See `SMART_MONEY_V2.md`. No accuracy claim yet: it needs data collected with it switched on.
+
+Turn-on order: staging `INTEL_SM_ENABLED=true` (no RPC) → check scanner cycle time and health → only then
+`INTEL_SM_SYNC_ENABLED=true` with the default budgets → let validation groups reach their minimum sizes.
+
+## Phase 5: Early Discovery and Anti-Manipulation Intelligence (recommended next)
+
+Why: Smart Money V2 can only rank wallets that already traded; the copy-latency study shows how much edge is lost
+to delay, so the next gain is seeing good tokens earlier and avoiding manufactured ones.
 
 Scope:
-* Wallet-level outcome attribution: for each tracked wallet buy, measure the token's outcome with the same
-  horizon engine (entry = wallet's detected time + latency), so wallet quality is measured, not inferred.
-* Point-in-time wallet scores (decay, sample size, CI), versioned; registry changes recorded as events.
-* Copy-latency study: return lost per second of delay after a wallet buy (the live copy trader's real edge).
-* Cluster / sybil detection over funding sources; infrastructure wallet filtering.
-* Shadow smart-money score next to V1's W1 component; compare by walk-forward on the same candidates.
-* Exit before going live: one final test-split evaluation per config (already enforced).
+* Early discovery: new-pool and first-trade streams (budgeted), time-to-first-detection as a measured metric,
+  the first N buyers' quality from the V2 registry as a feature.
+* Anti-manipulation: wash-trading and self-trading detection from the wallet graph, bundled launches (same-slot
+  buys from one funder), sniper concentration, fake volume vs. unique-wallet volume, liquidity pull patterns.
+* Deployer and funding-source reputation over time (point-in-time), extending the insider indicators.
+* Tick-level (on-chain swap) price paths for the first minutes, so 1–20 s copy delays become measurable.
+* Same discipline: shadow first, versioned, chronological validation, no claim without CIs.
 
 ## Later
 

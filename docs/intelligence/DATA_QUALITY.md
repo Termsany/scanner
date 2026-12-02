@@ -16,6 +16,12 @@
 | Target/stop order unknown → `ambiguous` | `outcomes.first_hits` | `test_same_candle_or_after_a_gap_is_ambiguous` |
 | Wallet snapshots only from trades known then | `wallets.wallet_rows` | `test_wallet_snapshots_are_point_in_time_and_idempotent` |
 | Negative token age (future creation time) → unknown | `features` | `test_negative_token_age_is_unknown` |
+| Smart Money registry never backdated (`effective_at >= evidence_until`) | `sm.registry.event_row` | `test_events_are_never_backdated_before_their_evidence`, `test_registry_at_never_uses_a_later_promotion` |
+| Outcome-conditioned (V1) wallets only score on trades after discovery | `sm.discovery`, `sm.engine` | `test_discover_includes_losers_excludes_own_wallets_and_marks_v1_wallets` |
+| Exact units: token base units, lamports, Decimal; transfers and airdrops are unknown cost, never profit | `sm.reconstruct` | `test_transferred_tokens_are_never_zero_cost_profit`, `test_airdrop_unsigned_and_sale_beyond_history_are_unknown_cost` |
+| Graph and clusters only use relationships known at `t` | `sm.graph`, `sm.cluster` | `test_historical_graph_never_uses_later_relationships` |
+| Copy delays the price data cannot resolve are `unavailable`, never interpolated | `sm.copyability` | `test_minute_candles_never_answer_second_level_delays` |
+| String lengths enforced on PostgreSQL (SQLite does not) | CI `intel-integration` job | `test_pg_capture_and_smart_money_engine` |
 
 ## Known biases and how V2 handles them
 
@@ -33,6 +39,12 @@
   15 min. Intra-interval moves are invisible; a first crossing after a gap > 5 min is `ambiguous`.
 * **Timestamps.** DexScreener gives no per-value time; `observed_at` is when the cycle's market data arrived, so
   values may be up to one provider cache period old. Insert times are never used as market times.
+
+* **Smart money selection bias (V1 registry).** V1 wallets come from tokens that later rallied. V2 marks them
+  `outcome_conditioned`, counts only their later trades, and discovers new wallets from an outcome-blind sample of
+  captured candidates (losers included).
+* **Price at detection.** V1 `wallet_trades` are priced by DexScreener when the tracker saw them. V2 keeps SOL-quoted
+  trades exact in lamports and values USD from a recorded SOL price series (within 15 min), flagged otherwise.
 
 ## Monitoring
 

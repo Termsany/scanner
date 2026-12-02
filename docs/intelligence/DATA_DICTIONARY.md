@@ -110,3 +110,10 @@ indexes: observation ≈ 0.5 KB, snapshot ≈ 2 KB, event ≈ 0.6 KB, outcome �
 Lean profile (recommended for the VPS first): `INTEL_CAPTURE_EVERY_N_CYCLES=15`, `INTEL_RESEARCH_MIN_SCORE=60`,
 `INTEL_RETENTION_DAYS=30`. Roughly a third of the volume: ≈ 3 GB at 30 days, ≈ 7 GB at 90 days, ≈ 20 GB at 365 days.
 Price paths dominate a year; down-sampling points older than 7 days to 30-minute bars is the next lever (Phase 3).
+
+## Measured storage (synthetic benchmark, 2026-12-02)
+
+`backend/bench/intel_bench.py` on PostgreSQL 16 (CI): default profile ~207 KB per cycle (~298 MB/day at 60 s
+cycles), lean profile ~124 KB (~178 MB/day), 413 bytes per price point with indexes. Synthetic workload of 300
+candidates per cycle; real growth scales with the real candidate count and must be checked on staging. Details in
+`TEST_REPORT.md`. Smart Money tables (`intel_sm_*`) are listed in `SMART_MONEY_V2.md`.
