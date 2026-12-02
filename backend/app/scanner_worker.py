@@ -657,8 +657,21 @@ class Scanner:
 
         from app.intel.db import research_sessionmaker
 
-        # research writes use their own small pool (app.intel.db), never the scanner's connections
-        self.intel = CaptureDispatcher(self.settings, research_sessionmaker(self.settings))
+        from app.intel.remote import make_publisher, remote_enabled
+
+        # INTEL_WORKER_MODE=remote (default): the capture is a bounded hand-over to the research bus and every
+        # research write / query runs in the research worker process (app.intel.worker), off this event loop.
+        self.intel_publisher = make_publisher(self.settings) if remote_enabled(self.settings) else None
+        if self.intel_publisher is not None:
+            from app.intel.capture import RemoteCapture
+
+            self.intel = RemoteCapture(self.settings, self.intel_publisher)
+        elif remote_enabled(self.settings):
+            # remote but no hand-over needed (flags off) or no Redis: research capture stays off here
+            self.intel = CaptureDispatcher(self.settings.model_copy(update={"intel_capture_enabled": False}), None)
+        else:
+            # inprocess: research writes use their own small pool (app.intel.db), never the scanner's connections
+            self.intel = CaptureDispatcher(self.settings, research_sessionmaker(self.settings))
 
     # ---- 1. discovery ---------------------------------------------------
     async def discover(self, stats: CycleStats) -> dict[tuple[Chain, str], set[str]]:
@@ -1090,17 +1103,35 @@ async def _main(once: bool) -> None:
             from app.paper import PaperEngine
             from app.performance import PerformanceTracker
             from app.loop_watch import watch_loop
-            from app.intel.outcomes import OutcomeTracker, dexscreener_fetch
-            from app.intel.sm.engine import from_settings as sm_engine
-            from app.intel.db import research_sessionmaker
-
-            research = research_sessionmaker(scanner.settings)   # own small pool; scanner connections untouched
             from app import discovery_tap
-            from app.intel.early.engine import from_settings as early_engine
+            from app.intel.remote import TapForwarder, remote_enabled
 
             # research only: a bounded, read-only copy of the curve / graduation feeds (off unless enabled)
             tap = discovery_tap.install(scanner.settings.intel_discovery_tap_max) \
                 if scanner.settings.intel_discovery_enabled else None
+            if remote_enabled(scanner.settings):
+                # research runs in the research worker process (app.intel.worker); here only bounded hand-overs
+                research_loops = []
+                pub = scanner.intel_publisher
+                if pub is not None:
+                    research_loops.append(pub.run_forever())
+                    if tap is not None:
+                        research_loops.append(TapForwarder(tap, pub, scanner.settings).run_forever())
+            else:
+                from app.intel.outcomes import OutcomeTracker, dexscreener_fetch
+                from app.intel.sm.engine import from_settings as sm_engine
+                from app.intel.db import research_sessionmaker
+                from app.intel.early.engine import from_settings as early_engine
+
+                research = research_sessionmaker(scanner.settings)   # own small pool; scanner connections untouched
+                research_loops = [
+                    # research only; returns at once unless INTEL_OUTCOMES_ENABLED
+                    OutcomeTracker(scanner.settings, research, dexscreener_fetch(scanner.dex)).run_forever(),
+                    # research only (shadow); returns at once unless INTEL_SM_ENABLED
+                    sm_engine(scanner.settings, research, scanner.cache).run_forever(),
+                    # research only (shadow); returns at once unless INTEL_EARLY_ENABLED
+                    early_engine(scanner.settings, research, tap, scanner.cache).run_forever(),
+                ]
 
             await asyncio.gather(scanner.run_forever(), tracker.run_forever(),
                                  PerformanceTracker(scanner.gecko, scanner.settings).run_forever(),
@@ -1112,13 +1143,7 @@ async def _main(once: bool) -> None:
                                  WalletScout(scanner.settings).run_forever(),
                                  PaperGrad(scanner.settings).run_forever(),
                                  PaperCurve(scanner.settings).run_forever(),
-                                 # research only; returns at once unless INTEL_OUTCOMES_ENABLED
-                                 OutcomeTracker(scanner.settings, research,
-                                                dexscreener_fetch(scanner.dex)).run_forever(),
-                                 # research only (shadow); returns at once unless INTEL_SM_ENABLED
-                                 sm_engine(scanner.settings, research, scanner.cache).run_forever(),
-                                 # research only (shadow); returns at once unless INTEL_EARLY_ENABLED
-                                 early_engine(scanner.settings, research, tap, scanner.cache).run_forever(),
+                                 *research_loops,
                                  watch_loop(scanner.settings))
     finally:
         await tracker.close()

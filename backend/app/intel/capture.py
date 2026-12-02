@@ -349,3 +349,98 @@ async def table_counts(session: AsyncSession) -> dict[str, int]:
                   SM.SmTokenScore, SM.SmInsiderSignal):
         out[model.__tablename__] = int((await session.execute(select(func.count()).select_from(model))).scalar() or 0)
     return out
+
+
+# ---- transport codec (Phase 7: the capture crosses a process boundary as JSON) ----------------------------------
+def _dump(obj: Any) -> Any:
+    if obj is None:
+        return None
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump(mode="json")
+    return obj
+
+
+def capture_to_body(cap: CycleCapture) -> dict[str, Any]:
+    """Plain JSON. Runs on the scanner's publisher task (not on the hand-over path)."""
+    return {
+        "cycle_id": cap.cycle_id, "observed_at": F.utc(cap.observed_at).isoformat(),
+        "candidates": [[_cv(c), a, sorted(v)] for (c, a), v in cap.candidates.items()],
+        "with_market": [_dump(m) for m in cap.with_market.values()],
+        "rejected": [[_cv(c), a, r] for (c, a), r in cap.rejected.items()],
+        "scored": [{"m": _dump(s.m), "sec": _dump(s.sec), "sm": _dump(s.sm), "score": _dump(s.score),
+                    "signal_id": s.signal_id, "reason": s.reason} for s in cap.scored],
+    }
+
+
+async def capture_to_body_async(cap: CycleCapture, chunk: int = 50) -> dict[str, Any]:
+    """Same as capture_to_body, yielding the scanner's event loop every `chunk` objects."""
+    wm, sc = [], []
+    for i, m in enumerate(cap.with_market.values()):
+        wm.append(_dump(m))
+        if i % chunk == chunk - 1:
+            await asyncio.sleep(0)
+    for i, s in enumerate(cap.scored):
+        sc.append({"m": _dump(s.m), "sec": _dump(s.sec), "sm": _dump(s.sm), "score": _dump(s.score),
+                   "signal_id": s.signal_id, "reason": s.reason})
+        if i % chunk == chunk - 1:
+            await asyncio.sleep(0)
+    return {"cycle_id": cap.cycle_id, "observed_at": F.utc(cap.observed_at).isoformat(),
+            "candidates": [[_cv(c), a, sorted(v)] for (c, a), v in cap.candidates.items()],
+            "with_market": wm, "rejected": [[_cv(c), a, r] for (c, a), r in cap.rejected.items()], "scored": sc}
+
+
+def capture_from_body(body: dict[str, Any]) -> CycleCapture:
+    """Rebuild the scanner's objects with the same pydantic models, so build_records sees what it always saw."""
+    from app.models import Chain
+    from app.schemas import MarketMetrics, ScoreBreakdown, SecurityReport, SmartMoneyInfo
+
+    def mk(model: Any, d: Any) -> Any:
+        return None if d is None else model.model_validate(d)
+
+    with_market = {}
+    for d in body.get("with_market") or []:
+        m = MarketMetrics.model_validate(d)
+        with_market[(m.chain, m.address)] = m
+    scored = []
+    for s in body.get("scored") or []:
+        m = MarketMetrics.model_validate(s["m"])
+        scored.append(Scored(m=m, sec=mk(SecurityReport, s.get("sec")), sm=mk(SmartMoneyInfo, s.get("sm")),
+                             score=mk(ScoreBreakdown, s.get("score")), signal_id=s.get("signal_id"),
+                             reason=s.get("reason")))
+    return CycleCapture(
+        cycle_id=body["cycle_id"], observed_at=datetime.fromisoformat(body["observed_at"]),
+        candidates={(Chain(c), a): set(v) for c, a, v in body.get("candidates") or []},
+        with_market=with_market, rejected={(Chain(c), a): r for c, a, r in body.get("rejected") or []},
+        scored=scored)
+
+
+class RemoteCapture:
+    """Scanner side in INTEL_WORKER_MODE=remote: same interface as CaptureDispatcher, but the hand-over is a
+    bounded queue append; building, writing and every research query happen in the research worker process."""
+
+    def __init__(self, settings: Any, publisher: Any) -> None:
+        self.settings = settings
+        self.publisher = publisher
+        self._n = 0
+        self.dropped = 0
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.settings.intel_capture_enabled)
+
+    def submit(self, cap: CycleCapture) -> bool:
+        if not self.enabled:
+            return False
+        every = max(1, int(getattr(self.settings, "intel_capture_every_n_cycles", 1)))
+        full = self._n % every == 0
+        self._n += 1
+        async def build() -> dict[str, Any]:
+            return {**await capture_to_body_async(cap), "full": full}
+
+        ok = self.publisher.submit("capture", f"capture:{cap.cycle_id}", build)
+        if not ok:
+            self.dropped += 1
+        return ok
+
+    async def wait(self) -> None:
+        await self.publisher.flush()

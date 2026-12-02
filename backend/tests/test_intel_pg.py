@@ -463,3 +463,128 @@ def test_redis_early_block_time_lookups_share_the_research_budget():
         return got
     # research may take 5 - 2 = 3 slots per minute, across engines; the scanner keeps the reserve
     assert asyncio.run(go()) == [True, True, True, False]
+
+
+# ---- Phase 7: research worker over real Redis Streams and PostgreSQL ---------------------------------------------
+@rd
+def test_redis_bus_ack_recovery_claim_retry_dead_letter_and_bounds():
+    from app.intel.bus import GROUP, Message, RedisBus
+    from tests.test_research_worker import S
+
+    async def go():
+        bus = RedisBus(REDIS)
+        pre = f"t{os.getpid()}"
+        st = S(intel_bus_prefix=pre, intel_bus_max_retries=2, intel_bus_claim_idle_ms=0, intel_bus_max_backlog=3)
+        await bus.delete(f"{pre}:capture", f"{pre}:dlq")
+        from app.intel.bus import Consumer, Publisher
+
+        pub = Publisher(bus, st)
+        for i in range(5):
+            pub.submit("capture", f"k{i}", lambda i=i: {"i": i})
+        await pub.flush()
+        assert await bus.xlen(f"{pre}:capture") == 3 and pub.stats["dropped_backlog"] == 2
+        seen: list[int] = []
+
+        async def ok(m):
+            seen.append(m.body["i"])
+        # consumer "dead" reads everything and never acknowledges
+        await bus.ensure_group(f"{pre}:capture", GROUP)
+        assert len(await bus.read_new(f"{pre}:capture", GROUP, "dead", 10)) == 3
+        assert await bus.pending_count(f"{pre}:capture", GROUP) == 3
+        c = Consumer(bus, st, "capture", ok, consumer="alive")
+        await c.poll(block_ms=0)
+        assert sorted(seen) == [0, 1, 2] and c.stats["claimed"] == 3
+        assert await bus.xlen(f"{pre}:capture") == 0 and await bus.pending_count(f"{pre}:capture", GROUP) == 0
+        # a message that always fails: retried, then dead-lettered
+        await bus.add(f"{pre}:capture", Message("capture", "bad", {"i": 9}, epoch="x", seq=1).fields())
+
+        async def boom(m):
+            raise RuntimeError("nope")
+        c2 = Consumer(bus, st, "capture", boom, consumer="alive2")
+        for _ in range(5):
+            c2._last_claim = 0
+            await c2.poll(block_ms=0)
+        assert c2.stats["dead_lettered"] == 1
+        assert await bus.xlen(f"{pre}:capture") == 0 and await bus.xlen(f"{pre}:dlq") == 1
+        await bus.delete(f"{pre}:capture", f"{pre}:dlq")
+        await bus.close()
+    asyncio.run(go())
+
+
+@pg
+@rd
+def test_pg_redis_worker_end_to_end_with_restart():
+    from app.intel.bus import GROUP, Publisher, RedisBus
+    from app.intel.capture import RemoteCapture
+    from app.intel.models import CandidateObservation, FeatureSnapshot
+    from app.intel.worker import ResearchWorker
+    from tests.test_research_worker import S, cycle
+
+    async def body(eng, sf):
+        bus = RedisBus(REDIS)
+        pre = f"e{os.getpid()}"
+        await bus.delete(f"{pre}:capture", f"{pre}:tap", f"{pre}:dlq")
+        st = S(intel_bus_prefix=pre, intel_bus_claim_idle_ms=3_600_000)
+        pub = Publisher(bus, st)
+        rc = RemoteCapture(st, pub)
+        for k in range(3):
+            rc.submit(cycle(cycle_id=f"2026-11-01T12:0{k}:00+00:00"))
+        await pub.flush()
+        await bus.ensure_group(f"{pre}:capture", GROUP)
+        await bus.read_new(f"{pre}:capture", GROUP, "w1", 1)           # w1 takes one and crashes
+        w = ResearchWorker(st, bus, sf, consumer="w1", jobs=[])
+        for _ in range(3):
+            await w.consume_once(block_ms=0)
+        async with sf() as s:
+            n_obs = (await s.execute(select(func.count()).select_from(CandidateObservation))).scalar()
+            n_snap = (await s.execute(select(func.count()).select_from(FeatureSnapshot))).scalar()
+        assert w.consumers["capture"].stats["recovered"] == 1 and w.consumers["capture"].stats["processed"] == 3
+        assert n_obs == 9 and n_snap >= 3
+        assert await bus.xlen(f"{pre}:capture") == 0
+        await bus.delete(f"{pre}:capture", f"{pre}:tap", f"{pre}:dlq")
+        await bus.close()
+    run_pg(body)
+
+
+@pg
+def test_pg_research_role_is_least_privilege():
+    from pathlib import Path
+
+    from sqlalchemy.engine import make_url
+
+    script = (Path(__file__).resolve().parents[2] / "deploy/postgres/intel_role.sql").read_text(encoding="utf-8")
+    script = script.replace(":intel_password", "'intel-test-pw'")
+
+    async def body(eng, sf):
+        async with eng.connect() as c:
+            raw = await c.get_raw_connection()
+            await raw.driver_connection.execute(script)
+            await raw.driver_connection.execute(script)             # idempotent
+        url = make_url(PG).set(username="sirb_intel", password="intel-test-pw")
+        e2 = create_async_engine(url)
+        denied, allowed = [], []
+        try:
+            for q in ("SELECT count(*) FROM users", "SELECT count(*) FROM withdrawals",
+                      "SELECT count(*) FROM user_sessions", "SELECT key_enc FROM trading_accounts",
+                      "SELECT * FROM trading_accounts", "INSERT INTO signals (id) VALUES (999999)",
+                      "DROP TABLE intel_signal_events", "CREATE TABLE x_evil (id int)"):
+                try:
+                    async with e2.begin() as c:
+                        await c.execute(text(q))
+                    allowed.append(q)
+                except Exception:
+                    denied.append(q)
+            async with e2.begin() as c:
+                await c.execute(text("SELECT pubkey FROM trading_accounts"))
+                await c.execute(text("SELECT count(*) FROM tokens"))
+                await c.execute(text("SELECT count(*) FROM wallet_trades"))
+                await c.execute(text("INSERT INTO intel_data_quality_events (kind, count, observed_at) "
+                                     "VALUES ('role_test', 1, now())"))
+                await c.execute(text("DELETE FROM intel_data_quality_events WHERE kind = 'role_test'"))
+                tmo = (await c.execute(text("SHOW statement_timeout"))).scalar()
+        finally:
+            await e2.dispose()
+        return denied, allowed, tmo
+    denied, allowed, tmo = run_pg(body)
+    assert allowed == [], allowed
+    assert len(denied) == 8 and tmo == "15s"

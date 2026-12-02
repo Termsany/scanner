@@ -228,20 +228,25 @@ class Ingestor:
         if self.tap is None:
             return out
         items, marks = self.tap.drain(int(self.s.intel_discovery_drain_max))
-        out["items"] = len(items)
+        out.update(await self.ingest_items(session, items, marks))
+        cp = await checkpoint(session, "early:ingest")
+        cp.state = {**(cp.state or {}), "last_drain_at": self.clock().isoformat(), "backlog": len(self.tap.q),
+                    "emitted": dict(self.tap.emitted), "dropped": dict(self.tap.dropped)}
+        return out
+
+    async def ingest_items(self, session: AsyncSession, items: list[dict[str, Any]], marks: list[dict[str, Any]]
+                           ) -> dict[str, int]:
+        """Normalize and write one batch of tap items (in process, or from the research bus in the worker)."""
+        out = {"items": len(items), "events": 0, "ticks": 0, "gaps": 0}
         self.stats["items"] += len(items)
         evs, tks = [], []
-        for i in range(0, len(items), 250):            # yield the shared event loop between chunks
+        for i in range(0, len(items), 250):            # yield the event loop between chunks
             e, t = self.normalize(items[i:i + 250])
             evs += e
             tks += t
             await asyncio.sleep(0)
-        w = await self.write(session, evs, tks)
-        out.update(w)
+        out.update(await self.write(session, evs, tks))
         out["gaps"] = await self.gaps(session, marks)
-        cp = await checkpoint(session, "early:ingest")
-        cp.state = {**(cp.state or {}), "last_drain_at": self.clock().isoformat(), "backlog": len(self.tap.q),
-                    "emitted": dict(self.tap.emitted), "dropped": dict(self.tap.dropped)}
         return out
 
     # ---- stored sources (persistent cursors) ----------------------------------------------------------------

@@ -585,6 +585,33 @@ class Settings(BaseSettings):
     intel_discovery_rpc_per_minute: int = 20     # budget for those lookups (public RPC, shared budget)
     intel_offload: str = "process"               # process | thread | inline: where CPU-heavy research runs
     intel_offload_workers: int = 1               # research CPU processes (one core at most by default)
+    # Phase 7: research runs in its own process (python -m app.intel.worker, compose service intel-worker).
+    # remote: the scanner only hands capture / tap batches to Redis Streams; outcomes, Smart Money, early discovery
+    # and Alpha V2 run in the research worker. inprocess: the Phase 1-6 behaviour (tests, single-box development).
+    intel_worker_mode: str = "remote"
+    intel_bus_prefix: str = "sirb:intel"         # Redis key prefix of the research streams
+    intel_bus_max_backlog: int = 2_000           # per stream; above it the producer drops and counts (never blocks)
+    intel_bus_local_queue: int = 64              # scanner-side hand-over queue (messages); full -> dropped, counted
+    intel_bus_max_retries: int = 5               # deliveries before a message goes to the dead-letter stream
+    intel_bus_claim_idle_ms: int = 60_000        # a pending message idle this long is reclaimed (dead consumer)
+    intel_bus_dlq_max: int = 1_000               # dead-letter stream length bound
+    intel_bus_tap_batch: int = 500               # discovery-tap items per message
+    intel_bus_tap_seconds: float = 1.0           # scanner side: forward the tap this often
+    intel_worker_heartbeat_s: float = 10.0
+    intel_worker_health_file: str = "/tmp/sirb-intel-worker.hb"
+    intel_worker_throttle_backlog: int = 500     # above this backlog the worker skips engine passes (recorded)
+    intel_worker_throttle_db_ms: float = 250.0   # research DB ping slower than this: engine passes skipped (recorded)
+    intel_database_url: str | None = None        # least-privilege research role (deploy/postgres/intel_role.sql)
+    # Phase 8: Entry Timing + Alpha Scoring V2 (research, shadow only; never reaches live execution)
+    intel_alpha_v2_enabled: bool = False
+    intel_alpha_v2_interval_seconds: int = 60
+    intel_alpha_v2_tokens_per_pass: int = 200
+    intel_alpha_v2_lookback_minutes: int = 120   # candidates seen by V1 capture / early discovery this recently
+    intel_alpha_v2_position_sol: float = 0.5     # research position size for execution feasibility
+    intel_alpha_v2_position_usd: float = 100.0   # same, for EVM chains
+    intel_alpha_v2_config: str = "av2-prior-1"   # experimental prior config id (app/intel/alpha/config.py)
+    intel_quotes_enabled: bool = False           # read-only Jupiter quotes for feasibility (keyless lite API)
+    intel_quotes_per_minute: int = 10            # shared research budget for those quotes
 
     log_level: str = "INFO"
 
