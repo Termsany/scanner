@@ -112,6 +112,10 @@ class SmartMoneyEngine:
         from app.intel.sm.providers import CircuitBreaker
 
         self.breaker = CircuitBreaker()
+        import os
+        import uuid
+
+        self.owner = f"{os.getpid()}-{uuid.uuid4().hex[:12]}"
 
     # ---- steps -------------------------------------------------------------------------------------------------
     async def import_tracker(self, session: AsyncSession, now: datetime) -> dict[str, int]:
@@ -322,9 +326,7 @@ class SmartMoneyEngine:
 
     # ---- loop --------------------------------------------------------------------------------------------------
     async def run_once(self, now: datetime | None = None) -> dict[str, Any]:
-        from app.intel.sm.attribution import attribute_trades
-        from app.intel.sm.discovery import discover
-        from app.intel.store import checkpoint, heartbeat
+        from app.intel.store import acquire_lease, intel_slot, release_lease
 
         now = now or datetime.now(timezone.utc)
         out: dict[str, Any] = {}
@@ -332,13 +334,32 @@ class SmartMoneyEngine:
         async def step(name: str, fn: Callable[[AsyncSession], Awaitable[Any]]) -> None:
             t = time.monotonic()
             try:
-                async with self.sf() as session:
+                async with intel_slot(self.s), self.sf() as session:
                     out[name] = await fn(session)
                     await session.commit()
             except Exception as e:      # one failing step never stops the others (or the scanner)
                 log.exception("intel sm step %s failed", name)
                 out[name] = {"error": type(e).__name__}
             out.setdefault("_timing_s", {})[name] = round(time.monotonic() - t, 3)
+
+        # one engine at a time across processes (lease on intel_job_checkpoints, expires with the run timeout)
+        async with intel_slot(self.s), self.sf() as session:
+            got = await acquire_lease(session, "sm:engine:lease", self.owner, self.s.intel_sm_run_timeout_seconds,
+                                      now=datetime.now(timezone.utc))
+            await session.commit()
+        if not got:
+            return {"skipped": "another engine holds the lease"}
+        try:
+            return await self._run(now, out, step)
+        finally:
+            async with intel_slot(self.s), self.sf() as session:
+                await release_lease(session, "sm:engine:lease", self.owner)
+                await session.commit()
+
+    async def _run(self, now: datetime, out: dict[str, Any], step: Any) -> dict[str, Any]:
+        from app.intel.sm.attribution import attribute_trades
+        from app.intel.sm.discovery import discover
+        from app.intel.store import checkpoint, heartbeat
 
         if self.sol_price is not None:
             async def sol(session):

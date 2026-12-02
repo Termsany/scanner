@@ -81,3 +81,42 @@ async def ids_by_key(session: AsyncSession, model: Any, key_col: str, keys: list
         for k, i_ in (await session.execute(select(col, model.id).where(col.in_(keys[i:i + 500])))).all():
             out[k] = i_
     return out
+
+
+_GATE: dict[int, Any] = {}
+
+
+def intel_slot(settings: Any):
+    """One of INTEL_MAX_DB_SESSIONS slots shared by the intel background loops (outcomes, smart money), so
+    research can never hold more than that many pooled connections the scanner and API also need."""
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+    sem = _GATE.get(id(loop))
+    if sem is None:
+        sem = _GATE[id(loop)] = asyncio.Semaphore(max(1, int(getattr(settings, "intel_max_db_sessions", 2))))
+    return sem
+
+
+async def acquire_lease(session: AsyncSession, job: str, owner: str, ttl_s: float,
+                        now: datetime | None = None) -> bool:
+    """Atomic lease on a job row (one conditional UPDATE: row lock on PostgreSQL, database lock on SQLite).
+    True when `owner` now holds it: it was free, expired, or already ours. Commit to publish it."""
+    from datetime import timedelta
+
+    from sqlalchemy import or_, update
+
+    now = now or datetime.now(timezone.utc)
+    await insert_ignore(session, JobCheckpoint, [{"job": job, "status": "idle"}], ["job"])
+    r = await session.execute(update(JobCheckpoint).where(
+        JobCheckpoint.job == job,
+        or_(JobCheckpoint.lease_until.is_(None), JobCheckpoint.lease_until < now, JobCheckpoint.lease_owner == owner))
+        .values(lease_owner=owner, lease_until=now + timedelta(seconds=ttl_s)))
+    return (r.rowcount or 0) == 1
+
+
+async def release_lease(session: AsyncSession, job: str, owner: str) -> None:
+    from sqlalchemy import update
+
+    await session.execute(update(JobCheckpoint).where(JobCheckpoint.job == job, JobCheckpoint.lease_owner == owner)
+                          .values(lease_owner=None, lease_until=None))

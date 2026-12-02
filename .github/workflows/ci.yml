@@ -4,8 +4,9 @@ name: ci
 
 on:
   push:
-    branches: [main, development-v2]
+    branches: [main, development-v2, "feature/**"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -34,6 +35,46 @@ jobs:
         run: pip install pip-audit && pip-audit -r requirements.txt
       - name: Static security scan (medium and high)
         run: pip install bandit && bandit -q -r app -ll
+
+  # Research (intel) layer against real PostgreSQL 16 and Redis 7 service containers: upserts, transactions,
+  # SKIP LOCKED / leases, NUMERIC precision, additive migration, retention, the shared Redis budget, and a
+  # synthetic benchmark (labelled synthetic; not a production measurement). Throw-away databases, no secrets.
+  intel-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: intel_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ci" --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      TEST_PG_URL: postgresql+asyncpg://ci:ci@localhost:5432/intel_test
+      TEST_REDIS_URL: redis://localhost:6379/15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: PostgreSQL and Redis integration tests
+        run: python -m pytest -q -rs tests/test_intel_pg.py
+      - name: Synthetic benchmark on PostgreSQL (not a production measurement)
+        run: python -m bench.intel_bench --db "$TEST_PG_URL" --cycles 60
 
   frontend:
     runs-on: ubuntu-latest

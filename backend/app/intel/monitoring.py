@@ -21,7 +21,8 @@ from app.intel.models import (
 )
 
 FLAGS = ("intel_capture_enabled", "intel_outcomes_enabled", "intel_shadow_enabled", "intel_research_min_score",
-         "intel_negative_sample_rate", "intel_retention_days", "intel_retention_signal_days")
+         "intel_negative_sample_rate", "intel_retention_days", "intel_retention_signal_days", "intel_sm_enabled",
+         "intel_sm_sync_enabled", "intel_sm_retention_days")
 
 
 def _age(t: datetime | None, now: datetime) -> float | None:

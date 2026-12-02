@@ -293,9 +293,11 @@ class OutcomeTracker:
     async def run_once(self, now: datetime | None = None) -> dict[str, int]:
         from app.intel.models import FeatureSnapshot
 
+        from app.intel.store import intel_slot
+
         now = now or datetime.now(timezone.utc)
         stats = {"priced": 0, "absent": 0, "events": 0, "rows": 0, "errors": 0}
-        async with self.session_factory() as session:
+        async with intel_slot(self.settings), self.session_factory() as session:
             events = (await session.execute(
                 select(SignalEvent).where(SignalEvent.state == State.TRACKING)
                 .order_by(SignalEvent.signal_time).limit(20_000))).scalars().all()

@@ -333,10 +333,13 @@ class CaptureDispatcher:
 
 async def table_counts(session: AsyncSession) -> dict[str, int]:
     from app.intel import models as M
+    from app.intel.sm import models as SM
 
     out = {}
     for model in (M.CandidateObservation, M.FeatureSnapshot, M.SignalEvent, M.IntelSignalOutcome,
                   M.PriceObservation, M.WalletPerformanceSnapshot, M.MarketRegimeSnapshot, M.StrategyVersion,
-                  M.BacktestRun, M.BacktestTrade, M.DataQualityEvent):
+                  M.BacktestRun, M.BacktestTrade, M.DataQualityEvent, SM.SmWallet, SM.SmRegistryEvent,
+                  SM.SmDiscovery, SM.SmWalletTx, SM.SmWalletMetrics, SM.SmEdge, SM.SmCluster, SM.SmWalletEntry,
+                  SM.SmTokenScore, SM.SmInsiderSignal):
         out[model.__tablename__] = int((await session.execute(select(func.count()).select_from(model))).scalar() or 0)
     return out

@@ -46,4 +46,24 @@ async def apply_retention(session: AsyncSession, settings: Any, now: datetime | 
             SignalEvent.chain == PriceObservation.chain, SignalEvent.token_address == PriceObservation.token_address,
             SignalEvent.signal_time <= PriceObservation.ts)))))
     out["price_points"] = r.rowcount or 0
+    out.update(await sm_retention(session, settings, now))
+    return out
+
+
+async def sm_retention(session: AsyncSession, settings: Any, now: datetime) -> dict[str, int]:
+    """Smart Money V2: movements, edges, metric / cluster snapshots, token scores and insider signals older than
+    INTEL_SM_RETENTION_DAYS go. The registry event log, discoveries and wallet entries are kept (they are the
+    point-in-time history and are small); entries keep their research event as long as signal events live."""
+    from app.intel.sm.models import SmCluster, SmEdge, SmInsiderSignal, SmTokenScore, SmWalletMetrics, SmWalletTx
+
+    cut = now - timedelta(days=max(7, getattr(settings, "intel_sm_retention_days", 180)))
+    out: dict[str, int] = {}
+    for name, model, col in (("sm_wallet_txs", SmWalletTx, SmWalletTx.detected_at),
+                             ("sm_edges", SmEdge, SmEdge.available_at),
+                             ("sm_wallet_metrics", SmWalletMetrics, SmWalletMetrics.as_of),
+                             ("sm_clusters", SmCluster, SmCluster.as_of),
+                             ("sm_token_scores", SmTokenScore, SmTokenScore.observed_at),
+                             ("sm_insider_signals", SmInsiderSignal, SmInsiderSignal.observed_at)):
+        r = await session.execute(delete(model).where(col < cut))
+        out[name] = r.rowcount or 0
     return out

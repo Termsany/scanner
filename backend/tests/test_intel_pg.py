@@ -1,0 +1,337 @@
+"""PostgreSQL and Redis integration tests for the intel tables (Phase 1-4).
+
+They run only when a real server is given (CI starts PostgreSQL 16 and Redis 7 service containers):
+  TEST_PG_URL     postgresql+asyncpg://user:pass@host:5432/db   (the database is wiped: use a throw-away one)
+  TEST_REDIS_URL  redis://host:6379/15
+Covered: INSERT ... ON CONFLICT DO NOTHING, concurrent writers, transactions, row locking (SKIP LOCKED) and the
+lease, exact NUMERIC precision, additive migration of a populated pre-V2 database, retention, capture and the
+Smart Money engine on PostgreSQL, Redis-shared budgets.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from datetime import timedelta
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import func, inspect, select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.models import Base
+from tests.intel_helpers import T0
+
+PG = os.environ.get("TEST_PG_URL")
+REDIS = os.environ.get("TEST_REDIS_URL")
+pg = pytest.mark.skipif(not PG, reason="TEST_PG_URL not set (runs in CI with a PostgreSQL service)")
+rd = pytest.mark.skipif(not REDIS, reason="TEST_REDIS_URL not set (runs in CI with a Redis service)")
+
+
+def run_pg(body, *, schema_only: bool = False):
+    async def go():
+        eng = create_async_engine(PG, pool_size=10, max_overflow=10)
+        async with eng.begin() as c:
+            await c.run_sync(Base.metadata.drop_all)
+            if not schema_only:
+                await c.run_sync(Base.metadata.create_all)
+        try:
+            return await body(eng, async_sessionmaker(eng, expire_on_commit=False))
+        finally:
+            await eng.dispose()
+    return asyncio.run(go())
+
+
+def tx_rows(n, start=0):
+    from app.intel.sm.reconstruct import Leg, WalletTx, classify, movement_rows
+
+    rows = []
+    for i in range(start, start + n):
+        rows += movement_rows(classify(WalletTx(
+            chain="solana", wallet=f"W{i % 7}", tx_hash=f"sig{i}", block_time=T0 + timedelta(seconds=i),
+            detected_at=T0 + timedelta(seconds=i + 2), fee_raw=5000, native_raw=-10**9,
+            legs=[Leg(f"T{i % 13}", 10**6 + i, 6)], native_usd=Decimal("101.25"))))
+    return rows
+
+
+@pg
+def test_pg_insert_ignore_is_idempotent_and_counts_new_rows():
+    async def body(eng, sf):
+        from app.intel.sm.models import SmWalletTx
+        from app.intel.store import insert_ignore
+
+        async with sf() as s:
+            a = await insert_ignore(s, SmWalletTx, tx_rows(1200), ["tx_key"])     # > one 500-row chunk
+            b = await insert_ignore(s, SmWalletTx, tx_rows(1300), ["tx_key"])
+            await s.commit()
+            n = (await s.execute(select(func.count()).select_from(SmWalletTx))).scalar()
+        return a, b, n
+    assert run_pg(body) == (1200, 100, 1300)
+
+
+@pg
+def test_pg_concurrent_writers_never_duplicate_or_fail():
+    async def body(eng, sf):
+        from app.intel.sm.models import SmRegistryEvent, SmWallet, SmWalletTx
+        from app.intel.sm.registry import ensure_wallet
+        from app.intel.store import insert_ignore
+
+        async def writer(k):
+            async with sf() as s:
+                n = await insert_ignore(s, SmWalletTx, tx_rows(300, start=k * 100), ["tx_key"])
+                await ensure_wallet(s, "solana", "SameWallet", source=f"w{k}", observed_at=T0)
+                await s.commit()
+                return n
+        got = await asyncio.gather(*(writer(k) for k in range(8)))
+        async with sf() as s:
+            rows = (await s.execute(select(func.count()).select_from(SmWalletTx))).scalar()
+            ws = (await s.execute(select(func.count()).select_from(SmWallet))).scalar()
+            evs = (await s.execute(select(func.count()).select_from(SmRegistryEvent))).scalar()
+        return sum(got), rows, ws, evs
+    inserted, rows, ws, evs = run_pg(body)
+    assert rows == 1000 and inserted == 1000          # ranges overlap; each row written exactly once
+    assert ws == 1 and evs == 1
+
+
+@pg
+def test_pg_transaction_rollback_and_savepoint():
+    async def body(eng, sf):
+        from app.intel.sm.models import SmEdge
+        from app.intel.sm.graph import Edge
+
+        e = Edge("solana", "A", "B", "funding", 0.7, T0, T0, "test", {"tx": "x"})
+        async with sf() as s:
+            s.add(SmEdge(**e.row()))
+            await s.flush()
+            await s.rollback()
+        async with sf() as s:
+            async with s.begin():
+                s.add(SmEdge(**e.row()))
+                try:
+                    async with s.begin_nested():
+                        s.add(SmEdge(**e.row()))                  # duplicate key inside a savepoint
+                        await s.flush()
+                except Exception:
+                    pass
+        async with sf() as s:
+            return (await s.execute(select(func.count()).select_from(SmEdge))).scalar()
+    assert run_pg(body) == 1
+
+
+@pg
+def test_pg_row_locking_and_lease():
+    async def body(eng, sf):
+        from app.intel.models import JobCheckpoint
+        from app.intel.store import acquire_lease, release_lease
+
+        async with sf() as s:
+            s.add(JobCheckpoint(job="lockme"))
+            await s.commit()
+        a, b = sf(), sf()
+        await a.begin()
+        await b.begin()
+        first = (await a.execute(select(JobCheckpoint).where(JobCheckpoint.job == "lockme")
+                                 .with_for_update(skip_locked=True))).scalar_one_or_none()
+        second = (await b.execute(select(JobCheckpoint).where(JobCheckpoint.job == "lockme")
+                                  .with_for_update(skip_locked=True))).scalar_one_or_none()
+        await a.rollback()
+        await b.rollback()
+        await a.close()
+        await b.close()
+
+        async def grab(k):
+            async with sf() as s:
+                ok = await acquire_lease(s, "sm:engine:lease", f"owner{k}", 60, now=T0)
+                await s.commit()
+                return ok
+        wins = await asyncio.gather(*(grab(k) for k in range(8)))
+        async with sf() as s:
+            row = await s.get(JobCheckpoint, "sm:engine:lease")
+            holder = row.lease_owner
+            await release_lease(s, "sm:engine:lease", holder)
+            await s.commit()
+        async with sf() as s:
+            again = await acquire_lease(s, "sm:engine:lease", "late", 60, now=T0)
+        return first is not None, second is None, sum(wins), again
+    locked, skipped, winners, again = run_pg(body)
+    assert locked and skipped and winners == 1 and again
+
+
+@pg
+def test_pg_numeric_precision_is_exact():
+    async def body(eng, sf):
+        from app.intel.models import PriceObservation
+        from app.intel.sm.models import SmWalletTx
+
+        tiny = Decimal("0.000000000000000001")
+        big = Decimal("12345678901234567890.123456789012345678")
+        u256 = Decimal(2**256 - 1)
+        async with sf() as s:
+            s.add(PriceObservation(chain="solana", token_address="T", ts=T0, price_usd=tiny, source="a"))
+            s.add(PriceObservation(chain="solana", token_address="T", ts=T0 + timedelta(seconds=1), price_usd=big,
+                                   source="a"))
+            s.add(SmWalletTx(tx_key="k", chain="solana", wallet="W", tx_hash="h", kind="buy", raw_amount=u256,
+                             quote_usd=Decimal("0.12345678"), detected_at=T0, source="t"))
+            await s.commit()
+        async with sf() as s:
+            px = [p for (p,) in (await s.execute(select(PriceObservation.price_usd).order_by(PriceObservation.ts)))]
+            raw, q = (await s.execute(select(SmWalletTx.raw_amount, SmWalletTx.quote_usd))).one()
+            col = (await s.execute(text("select data_type, numeric_precision, numeric_scale from "
+                                        "information_schema.columns where table_name='intel_sm_wallet_txs' "
+                                        "and column_name='raw_amount'"))).one()
+        return px, raw, q, col, tiny, big, u256
+    px, raw, q, col, tiny, big, u256 = run_pg(body)
+    assert px == [tiny, big] and raw == u256 and q == Decimal("0.12345678")
+    assert col[0] == "numeric" and col[1] == 78 and col[2] == 0
+
+
+@pg
+def test_pg_additive_migration_on_a_populated_pre_v2_database():
+    async def body(eng, sf):
+        from app.db import _add_missing_columns
+        from app.models import Badge, Chain, Signal, SmartWallet, Token, WalletSource, WalletTrade
+
+        old = [t for t in Base.metadata.sorted_tables if not t.name.startswith("intel_")]
+        async with eng.begin() as c:
+            await c.run_sync(lambda conn: Base.metadata.create_all(conn, tables=old))
+            # an older Phase-2 checkpoint table without the lease columns
+            await c.execute(text("create table intel_job_checkpoints (job varchar(64) primary key, cursor "
+                                 "varchar(200), state json, requests_used integer, status varchar(16), "
+                                 "heartbeat_at timestamptz, updated_at timestamptz not null default now())"))
+        async with sf() as s:
+            tok = Token(chain=Chain.solana, address="Mint1", symbol="M")
+            s.add(tok)
+            await s.flush()
+            s.add(Signal(token_id=tok.id, score=80, badge=list(Badge)[0], price_usd=1.0, payload={}))
+            s.add(SmartWallet(chain=Chain.solana, address="W1", source=WalletSource.manual))
+            s.add(WalletTrade(chain=Chain.solana, wallet="W1", token_address="Mint1", tx_hash="h", amount=1.0))
+            await s.execute(text("insert into intel_job_checkpoints (job, status) values ('old', 'idle')"))
+            await s.commit()
+        async with eng.begin() as c:                      # what init_db() does on deploy
+            await c.run_sync(Base.metadata.create_all)
+            await c.run_sync(_add_missing_columns)
+        async with eng.connect() as c:
+            names = await c.run_sync(lambda conn: set(inspect(conn).get_table_names()))
+            cols = await c.run_sync(lambda conn: {x["name"] for x in inspect(conn).get_columns("intel_job_checkpoints")})
+        async with sf() as s:
+            kept = [(await s.execute(select(func.count()).select_from(m))).scalar()
+                    for m in (Token, Signal, SmartWallet, WalletTrade)]
+            old_job = (await s.execute(text("select status from intel_job_checkpoints where job='old'"))).scalar()
+        return names, cols, kept, old_job
+    names, cols, kept, old_job = run_pg(body, schema_only=True)
+    assert {"intel_sm_wallets", "intel_sm_registry_events", "intel_sm_wallet_txs", "intel_sm_edges",
+            "intel_feature_snapshots", "intel_signal_events"} <= names
+    assert {"lease_owner", "lease_until"} <= cols and kept == [1, 1, 1, 1] and old_job == "idle"
+
+
+@pg
+def test_pg_retention_keeps_referenced_rows():
+    async def body(eng, sf):
+        from types import SimpleNamespace
+
+        from app.intel.models import FeatureSnapshot, PriceObservation, SignalEvent
+        from app.intel.retention import apply_retention
+        from app.intel.sm.models import SmEdge, SmRegistryEvent, SmWalletTx
+        from app.intel.sm.registry import event_row
+
+        now = T0 + timedelta(days=400)
+        async with sf() as s:
+            for i, age in enumerate((300, 10)):
+                t = now - timedelta(days=age)
+                s.add(FeatureSnapshot(snapshot_key=f"f{i}", chain="solana", token_address=f"T{i}",
+                                      feature_schema_version="v", features={}, provenance={}, content_hash="h",
+                                      observed_at=t, available_at=t))
+                s.add(PriceObservation(chain="solana", token_address=f"T{i}", ts=t, price_usd=Decimal(1), source="d"))
+                s.add(SmWalletTx(tx_key=f"x{i}", chain="solana", wallet="W", tx_hash=f"h{i}", kind="buy",
+                                 detected_at=t, block_time=t, source="t"))
+                s.add(SmEdge(edge_key=f"e{i}", chain="solana", src="A", dst="B", kind="funding", confidence=.7,
+                             available_at=t, source="t"))
+                s.add(SmRegistryEvent(**event_row("solana", f"W{i}", None, "DISCOVERED", t, source="t", reason="r")))
+            await s.flush()
+            old_snap = (await s.execute(select(FeatureSnapshot.id).where(FeatureSnapshot.token_address == "T0"))).scalar()
+            s.add(SignalEvent(event_key="ev", strategy_id="v1_baseline", strategy_version="1", mode="production_v1",
+                              decision="signalled", state="TRACKING", chain="solana", token_address="T0",
+                              signal_time=now - timedelta(days=300), feature_snapshot_id=old_snap))
+            await s.commit()
+        st = SimpleNamespace(intel_retention_days=90, intel_retention_signal_days=365, intel_sm_retention_days=180)
+        async with sf() as s:
+            out = await apply_retention(s, st, now)
+            await s.commit()
+            left = {m.__name__: (await s.execute(select(func.count()).select_from(m))).scalar()
+                    for m in (FeatureSnapshot, PriceObservation, SmWalletTx, SmEdge, SmRegistryEvent)}
+        return out, left
+    out, left = run_pg(body)
+    assert left["FeatureSnapshot"] == 2 and left["PriceObservation"] == 2       # referenced by a kept signal
+    assert left["SmWalletTx"] == 1 and left["SmEdge"] == 1 and left["SmRegistryEvent"] == 2   # history kept
+    assert out["sm_wallet_txs"] == 1
+
+
+@pg
+def test_pg_capture_and_smart_money_engine():
+    async def body(eng, sf):
+        from app.config import get_settings
+        from app.intel.capture import write_capture
+        from app.intel.sm.engine import SmartMoneyEngine
+        from app.intel.sm.models import SmTokenScore, SmWalletEntry, SmWalletTx
+        from tests.test_intel_capture import _cycle
+        from tests.test_sm_engine import seed
+
+        async with sf() as s:
+            a = await write_capture(s, _cycle(), research_min_score=0, negative_rate=0.0)
+            b = await write_capture(s, _cycle(), research_min_score=0, negative_rate=0.0)
+            await s.commit()
+        await seed(sf)
+        st = get_settings().model_copy(update={"intel_sm_enabled": True, "intel_sm_discovery_token_rate": 1.0})
+        eng = SmartMoneyEngine(st, sf)
+        r1 = await eng.run_once(T0 + timedelta(days=3))
+        r2 = await eng.run_once(T0 + timedelta(days=3, hours=1))
+        async with sf() as s:
+            n = [(await s.execute(select(func.count()).select_from(m))).scalar()
+                 for m in (SmWalletTx, SmWalletEntry, SmTokenScore)]
+        return a, b, r1, r2, n
+    a, b, r1, r2, n = run_pg(body)
+    assert b.get("events", 0) == 0 and a.get("events", 0) > 0
+    for r in (r1, r2):
+        assert not [k for k, v in r.items() if isinstance(v, dict) and "error" in v], r
+    assert n[0] == 24 and n[1] == 12 and n[2] >= 12        # seeded snapshots + the capture's
+
+
+@rd
+def test_redis_shared_budget_is_shared_between_processes():
+    from app.cache import Cache
+    from app.intel.sm.providers import SharedBudget
+
+    async def go():
+        c1, c2 = Cache(REDIS), Cache(REDIS)
+        assert c1.backend == "redis"
+        clock = lambda: 7_000_000.0 + (os.getpid() % 1000) * 60      # noqa: E731 - a window of our own
+        b1 = SharedBudget(c1, "itest", per_minute=6, reserve=2, clock=clock)
+        b2 = SharedBudget(c2, "itest", per_minute=6, reserve=2, clock=clock)
+        got = [await b1.try_take(), await b2.try_take(), await b1.try_take(), await b2.try_take(),
+               await b1.try_take(), await b2.try_take("scanner"), await b1.try_take("scanner"),
+               await b2.try_take("scanner")]
+        used = await b1.used()
+        await c1.close()
+        await c2.close()
+        return got, used
+    got, used = asyncio.run(go())
+    # research stops at 4 (6 - reserve 2) in the window both processes share; the scanner gets the reserve
+    assert got == [True, True, True, True, False, True, True, False] and used == 6
+
+
+@rd
+def test_redis_gecko_budget_window():
+    from app.cache import Cache
+    from app.gecko_budget import API_SHARE, GeckoBudget
+
+    async def go():
+        c = Cache(REDIS)
+        await c._redis.flushdb()
+        g = GeckoBudget(c)
+        ok = [await g.try_take() for _ in range(API_SHARE + 3)]
+        await g.block()
+        blocked = await g.try_take()
+        await c.close()
+        return ok, blocked
+    ok, blocked = asyncio.run(go())
+    assert sum(ok) == API_SHARE and blocked is False
