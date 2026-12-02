@@ -38,6 +38,13 @@ import type {
   CurveRuleIn,
   CurveRuleOut,
   ResearchBaseline,
+  SmClusterList,
+  SmCopyLatency,
+  SmOverview,
+  SmTokenRows,
+  SmValidation,
+  SmWalletDetail,
+  SmWalletList,
   ResearchHealth,
   BacktestRunOut,
   BacktestDetail,
@@ -485,6 +492,21 @@ export const api = {
     request<{ items: BacktestRunOut[] }>("/api/research/backtests", { ...adm(password), signal }),
   researchBacktest: (password: string, runId: string, signal?: AbortSignal) =>
     request<BacktestDetail>(`/api/research/backtests/${encodeURIComponent(runId)}?trades=0`, { ...adm(password), signal }),
+  smOverview: (password: string, signal?: AbortSignal) =>
+    request<SmOverview>("/api/research/sm/overview", { ...adm(password), signal }),
+  smWallets: (password: string, params: { state?: string; sort?: string; page?: number }, signal?: AbortSignal) =>
+    request<SmWalletList>(`/api/research/sm/wallets${qs(params)}`, { ...adm(password), signal }),
+  smWallet: (password: string, chain: string, address: string, signal?: AbortSignal) =>
+    request<SmWalletDetail>(`/api/research/sm/wallets/${encodeURIComponent(chain)}/${encodeURIComponent(address)}`,
+      { ...adm(password), signal }),
+  smClusters: (password: string, signal?: AbortSignal) =>
+    request<SmClusterList>("/api/research/sm/clusters", { ...adm(password), signal }),
+  smCopyLatency: (password: string, signal?: AbortSignal) =>
+    request<SmCopyLatency>("/api/research/sm/copy-latency", { ...adm(password), signal }),
+  smTokens: (password: string, signal?: AbortSignal) =>
+    request<SmTokenRows>("/api/research/sm/tokens", { ...adm(password), signal }),
+  smValidation: (password: string, horizon: string, signal?: AbortSignal) =>
+    request<SmValidation>(`/api/research/sm/validation${qs({ horizon })}`, { ...adm(password), signal }),
   researchRunBacktest: (password: string, body: Record<string, unknown>) =>
     request<BacktestRunOut>("/api/research/backtests", { method: "POST", body: JSON.stringify(body), ...adm(password) }),
 };

@@ -1115,3 +1115,109 @@ export interface BacktestDetail extends BacktestRunOut {
     sensitivity?: { cost: { multiplier: number; net_mean_pct: number | null; n: number }[] };
   } | null;
 }
+
+// ---- Smart Money Intelligence V2 (admin research, experimental shadow mode) ------------------------------------
+export interface SmLabelled {
+  experimental: true;
+  calibrated: false;
+  note: string;
+}
+export interface SmOverview extends SmLabelled {
+  flags: Record<string, boolean>;
+  lifecycle: Record<string, number>;
+  discovery_sources: Record<string, number>;
+  counts: Record<string, number>;
+  clusters_latest: { as_of: string | null; clusters: number };
+  entries_with_research_event: number;
+  engine: { heartbeat_at: string | null; last: Record<string, unknown> | null };
+}
+export interface SmWalletRow {
+  chain: string;
+  address: string;
+  state: string;
+  state_since: string | null;
+  first_observed_at: string | null;
+  first_source: string | null;
+  outcome_conditioned: boolean;
+  first_eligible_at: string | null;
+  score: number | null;
+  confidence: number | null;
+  copyability: number | null;
+  closed_trades: number;
+  realized_net_pnl_usd: number | null;
+  unknown_cost_positions: number | null;
+  open_positions: number | null;
+  realized_pnl_lamports: number | string | null;
+  expectancy_pct: number | null;
+  win_rate: number | null;
+  labels: { label: string; confidence: string }[];
+}
+export interface SmWalletList extends SmLabelled {
+  total: number;
+  page: number;
+  page_size: number;
+  wallets: SmWalletRow[];
+}
+export interface SmWalletDetail extends SmLabelled {
+  chain: string;
+  address: string;
+  state: string;
+  registry_events: { from: string | null; to: string; effective_at: string; evidence_until: string | null; source: string;
+    reason: string | null; criteria_version: string }[];
+  history: { as_of: string; score: number | null; confidence: number | null; copyability: number | null; closed_trades: number }[];
+  metrics: Record<string, unknown> | null;
+  dimensions: Record<string, unknown> | null;
+  classification: { labels?: { label: string; confidence: string; evidence?: Record<string, unknown> }[] } | null;
+  edges: { src: string; dst: string; kind: string; confidence: number; event_time: string; available_at: string; source: string }[];
+}
+export interface SmClusterList extends SmLabelled {
+  as_of: string | null;
+  clusters: { cluster_key: string; size: number; confidence: number; members: string[];
+    evidence: { links?: number; kinds?: Record<string, number> } | null; change: { change?: string } | null }[];
+  uncertain: { a: string; b: string; p: number; kinds: string[] }[];
+}
+export interface SmCopyLatency extends SmLabelled {
+  simulated: true;
+  state: string | null;
+  curve: { delay_s: number; entries: number; wallets: number; unavailable: number; mean_pct: number | null }[];
+}
+export interface SmTokenRows extends SmLabelled {
+  rows: { chain: string; token: string; observed_at: string; v1_points: number | null; v1_hits: number | null;
+    v2_score: number | null; components: Record<string, number> | null; independent_buyers: number | null;
+    qualified_buyers: number | null; net_flow_usd: number | null }[];
+}
+export interface SmGroup {
+  n_entries: number;
+  n_measured: number;
+  n_tokens: number;
+  insufficient: boolean;
+  precision_net_positive: number | null;
+  net_expectancy_pct: number | null;
+  net_expectancy_ci_token_bootstrap: [number, number] | null;
+  coverage: number | null;
+}
+export interface SmCompare {
+  groups: Record<string, SmGroup>;
+  difference_pct_points: number | null;
+  verdict: string;
+}
+export interface SmRanking {
+  n: number;
+  insufficient: boolean;
+  auc_net_positive: number | null;
+  spearman: number | null;
+}
+export interface SmValidation extends SmLabelled {
+  horizon: string;
+  n_entries: number;
+  n_candidates: number;
+  enough_data: boolean;
+  v1_vs_v2_selection: SmCompare;
+  quality_high_vs_low: SmCompare;
+  early_vs_late: SmCompare;
+  first_vs_repeat: SmCompare;
+  single_vs_multi: SmCompare;
+  sm_v2_vs_v1: { sm_v2: SmRanking; v1_component: SmRanking };
+  cluster_adjusted: { independent_buyers: SmRanking; raw_buyer_count: SmRanking };
+  walk_forward_v2_eligible: { n_folds: number; folds_with_data: number };
+}

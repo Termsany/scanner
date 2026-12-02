@@ -164,7 +164,7 @@ class SmartMoneyEngine:
         series = await sol_price_series(session, now - timedelta(days=self.s.intel_sm_history_days), now)
         native = (lambda t: price_at(series, t)) if series else None
         cl_cache: dict[str, Any] = {}
-        bucket = now.replace(minute=0, second=0, microsecond=0).isoformat()
+        bucket = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H")     # hourly, fits String(20)
         for w in ws:
             moves = await load_moves(session, w.chain, wallets=[w.address], until=now)
             if w.outcome_conditioned:     # forward-only evidence for wallets picked from rallies
