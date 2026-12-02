@@ -93,6 +93,12 @@ jobs:
           python bench/compare.py "$GITHUB_WORKSPACE"/before_*.json -- "$GITHUB_WORKSPACE"/thread_*.json
           echo "== before (3e2105d) vs after, research CPU in a worker process (default)"
           python bench/compare.py "$GITHUB_WORKSPACE"/before_*.json -- "$GITHUB_WORKSPACE"/after_*.json
+      - name: Isolation benchmark, research on the scanner loop vs the research worker process (3 runs, medians)
+        run: |
+          for i in 1 2 3; do
+            python -m bench.isolation_bench --db "$TEST_PG_URL" --redis "redis://localhost:6379/14" --out "$GITHUB_WORKSPACE/iso_$i.json" > /dev/null
+          done
+          python bench/compare_isolation.py "$GITHUB_WORKSPACE"/iso_*.json
 
   frontend:
     runs-on: ubuntu-latest
