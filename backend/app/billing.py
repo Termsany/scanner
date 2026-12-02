@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import calendar
 import logging
-import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
@@ -136,12 +135,16 @@ def anchor_of(row: TradingAccount, cfg: dict[str, Any], now: datetime | None = N
 def charge(fee: float, pct: float, cum: float, hwm: float, discount_pct: float = 0.0) -> tuple[float, float, float]:
     """(share, total, new high-water mark) for a period ending at cumulative P&L `cum`.
     A coupon's discount_pct comes off the fee only, never the profit share."""
-    share = round(max(0.0, cum - hwm) * pct / 100, 2)
-    return share, round(fee - discount(fee, discount_pct) + share, 2), max(hwm, cum)
+    from app.money import cents, dec
+
+    share = cents(max(dec(0), dec(cum) - dec(hwm)) * dec(pct) / 100)
+    return share, cents(dec(fee) - dec(discount(fee, discount_pct)) + dec(share)), max(hwm, cum)
 
 
 def discount(fee: float, pct: float) -> float:
-    return round(fee * min(max(pct, 0.0), 100.0) / 100, 2)
+    from app.money import cents, dec
+
+    return cents(dec(fee) * dec(min(max(pct, 0.0), 100.0)) / 100)
 
 
 def coupon_pct(user: User | None) -> float:
@@ -284,11 +287,17 @@ async def collect(session: AsyncSession, s: Settings, cfg: dict[str, Any], now: 
         x = make_executor(key)
         try:
             price = await x.sol_price()
-            bal = int(round(await x.sol_balance() * LAMPORTS))
+            from app.money import sol_to_lamports, usd_to_lamports
+            from app.risk import finite
+
+            if not finite(price) or not s.risk_sol_usd_min <= price <= s.risk_sol_usd_max:
+                # a broken quote would turn the bill into far more SOL than it is worth
+                raise ValueError(f"SOL price {price!r} outside the sane range")
+            bal = sol_to_lamports(await x.sol_balance())
             open_n = (await session.execute(select(func.count(LivePosition.id)).where(
                 LivePosition.account == b.account, LivePosition.status == "open"))).scalar() or 0
             keep = FEE_LAMPORTS + int(s.live_sol_reserve * LAMPORTS) + (KEEP_WITH_OPEN if open_n else 0)
-            lamports = math.ceil(b.total_usd / price * LAMPORTS)
+            lamports = usd_to_lamports(b.total_usd, price)
             if bal - keep < lamports:
                 b.error = f"not enough SOL: needs {lamports / LAMPORTS:.4f}, free {max(bal - keep, 0) / LAMPORTS:.4f}"
                 await session.commit()
@@ -303,7 +312,17 @@ async def collect(session: AsyncSession, s: Settings, cfg: dict[str, Any], now: 
             b.status, b.sol_usd, b.sol_amount = "sending", price, lamports / LAMPORTS
             await session.commit()                       # a crash from here on leaves "sending": never resent
             try:
-                sig = await x.transfer_sol(cfg["wallet"], lamports)
+                if hasattr(x, "sign_transfer"):
+                    # signed first and the signature stored, so a "check" bill names the transaction to look up
+                    raw, sig0, last_valid = await x.sign_transfer(cfg["wallet"], lamports)
+                    b.signature = sig0
+                    await session.commit()
+                    state = await x.broadcast_transfer(raw, sig0, last_valid)
+                    if state != "confirmed":
+                        raise RuntimeError(f"transfer {sig0} {state}")
+                    sig = sig0
+                else:
+                    sig = await x.transfer_sol(cfg["wallet"], lamports)
             except Exception as exc:
                 b.status, b.error = "check", f"transfer error, check on Solscan before retrying: {str(exc)[:200]}"
                 await session.commit()
