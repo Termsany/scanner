@@ -651,6 +651,11 @@ class Scanner:
         self._security_sem = asyncio.Semaphore(6)
         self._cycle_no = 0
         self._followup: set[tuple[Chain, str]] = set()
+        # Intelligence V2 capture (INTEL_CAPTURE_ENABLED, off by default): hands over what this cycle already
+        # holds, written in the background; never blocks or changes scoring and signals.
+        from app.intel.capture import CaptureDispatcher
+
+        self.intel = CaptureDispatcher(self.settings, SessionLocal)
 
     # ---- 1. discovery ---------------------------------------------------
     async def discover(self, stats: CycleStats) -> dict[tuple[Chain, str], set[str]]:
@@ -780,13 +785,19 @@ class Scanner:
 
     # ---- 3. filter ------------------------------------------------------
     def passes_filters(self, m: MarketMetrics) -> bool:
+        return self.filter_reason(m) is None
+
+    def filter_reason(self, m: MarketMetrics) -> str | None:
+        """Why a candidate is filtered out (None = it passes). Same checks, same order as before."""
         if m.symbol.upper() in SKIP_SYMBOLS:
-            return False
+            return "skip_symbol"
         if (m.liquidity_usd or 0.0) < self.settings.min_liquidity_usd:
-            return False
+            return "low_liquidity"
         if (m.volume_h1 or 0.0) < self.settings.min_volume_1h_usd:
-            return False
-        return m.price_usd is not None and m.price_usd > 0
+            return "low_volume_h1"
+        if not (m.price_usd is not None and m.price_usd > 0):
+            return "no_price"
+        return None
 
     # ---- 4. security ----------------------------------------------------
     async def security_for(self, m: MarketMetrics) -> SecurityReport | None:
@@ -946,9 +957,12 @@ class Scanner:
 
         candidates = await self.discover(stats)
         metrics = await self.enrich(candidates)
+        market_at = datetime.now(timezone.utc)   # when this cycle's market data arrived (research capture)
         survivors = [m for m in metrics if self.passes_filters(m)]
         survivors.sort(key=lambda m: m.volume_h1 or 0.0, reverse=True)
+        capped = survivors[self.settings.max_tokens_per_cycle:]
         survivors = survivors[: self.settings.max_tokens_per_cycle]
+        intel_scored: list = []
         stats.passed_filters = len(survivors)
         try:
             await self.snapshot_followups(metrics, {(m.chain, m.address) for m in survivors})
@@ -981,6 +995,8 @@ class Scanner:
                     score = compute_alpha_score(m, sec, sm)
                     token = await self.persist(session, m, sec, sm, score)
                     payload = await self.maybe_signal(session, token, m, score, sec)
+                    if self.intel.enabled:
+                        intel_scored.append((m, sec, sm, score, payload))
                     if payload is not None:
                         # Commit first so the token detail exists when clients react, then publish.
                         await session.commit()
@@ -997,10 +1013,39 @@ class Scanner:
             ))
             await session.commit()
 
+        if self.intel.enabled:
+            try:
+                self._intel_submit(started, market_at, candidates, metrics, capped, intel_scored)
+            except Exception:  # research capture must never affect the scanner
+                log.warning("intel capture hand-over failed", exc_info=True)
+
         log.info("cycle done in %.1fs: candidates=%d passed=%d scored=%d signals=%d errors=%d",
                  time.perf_counter() - t0, stats.candidates, stats.passed_filters, stats.scored,
                  stats.signals, len(stats.errors))
         return stats
+
+    def _intel_submit(self, started: datetime, market_at: datetime, candidates: dict, metrics: list[MarketMetrics],
+                      capped: list[MarketMetrics], scored: list) -> None:
+        from app.intel.capture import CycleCapture, Scored
+
+        with_market = {(m.chain, m.address): m for m in metrics}
+        rejected = {k: r for k, m in with_market.items() if (r := self.filter_reason(m))}
+        for m in capped:
+            rejected[(m.chain, m.address)] = "cycle_cap"
+        out = []
+        for m, sec, sm, score, payload in scored:
+            reason = None
+            if payload is None:
+                reason = ("hard_fail" if score.hard_fail else
+                          "below_threshold" if score.total < self.settings.live_signal_min_score else "cooldown")
+            out.append(Scored(m=m, sec=sec, sm=sm, score=score,
+                              signal_id=(payload or {}).get("signal_id"), reason=reason))
+        # enrich() re-keys by DexScreener's canonical casing; keep discovery sources under that key too
+        cands = {k: set(v) for k, v in candidates.items()}
+        for m in metrics:
+            cands.setdefault((m.chain, m.address), set(m.discovery_sources))
+        self.intel.submit(CycleCapture(cycle_id=started.isoformat(), observed_at=market_at, candidates=cands,
+                                       with_market=with_market, rejected=rejected, scored=out))
 
     async def run_forever(self) -> None:
         interval = self.settings.scan_interval_seconds
