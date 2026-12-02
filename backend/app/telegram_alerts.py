@@ -14,6 +14,7 @@ Runs inside the API process (see main.py lifespan) or standalone:  python -m app
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import html
 import re
 import logging
@@ -28,6 +29,20 @@ from app.db import SessionLocal, init_db
 from app.models import Badge, Chain, Signal, SmartWallet, Token, TrackerCursor, WalletTrade
 from app.repository import get_token, list_tokens, scanner_status, token_detail, utc
 from app.schemas import LiveSignal, SortField, TokenListParams
+
+# Telegram user id of whoever sent the update being handled (set by the command loop for each message / button).
+_SENDER: contextvars.ContextVar[str | None] = contextvars.ContextVar("tg_sender", default=None)
+
+
+def owner_chat_ok(chat_id: str | int | None, owner_chat: str | None, sender: str | None,
+                  owner_ids: list[str]) -> bool:
+    """The owner's chat, and (when that chat is a group or channel, id < 0) a sender on TELEGRAM_OWNER_USER_IDS.
+    Without the second part, every member of an owner group could press Sell or turn trading off."""
+    if chat_id is None or not owner_chat or str(chat_id) != str(owner_chat):
+        return False
+    if not str(chat_id).startswith("-"):
+        return True                     # a private chat: its id is the owner's own user id
+    return sender is not None and str(sender) in {str(i) for i in owner_ids}
 
 log = logging.getLogger("telegram")
 
@@ -753,7 +768,8 @@ class TelegramAlerts:
 
     # ---- commands ---------------------------------------------------------
     def _is_owner(self, chat_id: str | int | None) -> bool:
-        return chat_id is not None and str(chat_id) == str(self.settings.telegram_chat_id or "")
+        return owner_chat_ok(chat_id, self.settings.telegram_chat_id, _SENDER.get(),
+                             self.settings.telegram_owner_user_ids)
 
     async def handle_command(self, text: str, chat_id: str | int | None = None) -> str:
         parts = text.strip().split()
@@ -964,9 +980,11 @@ class TelegramAlerts:
                 for u in updates or []:
                     self._offset = max(self._offset, int(u["update_id"]) + 1)
                     if u.get("callback_query"):
+                        _SENDER.set(str(((u["callback_query"].get("from") or {}).get("id")) or "") or None)
                         await self.handle_callback(u["callback_query"])
                         continue
                     msg = u.get("message") or {}
+                    _SENDER.set(str(((msg.get("from") or {}).get("id")) or "") or None)
                     text = (msg.get("text") or "").strip()
                     chat_id = (msg.get("chat") or {}).get("id")
                     if chat_id is None:
