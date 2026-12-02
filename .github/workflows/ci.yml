@@ -86,8 +86,12 @@ jobs:
           cp bench/intel_bench.py ../before/backend/bench/
           for i in 1 2 3; do
             (cd ../before/backend && python -m bench.intel_bench --db "$TEST_PG_URL" --only contention --out "$GITHUB_WORKSPACE/before_$i.json" > /dev/null)
-            python -m bench.intel_bench --db "$TEST_PG_URL" --only contention --out "$GITHUB_WORKSPACE/after_$i.json" > /dev/null
+            INTEL_OFFLOAD=thread python -m bench.intel_bench --db "$TEST_PG_URL" --only contention --out "$GITHUB_WORKSPACE/thread_$i.json" > /dev/null
+            INTEL_OFFLOAD=process python -m bench.intel_bench --db "$TEST_PG_URL" --only contention --out "$GITHUB_WORKSPACE/after_$i.json" > /dev/null
           done
+          echo "== before (3e2105d) vs after, research CPU in a worker thread"
+          python bench/compare.py "$GITHUB_WORKSPACE"/before_*.json -- "$GITHUB_WORKSPACE"/thread_*.json
+          echo "== before (3e2105d) vs after, research CPU in a worker process (default)"
           python bench/compare.py "$GITHUB_WORKSPACE"/before_*.json -- "$GITHUB_WORKSPACE"/after_*.json
 
   frontend:

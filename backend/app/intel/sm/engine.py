@@ -151,7 +151,7 @@ class SmartMoneyEngine:
         from app.intel.sm import WALLET_SCORE_VERSION
         from app.intel.sm.models import SmWallet, SmWalletMetrics
         from app.intel.sm.registry import S, decide, transition
-        from app.intel.sm.sync import price_at, sol_price_series
+        from app.intel.sm.sync import sol_price_series
         from app.intel.store import insert_ignore
 
         ws = (await session.execute(select(SmWallet).where(SmWallet.state != S.EXCLUDED)
@@ -159,7 +159,9 @@ class SmartMoneyEngine:
                                     .limit(self.s.intel_sm_wallets_per_run))).scalars().all()
         stats = {"wallets": len(ws), "scored": 0, "transitions": 0}
         series = await sol_price_series(session, now - timedelta(days=self.s.intel_sm_history_days), now)
-        native = (lambda t: price_at(series, t)) if series else None
+        from app.intel.pace import configure
+
+        configure(self.s)
         cl_cache: dict[str, Any] = {}
         bucket = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H")     # hourly, fits String(20)
         from app.intel.pace import Pacer, offload
@@ -184,7 +186,7 @@ class SmartMoneyEngine:
                 size, conf = c["size"], c["confidence"]
             # the CPU-heavy part runs in a worker thread so the scanner's event loop keeps running
             m, led_summary, copy, labels, sc = await offload(
-                _evaluate_one, moves, ticks, now, native, infra, size, conf, cl is not None)
+                _evaluate_one, moves, dict(ticks), now, series, infra, size, conf, cl is not None)
             await insert_ignore(session, SmWalletMetrics, [{
                 "chain": w.chain, "wallet": w.address, "as_of": now, "bucket": bucket,
                 "score_version": WALLET_SCORE_VERSION, "n_closed": m["closed_trades"],
@@ -484,9 +486,12 @@ class SmartMoneyEngine:
             await asyncio.sleep(self.s.intel_sm_interval_seconds)
 
 
-def _evaluate_one(moves: list, ticks: dict, now: datetime, native: Any, infra: set, size: int,
+def _evaluate_one(moves: list, ticks: dict, now: datetime, series: list, infra: set, size: int,
                   conf: float | None, have_clusters: bool) -> tuple:
-    """One wallet's pure computation (ledger, copy curve, metrics, labels, score). Runs in a worker thread."""
+    """One wallet's pure computation (ledger, copy curve, metrics, labels, score). Runs in a worker process."""
+    from app.intel.sm.sync import price_at
+
+    native = (lambda t: price_at(series, t)) if series else None
     from app.intel.sm.classify import classify_wallet
     from app.intel.sm.copyability import CopyEntry, copy_curve
     from app.intel.sm.metrics import trade_returns, wallet_metrics

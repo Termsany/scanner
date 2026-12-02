@@ -565,7 +565,9 @@ class Settings(BaseSettings):
     intel_db_idle_tx_timeout_ms: int = 60_000    # PostgreSQL: end a research transaction left idle
     intel_batch_rows: int = 250                  # rows per research transaction (short transactions)
     intel_yield_ms: float = 4.0                  # research CPU slice before yielding the event loop
-    intel_pause_ms: float = 5.0                  # pause between research batches (scanner goes first)
+    intel_pause_ms: float = 20.0                 # pause between research batches (scanner goes first)
+    intel_offload: str = "process"               # process | thread | inline: where CPU-heavy research runs
+    intel_offload_workers: int = 1               # research CPU processes (one core at most by default)
 
     log_level: str = "INFO"
 

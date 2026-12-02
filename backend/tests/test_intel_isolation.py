@@ -42,12 +42,17 @@ def test_trading_code_never_imports_or_reads_intel():
 def test_intel_code_never_touches_executors_or_the_live_channel():
     banned = ("app.live", "app.paper", "app.eth_trader", "app.sniper", "app.orders", "app.curve_live", "app.grad",
               "app.wallet_check", "app.accounts", "app.billing")
-    for p in list((APP / "intel").glob("*.py")) + [APP / "api" / "research.py"]:
+    import re
+
+    for p in list((APP / "intel").rglob("*.py")) + [APP / "api" / "research.py"]:
         mods = _imports(p)
         assert not [m for m in mods if m.startswith(banned)], p.name
         src = p.read_text(encoding="utf-8")
-        for word in ("Executor", "sendTransaction", "redis_signal_channel", ".publish(", "Signal("):
+        # trading executors (live.Executor, JupiterExecutor); the stdlib process pool used for research CPU is fine
+        assert not re.search(r"(?<!ProcessPool)(?<!ThreadPool)Executor\b", src), (p.name, "Executor")
+        for word in ("sendTransaction", "redis_signal_channel", ".publish("):
             assert word not in src, (p.name, word)
+        assert not re.search(r"(?<![A-Za-z])Signal\(", src), (p.name, "Signal(")   # never a V1 signals row
 
 
 def test_scanner_only_hands_over_and_only_when_enabled():

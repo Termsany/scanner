@@ -310,6 +310,9 @@ class CaptureDispatcher:
 
     async def _run(self, cap: CycleCapture, full: bool = True) -> None:
         s = self.settings
+        from app.intel.pace import configure
+
+        configure(s)
         try:
             async with asyncio.timeout(s.intel_capture_timeout_seconds):
                 async with self.session_factory() as session:

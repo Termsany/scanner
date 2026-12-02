@@ -181,10 +181,20 @@ async def bench_contention(url: str, rng) -> dict:
     from app.intel.sm.engine import SmartMoneyEngine
     from app.models import Token
 
-    eng, sf = await fresh(url)
+    import os
+
+    # BENCH_SCANNER_DB: the scanner on another database file, so only CPU / event-loop effects remain (a local
+    # proxy for PostgreSQL, where research and scanner writes do not share SQLite's single writer lock)
+    sep = os.environ.get("BENCH_SCANNER_DB")
+    eng, sf = await fresh(sep or url)
     ieng, isf, pool = research_factory(url)
+    if sep:
+        await (await fresh(url))[0].dispose()
+        if isf is None:
+            ieng0 = create_async_engine(url, connect_args={"timeout": 30})
+            isf = async_sessionmaker(ieng0, expire_on_commit=False)
     isf = isf or sf
-    await seed_wallets(sf, wallets=30, trades=30)
+    await seed_wallets(isf, wallets=30, trades=30)
     async with sf() as s:
         for i in range(400):
             s.add(Token(chain=Chain.solana, address=f"Seed{i:040d}", symbol="S"))
@@ -227,6 +237,16 @@ async def bench_contention(url: str, rng) -> dict:
             if phase[0] == "busy":
                 lags["busy_" + sub[0]].append(v)
 
+    import importlib
+
+    for mod in ("app.intel.sm.engine", "app.intel.sm.discovery", "app.intel.sm.graph", "app.intel.sm.cluster",
+                "app.intel.sm.attribution", "app.intel.sm.accumulation", "app.intel.sm.insider",
+                "app.intel.sm.classify", "app.intel.sm.scoring", "app.intel.sm.metrics", "app.intel.sm.copyability",
+                "app.intel.sm.sync", "app.intel.sm.registry", "app.intel.sm.reconstruct"):
+        try:                                   # one-time imports happen at worker start in production
+            importlib.import_module(mod)
+        except ImportError:
+            pass
     mon = asyncio.create_task(lag_monitor())
     idle = [await scanner_cycle("idle") for _ in range(80)]
     phase[0] = "busy"
