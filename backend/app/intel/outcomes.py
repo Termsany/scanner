@@ -1,5 +1,8 @@
 """Signal outcomes at fixed horizons (pure maths) and the tracker that prices tracked events.
 
+End states: COMPLETED (every horizon measured), EXPIRED (window over, some horizons without data: partial results
+kept and labelled), DATA_UNAVAILABLE (no horizon could be measured).
+
 Rules (tests/test_intel_outcomes.py)
   * A horizon is only scored once it has passed; until then no row exists for it.
   * Price at a horizon = the last observation at or before it, no older than the tolerance. None -> the horizon is
@@ -250,10 +253,13 @@ async def evaluate_event(session: AsyncSession, ev: SignalEvent, now: datetime,
                                             .where(IntelSignalOutcome.signal_event_id == ev.id))).all())
     if ev.state == State.TRACKING:
         if len(all_rows) == len(HORIZONS):
-            if any(s == "COMPLETE" for s in all_rows.values()):
+            n_ok = sum(1 for s in all_rows.values() if s == "COMPLETE")
+            if n_ok == len(HORIZONS):
                 transition(ev, State.COMPLETED, now)
-            else:
+            elif n_ok == 0:
                 transition(ev, State.DATA_UNAVAILABLE, now, "no price at any horizon")
+            else:   # the window is over with gaps: partial results, kept and labelled
+                transition(ev, State.EXPIRED, now, f"{len(HORIZONS) - n_ok} horizons without data")
         elif ev.track_until is not None and now > utc(ev.track_until):
             missing = [(n, h) for n, h in HORIZONS if n not in all_rows]
             await insert_ignore(session, IntelSignalOutcome, [

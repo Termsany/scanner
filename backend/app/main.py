@@ -25,6 +25,7 @@ from app.ai_analyst import AIAnalyst
 from app.api import ai as ai_routes
 from app.api import live as live_routes
 from app.api import me as me_routes
+from app.api import research as research_routes
 from app.api import tokens as token_routes
 from app.cache import Cache
 from app.config import get_settings
@@ -108,7 +109,7 @@ async def security_headers(request, call_next):
     """No caching of anything account-related (keys, balances, sessions); basic hardening headers everywhere."""
     response = await call_next(request)
     path = request.url.path
-    if path.startswith(("/api/me", "/api/live")):
+    if path.startswith(("/api/me", "/api/live", "/api/research")):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -121,6 +122,7 @@ app.include_router(token_routes.router)
 app.include_router(ai_routes.router)
 app.include_router(live_routes.router)
 app.include_router(me_routes.router)
+app.include_router(research_routes.router)
 
 
 @app.get("/healthz", tags=["ops"])

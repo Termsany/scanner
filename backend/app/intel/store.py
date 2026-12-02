@@ -35,6 +35,13 @@ async def insert_ignore(session: AsyncSession, model: Any, rows: list[dict[str, 
             continue
         seen.add(k)
         uniq.append(r)
+    # a multi-row VALUES needs the same columns in every row: fill gaps with the column default (or NULL)
+    cols = model.__table__.columns
+    keys = {k for r in uniq for k in r}
+    for r in uniq:
+        for k in keys - r.keys():
+            d = cols[k].default
+            r[k] = None if d is None else (d.arg(None) if d.is_callable else d.arg)
     inserted = 0
     for i in range(0, len(uniq), 500):
         stmt = _insert(session, model).values(uniq[i:i + 500]).on_conflict_do_nothing(index_elements=conflict)

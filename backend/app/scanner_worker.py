@@ -1087,6 +1087,7 @@ async def _main(once: bool) -> None:
             from app.paper import PaperEngine
             from app.performance import PerformanceTracker
             from app.loop_watch import watch_loop
+            from app.intel.outcomes import OutcomeTracker, dexscreener_fetch
 
             await asyncio.gather(scanner.run_forever(), tracker.run_forever(),
                                  PerformanceTracker(scanner.gecko, scanner.settings).run_forever(),
@@ -1098,6 +1099,9 @@ async def _main(once: bool) -> None:
                                  WalletScout(scanner.settings).run_forever(),
                                  PaperGrad(scanner.settings).run_forever(),
                                  PaperCurve(scanner.settings).run_forever(),
+                                 # research only; returns at once unless INTEL_OUTCOMES_ENABLED
+                                 OutcomeTracker(scanner.settings, SessionLocal,
+                                                dexscreener_fetch(scanner.dex)).run_forever(),
                                  watch_loop(scanner.settings))
     finally:
         await tracker.close()
