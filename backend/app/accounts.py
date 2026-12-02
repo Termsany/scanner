@@ -124,11 +124,19 @@ def clean_leaders(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def check_limits(size: float, max_open: float, max_loss: float, take_capital: float | None,
                  max_hold: int | None) -> None:
+    from app.risk import finite
+
+    # NaN compares False with everything: without this, NaN passed every check below and then disabled the
+    # engine's budget and daily-loss checks (and the admin caps) for good
+    for v in (size, max_open, max_loss) + ((take_capital,) if take_capital is not None else ()) + (
+            (max_hold,) if max_hold is not None else ()):
+        if not finite(v):
+            raise AccountError("limits must be plain numbers")
     if not 0 < size <= 100_000:
         raise AccountError("entry size must be above $0")
-    if max_open < size:
+    if not size <= max_open <= 10_000_000:
         raise AccountError("trading budget (max open) must be at least one entry")
-    if max_loss <= 0:
+    if not 0 < max_loss <= 10_000_000:
         raise AccountError("max daily loss must be above $0")
     if take_capital is not None and not 10 <= take_capital <= 10_000:
         raise AccountError("take-capital target must be between 10% and 10000%")

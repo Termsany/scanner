@@ -132,6 +132,13 @@ class Settings(BaseSettings):
     eth_sl_pct: float = -25.0
     eth_max_hold_minutes: float = 360.0
     eth_slippage_bps: int = 300
+    # Signed only when the aggregator's router is one of these (lower case). KyberSwap MetaAggregationRouterV2.
+    # A compromised or spoofed aggregator answer can otherwise name any contract, value and calldata to sign.
+    eth_router_allowlist: list[str] = Field(default_factory=lambda: ["0x6131b5fae19ea4f9d964eac0408e4408b66337b5"])
+    # Unknown is not safe: no honeypot verdict from the security APIs -> no real-money buy (false: old behaviour)
+    eth_require_known_security: bool = True
+    eth_usd_sane_min: float = 200.0               # an ETH price outside this range is a broken quote: no trade
+    eth_usd_sane_max: float = 100_000.0
     eth_check_seconds: float = 20.0
     paper_eth_quotes: bool = True             # signal_eth_rt asks KyberSwap for a round-trip quote before each entry
     paper_no_price_minutes: int = 60            # no market price this long: close at last known price
@@ -366,6 +373,23 @@ class Settings(BaseSettings):
     password_reset_minutes: int = 60
     withdraw_lock_hours: int = 24                 # after a password reset or a 2FA reset/removal
     auth_cookie_secure: bool = True               # HTTPS only; set false for local http development
+    # --- Security hardening (docs/security) ---------------------------------
+    # Failed-attempt counters (passwords, two-step codes, coupons) live in Redis when REDIS_URL is set, so every
+    # process shares them. If Redis is set but unreachable, sign-in and money endpoints answer 503 instead of
+    # letting unlimited guesses through (fail closed).
+    rate_limit_fail_closed: bool = True
+    # Proxies allowed to set X-Real-IP / X-Forwarded-For. Anyone else's header is ignored (spoofed IPs would
+    # otherwise dodge the per-IP limits). Loopback and private ranges cover nginx on the host and Docker.
+    trusted_proxies: list[str] = Field(default_factory=lambda: [
+        "127.0.0.1/32", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"])
+    # Hard ceilings checked right before anything is signed (app/risk.py). They sit at or above every limit the
+    # pages already allow, so they change no strategy; they stop a bad value (NaN, a typo, a bug) from spending.
+    risk_max_trade_usd: float = 100_000.0
+    risk_max_slippage_bps: int = 9_900
+    risk_max_withdraw_sol: float = 100_000.0
+    # Telegram: user ids allowed to sell / pause from TELEGRAM_CHAT_ID when that chat is a group or channel.
+    # Empty: in a group, money commands are refused (any member could press the buttons).
+    telegram_owner_user_ids: list[str] = Field(default_factory=list)
     # Defaults for a newly approved user's account
     user_default_size_usd: float = 10.0
     user_default_open_usd: float = 100.0

@@ -57,6 +57,11 @@ def validate(mint: str, condition: str, trigger_price: float, amount_usd: float,
              target_price: float | None, target_share: float | None, stop_price: float | None,
              expires_hours: float | None, price_now: float | None) -> str | None:
     """Why this order can't be accepted (None = fine)."""
+    import math
+
+    for v in (trigger_price, amount_usd, max_over_pct, target_price, target_share, stop_price, expires_hours):
+        if v is not None and not (isinstance(v, (int, float)) and math.isfinite(v)):
+            return "Prices and amounts must be plain numbers"
     if not MINT_RE.match(mint or ""):
         return "That is not a Solana coin address"
     if condition not in ("below", "above"):
