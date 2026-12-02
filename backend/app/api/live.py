@@ -77,11 +77,23 @@ async def _admin_from_cookie(session: AsyncSession, token: str | None):
     return user if user is not None and user.role == "admin" and user.status == "active" else None
 
 
+ADMIN_MFA_REQUIRED = ("Admin two-step codes required: turn them on in the account menu (Two-step codes), "
+                      "then sign in again with the code or a passkey")
+
+
 async def check_password(request: Request, session: Session,
                          x_live_password: Annotated[str | None, Header()] = None,
                          alpha_session: Annotated[str | None, Cookie()] = None) -> None:
-    """Admin session cookie; or, only while no admin login exists yet, the old shared password."""
-    if await _admin_from_cookie(session, alpha_session) is not None:
+    """Admin session cookie signed in with a second factor (ADMIN_REQUIRE_2FA); or, only while no admin login
+    exists yet (first setup), the old shared password."""
+    admin = await _admin_from_cookie(session, alpha_session)
+    if admin is not None:
+        if get_settings().admin_require_2fa:
+            from app.users import session_row
+
+            row = await session_row(session, alpha_session)
+            if not (admin.totp_enabled and row is not None and row.mfa):
+                raise HTTPException(403, ADMIN_MFA_REQUIRED)
         return
     if await _has_admin(session):
         raise HTTPException(401, "Sign in with your admin email and password")
@@ -102,11 +114,27 @@ async def admin_status(session: Session) -> dict[str, Any]:
     return {"has_admin": await _has_admin(session)}
 
 
+async def _admin_signed_in(request: Request, session: Session,
+                           x_live_password: Annotated[str | None, Header()] = None,
+                           alpha_session: Annotated[str | None, Cookie()] = None) -> None:
+    """Who may see the admin account menu: any admin session (with or without a second factor), so an admin
+    without two-step codes can still reach the page that turns them on."""
+    if await _admin_from_cookie(session, alpha_session) is not None:
+        return
+    await check_password(request, session, x_live_password, alpha_session)
+
+
 @router.get("/admin/me")
-async def admin_me(session: Session, _: Auth, alpha_session: Annotated[str | None, Cookie()] = None) -> dict[str, Any]:
+async def admin_me(session: Session, _: Annotated[None, Depends(_admin_signed_in)],
+                   alpha_session: Annotated[str | None, Cookie()] = None) -> dict[str, Any]:
+    from app.users import session_row
+
     user = await _admin_from_cookie(session, alpha_session)
+    row = await session_row(session, alpha_session) if user else None
+    mfa_ok = bool(user and user.totp_enabled and row is not None and row.mfa)
     return {"email": user.email if user else None, "via": "session" if user else "password",
-            "totp_enabled": bool(user.totp_enabled) if user else False}
+            "totp_enabled": bool(user.totp_enabled) if user else False,
+            "mfa_session": mfa_ok, "mfa_required": bool(user) and get_settings().admin_require_2fa and not mfa_ok}
 
 
 class AdminSetupIn(StrictIn):
@@ -882,10 +910,13 @@ async def list_accounts(session: Session, _: Auth) -> dict[str, Any]:
                 LivePosition.status == "open", LivePosition.mode == s.live_mode)
             .group_by(LivePosition.account, LivePosition.leader_wallet))).all():
         by_leader.setdefault(acct or "main", {})[wallet] = n
+    from app.accounts import encryption_keys
+
+    can_store = bool(encryption_keys(s).get(s.live_key_encryption_key_id or "v1"))
     return {
         "accounts": [{**public(r, counts.get(r.name, 0)), "open_by_leader": by_leader.get(r.name, {})}
                      for r in await rows(session, s)],
-        "can_store_keys": bool(s.live_key_encryption_key),
+        "can_store_keys": can_store,
         "defaults": {"max_hold_hours": s.live_max_hold_hours, "reload_seconds": s.live_accounts_reload_seconds},
         "curve_strategies": _curve_choices(),
     }

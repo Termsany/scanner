@@ -69,12 +69,20 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-async def new_session(session: AsyncSession, user: User) -> str:
+async def new_session(session: AsyncSession, user: User, mfa: bool = False) -> str:
+    """A new login session. `mfa`: the sign-in used a second factor (two-step code or passkey)."""
     token = secrets.token_urlsafe(32)
-    session.add(UserSession(token_hash=_token_hash(token), user_id=user.id,
+    session.add(UserSession(token_hash=_token_hash(token), user_id=user.id, mfa=bool(mfa),
                             expires_at=_now() + timedelta(days=get_settings().user_session_days)))
     await session.execute(delete(UserSession).where(UserSession.expires_at < _now()))
     return token
+
+
+async def session_row(session: AsyncSession, token: str | None) -> UserSession | None:
+    if not token:
+        return None
+    row = await session.get(UserSession, _token_hash(token))
+    return row if row is not None and _as_utc(row.expires_at) >= _now() else None
 
 
 async def end_session(session: AsyncSession, token: str | None) -> None:

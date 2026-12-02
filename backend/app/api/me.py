@@ -120,16 +120,18 @@ async def login(body: LoginIn, request: Request, response: Response, session: Se
         raise HTTPException(401, "Wrong email or password")
     if user.status == "blocked":
         raise HTTPException(403, "This account is blocked")
+    mfa = False
     if user.role == "admin" and user.totp_enabled:
         # the password was right; the admin also needs the code from their authenticator app
         if not (body.code or "").strip():
             raise HTTPException(401, "Two-step code required")
         await _check_code(session, user, body.code, request)
+        mfa = True
     await cleared("ip:" + ip, "em:" + email)
     from datetime import datetime, timezone
 
     user.last_login_at = datetime.now(timezone.utc)
-    token = await new_session(session, user)
+    token = await new_session(session, user, mfa=mfa)
     await audit(session, f"user:{user.id}", "login", ip=ip)
     await session.commit()
     set_cookie(response, token)
@@ -152,13 +154,17 @@ class PasswordIn(StrictIn):
 
 @router.post("/password")
 async def change_password(body: PasswordIn, user: CurrentUser, request: Request, response: Response,
-                          session: Session) -> dict[str, bool]:
+                          session: Session, alpha_session: Annotated[str | None, Cookie()] = None) -> dict[str, bool]:
+    from app.users import session_row
+
     await _confirm(user, body.current, request)       # same lockout as every other password check
     if problem := password_problem(body.new):
         raise HTTPException(400, problem)
+    current = await session_row(session, alpha_session)
+    mfa = bool(current and current.mfa)               # this device keeps its second-factor sign-in
     user.password_hash = hash_password(body.new)
     await end_all_sessions(session, user.id)          # signs out every other device
-    token = await new_session(session, user)
+    token = await new_session(session, user, mfa=mfa)
     await audit(session, f"user:{user.id}", "password_changed", ip=ip_of(request))
     await session.commit()
     await tell_admin(f"🔐 {user.email} changed their password (IP {ip_of(request)}).")
@@ -197,6 +203,7 @@ async def me(user: CurrentUser, request: Request, session: Session) -> dict[str,
     out: dict[str, Any] = {"user": {"email": user.email, "name": user.name, "status": user.status,
                                     "lang": "en" if user.lang == "en" else "ar"},
                            "security": {"totp_enabled": bool(user.totp_enabled),
+                                        "withdraw_allowlist": bool(user.withdraw_allowlist_on),
                                         "withdraw_lock_hours": round(withdraw_lock_left(user), 1)},
                            "telegram": {"linked": bool(user.tg_chat_id), "daily": user.tg_daily is not False},
                            "account": None}
@@ -451,6 +458,19 @@ async def withdraw(body: WithdrawIn, user: CurrentUser, request: Request, sessio
     to = body.to.strip()
     if not WALLET_RE.fullmatch(to):
         raise HTTPException(400, "Enter a valid Solana address to send to")
+    if user.withdraw_allowlist_on:
+        from app.models import WithdrawAddress
+
+        entry = (await session.execute(select(WithdrawAddress).where(
+            WithdrawAddress.user_id == user.id, WithdrawAddress.address == to,
+            WithdrawAddress.removed_at.is_(None)))).scalars().first()
+        if entry is None:
+            raise HTTPException(403, "This address is not on your withdrawal allowlist")
+        from app.users import _as_utc, _now
+
+        if _as_utc(entry.active_at) > _now():
+            left = (_as_utc(entry.active_at) - _now()).total_seconds() / 3600
+            raise HTTPException(423, f"This address becomes usable in {left:.0f} hours (security wait after adding)")
     if to == a.pubkey:
         raise HTTPException(400, "That is the trading wallet itself")
     s = get_settings()
@@ -463,10 +483,12 @@ async def withdraw(body: WithdrawIn, user: CurrentUser, request: Request, sessio
         try:
             # 1. an earlier withdrawal still in flight is settled on-chain first, never sent again blindly
             await _settle_withdrawals(session, x, a.name)
-            bal = int(round(await x.sol_balance() * LAMPORTS))
+            from app.money import sol_to_lamports
+
+            bal = sol_to_lamports(await x.sol_balance())
             keep = FEE_LAMPORTS + (KEEP_WITH_OPEN if open_n else 0)
             room = bal - keep
-            amount = room if (body.all or body.sol is None) else int(round(body.sol * LAMPORTS))
+            amount = room if (body.all or body.sol is None) else sol_to_lamports(body.sol)   # exact, rounds down
             if amount <= 0 or amount > room:
                 raise HTTPException(400, f"You can send at most {max(room, 0) / LAMPORTS:.4f} SOL"
                                     + (" (0.01 SOL stays for the fees of your open positions)" if open_n else ""))
@@ -522,6 +544,17 @@ async def _settle_withdrawals(session: AsyncSession, x: Any, account: str) -> No
             w.status, w.error = "failed", "stopped before signing"
             continue
         state = await x.tx_state(w.signature, w.last_valid_height)
+        if state == "pending" and w.last_valid_height is None:
+            # no last valid height was given: a blockhash lives ~60-90 s, so after 10 minutes with no trace of the
+            # signature it can no longer land (review fix: such a row would otherwise block the account forever)
+            from datetime import timedelta
+
+            from app.users import _as_utc, _now
+
+            if _now() - _as_utc(w.created_at) > timedelta(minutes=10):
+                st = await x._rpc("getSignatureStatuses", [[w.signature], {"searchTransactionHistory": True}])
+                if not ((st or {}).get("value") or [None])[0]:
+                    state = "expired"
         if state == "pending":
             await session.commit()
             raise HTTPException(409, "Your last withdrawal is still being confirmed: check Solscan "
@@ -530,6 +563,160 @@ async def _settle_withdrawals(session: AsyncSession, x: Any, account: str) -> No
         if state == "expired":
             w.error = "expired without landing"
     await session.commit()
+
+
+# ---- withdrawal address allowlist ------------------------------------------------------
+def _valid_address(a: str) -> bool:
+    from solders.pubkey import Pubkey
+
+    from app.accounts import WALLET_RE
+
+    if not WALLET_RE.fullmatch(a):
+        return False
+    try:
+        return len(bytes(Pubkey.from_string(a))) == 32
+    except Exception:
+        return False
+
+
+async def _lock_user_row(session: AsyncSession, user: User) -> None:
+    """Serialize allowlist changes of one user (row lock on PostgreSQL; SQLite serializes writers anyway)."""
+    await session.execute(select(User.id).where(User.id == user.id).with_for_update())
+
+
+async def _tell_user(request: Request, user: User, text: str) -> None:
+    """The account owner hears about every allowlist change (Telegram when linked, else email when set up)."""
+    tg = getattr(request.app.state, "telegram", None)
+    try:
+        if user.tg_chat_id and tg is not None:
+            await tg.send(user.tg_chat_id, text)
+            return
+        from app.users import send_email
+
+        await send_email(user.email, "Sirb security notice", f"<p>{text}</p>")
+    except Exception:
+        pass
+
+
+def _addr_out(w: Any) -> dict[str, Any]:
+    from app.users import _as_utc, _now
+
+    return {"id": w.id, "address": w.address, "label": w.label, "active_at": _as_utc(w.active_at).isoformat(),
+            "active": _as_utc(w.active_at) <= _now()}
+
+
+@router.get("/withdraw-addresses")
+async def list_withdraw_addresses(user: CurrentUser, session: Session) -> dict[str, Any]:
+    from app.models import WithdrawAddress
+
+    rows = (await session.execute(select(WithdrawAddress).where(
+        WithdrawAddress.user_id == user.id, WithdrawAddress.removed_at.is_(None)).order_by(WithdrawAddress.id))
+    ).scalars().all()
+    return {"enabled": bool(user.withdraw_allowlist_on),
+            "cooldown_hours": get_settings().withdraw_address_cooldown_hours,
+            "addresses": [_addr_out(w) for w in rows]}
+
+
+class AddressIn(StrictIn):
+    password: str
+    code: str | None = None
+    address: str
+    label: str = ""
+
+
+@router.post("/withdraw-addresses")
+async def add_withdraw_address(body: AddressIn, user: CurrentUser, request: Request,
+                               session: Session) -> dict[str, Any]:
+    from datetime import timedelta
+
+    from app.models import WithdrawAddress
+    from app.users import _now
+
+    await _confirm(user, body.password, request)
+    await _check_code(session, user, body.code, request)
+    addr = body.address.strip()
+    if not _valid_address(addr):
+        raise HTTPException(400, "Enter a valid Solana address")
+    a = await _my_account(session, user)
+    if a is not None and addr == a.pubkey:
+        raise HTTPException(400, "That is the trading wallet itself")
+    s = get_settings()
+    await _lock_user_row(session, user)
+    rows = (await session.execute(select(WithdrawAddress).where(WithdrawAddress.user_id == user.id))).scalars().all()
+    if sum(1 for w in rows if w.removed_at is None) >= s.withdraw_max_addresses:
+        raise HTTPException(400, f"At most {s.withdraw_max_addresses} addresses: remove one first")
+    w = next((w for w in rows if w.address == addr), None)
+    active_at = _now() + timedelta(hours=s.withdraw_address_cooldown_hours)
+    if w is None:
+        w = WithdrawAddress(user_id=user.id, address=addr, label=body.label.strip()[:40], active_at=active_at)
+        session.add(w)
+    elif w.removed_at is None:
+        raise HTTPException(409, "This address is already on the list")
+    else:                                   # re-added: a fresh cooldown, like a new address
+        w.removed_at, w.active_at, w.label = None, active_at, body.label.strip()[:40]
+    await audit(session, f"user:{user.id}", "withdraw_address_added", addr, {"label": w.label}, ip_of(request))
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(409, "This address is already on the list") from None
+    msg = (f"A withdrawal address was added to your Sirb account: {addr}. It becomes usable in "
+           f"{s.withdraw_address_cooldown_hours} hours. If this was not you, change your password now.")
+    await _tell_user(request, user, msg)
+    await tell_admin(f"📒 {user.email} added withdrawal address {addr} (IP {ip_of(request)}).")
+    return _addr_out(w)
+
+
+@router.post("/withdraw-addresses/{address_id}/remove")
+async def remove_withdraw_address(address_id: int, body: ConfirmIn, user: CurrentUser, request: Request,
+                                  session: Session) -> dict[str, bool]:
+    from app.models import WithdrawAddress
+    from app.users import _now
+
+    await _confirm(user, body.password, request)
+    await _check_code(session, user, body.code, request)
+    await _lock_user_row(session, user)
+    w = await session.get(WithdrawAddress, address_id)
+    if w is None or w.user_id != user.id or w.removed_at is not None:
+        raise HTTPException(404, "No such address")
+    w.removed_at = _now()
+    await audit(session, f"user:{user.id}", "withdraw_address_removed", w.address, ip=ip_of(request))
+    await session.commit()
+    await _tell_user(request, user, f"A withdrawal address was removed from your Sirb account: {w.address}.")
+    return {"ok": True}
+
+
+class AllowlistIn(StrictIn):
+    password: str
+    code: str | None = None
+    enabled: bool
+
+
+@router.post("/withdraw-allowlist")
+async def set_withdraw_allowlist(body: AllowlistIn, user: CurrentUser, request: Request,
+                                 session: Session) -> dict[str, Any]:
+    """Turning it on applies at once; turning it off also locks withdrawals for WITHDRAW_LOCK_HOURS (someone with
+    the password and a code must not be able to switch it off and withdraw anywhere right away)."""
+    from app.users import lock_withdrawals
+
+    await _confirm(user, body.password, request)
+    await _check_code(session, user, body.code, request)
+    await _lock_user_row(session, user)
+    if bool(user.withdraw_allowlist_on) == body.enabled:
+        return {"enabled": body.enabled}
+    user.withdraw_allowlist_on = body.enabled
+    if not body.enabled:
+        lock_withdrawals(user)
+    await audit(session, f"user:{user.id}", "withdraw_allowlist_" + ("on" if body.enabled else "off"),
+                ip=ip_of(request))
+    await session.commit()
+    await _tell_user(request, user, "Your Sirb withdrawal allowlist was turned " + (
+        "ON: withdrawals now go only to your saved addresses." if body.enabled else
+        f"OFF. Withdrawals are locked for {get_settings().withdraw_lock_hours} hours. If this was not you, "
+        "change your password now."))
+    await tell_admin(f"📒 {user.email} turned the withdrawal allowlist {'on' if body.enabled else 'OFF'} "
+                     f"(IP {ip_of(request)}).")
+    return {"enabled": body.enabled}
 
 
 # ---- forgot password ---------------------------------------------------------------
@@ -625,7 +812,8 @@ class CodeIn(StrictIn):
 
 
 @router.post("/2fa/enable")
-async def totp_enable(body: CodeIn, user: CurrentUser, request: Request, session: Session) -> dict[str, Any]:
+async def totp_enable(body: CodeIn, user: CurrentUser, request: Request, session: Session,
+                      alpha_session: Annotated[str | None, Cookie()] = None) -> dict[str, Any]:
     from app.accounts import decrypt_key
     from app.users import totp_check
 
@@ -641,6 +829,10 @@ async def totp_enable(body: CodeIn, user: CurrentUser, request: Request, session
         raise HTTPException(401, "That code doesn't match: check the time on your phone and try the next code")
     await cleared("totp:" + str(user.id))
     user.totp_enabled, user.totp_last_step = True, step
+    from app.users import session_row
+
+    if (current := await session_row(session, alpha_session)) is not None:
+        current.mfa = True                 # the code just checked proves the second factor on this device
     await audit(session, f"user:{user.id}", "2fa_enabled", ip=ip_of(request))
     await session.commit()
     await tell_admin(f"🛡 {user.email} turned on two-step codes.")
@@ -865,7 +1057,7 @@ async def passkey_login(body: PasskeyLoginIn, request: Request, response: Respon
         raise HTTPException(403, "This account is blocked")
     pk.sign_count, pk.last_used_at = v.new_sign_count, datetime.now(timezone.utc)
     user.last_login_at = datetime.now(timezone.utc)
-    token = await new_session(session, user)
+    token = await new_session(session, user, mfa=True)     # a passkey verifies the person on the device (UV)
     await audit(session, f"user:{user.id}", "login_passkey", pk.name, ip=ip)
     await session.commit()
     set_cookie(response, token)

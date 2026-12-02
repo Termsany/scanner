@@ -672,6 +672,8 @@ class User(Base):
     totp_last_step: Mapped[int | None] = mapped_column(Integer, nullable=True)   # a code works only once
     # Withdrawals wait after a password reset or a 2FA reset/removal (time to notice a takeover)
     withdraw_locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # optional withdrawal address allowlist: on = withdrawals only to the user's saved, active addresses
+    withdraw_allowlist_on: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=False)
     # Telegram: the user's own chat for trade notes and the daily summary (linked with a one-time /start code)
     tg_chat_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     tg_link_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -697,6 +699,8 @@ class UserSession(Base):
     user_id: Mapped[int] = mapped_column(Integer, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # signed in with a second factor (two-step code or passkey); admin pages need it (ADMIN_REQUIRE_2FA)
+    mfa: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=False)
 
 
 class AuditLog(Base):
@@ -823,3 +827,19 @@ class Withdrawal(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class WithdrawAddress(Base):
+    """An address a user may withdraw to (allowlist). Usable from `active_at` (added + the security cooldown);
+    removed entries keep their row (removed_at) for the audit trail. One row per (user, address)."""
+
+    __tablename__ = "withdraw_addresses"
+    __table_args__ = (UniqueConstraint("user_id", "address", name="uq_withdraw_address"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    address: Mapped[str] = mapped_column(String(64))
+    label: Mapped[str] = mapped_column(String(40), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    active_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
