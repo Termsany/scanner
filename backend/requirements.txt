@@ -20,7 +20,7 @@ eth-account>=0.13,<1          # Ethereum signal trader: signs transactions (app/
 anthropic>=2.14,<3            # Telegram free questions (app/assistant.py)
 # --- Live copy trading (Solana transaction signing) --------------------------
 solders>=0.21,<1.0
-cryptography>=42,<47
+cryptography>=50,<51        # >= 50: fixes GHSA-537c-gmf6-5ccf, PYSEC-2026-3552/3553/3554 (SEC-17)
 webauthn>=2.5,<3.0          # passkeys (WebAuthn) sign-in
 segno>=1.6,<2.0                # QR code for setting up two-step codes          # encrypts private keys of accounts made from the dashboard
 websockets>=12,<16            # real-time wallet watch (also pulled in by uvicorn[standard])
@@ -28,6 +28,6 @@ websockets>=12,<16            # real-time wallet watch (also pulled in by uvicor
 # Telegram uses the Bot HTTP API directly via httpx (no extra dependency)
 
 # --- Dev / test -------------------------------------------------------------
-pytest>=8.3,<9.0
+pytest>=9.0.3,<10.0          # >= 9.0.3: PYSEC-2026-1845
 pytest-asyncio>=0.24,<2.0
 respx>=0.21,<1.0              # httpx mocking for scanner tests
