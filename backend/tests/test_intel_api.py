@@ -21,7 +21,9 @@ from app.main import app  # noqa: E402
 
 PW = {"X-Live-Password": "research-pass-1"}
 PATHS = ("/api/research/health", "/api/research/coverage", "/api/research/baseline", "/api/research/events",
-         "/api/research/strategies", "/api/research/backtests", "/api/research/features")
+         "/api/research/strategies", "/api/research/backtests", "/api/research/features",
+         "/api/research/sm/overview", "/api/research/sm/wallets", "/api/research/sm/clusters",
+         "/api/research/sm/copy-latency", "/api/research/sm/tokens", "/api/research/sm/validation")
 
 
 def _env(monkeypatch):
@@ -82,6 +84,12 @@ def test_research_endpoints_need_an_admin_with_a_second_factor(monkeypatch):
                 assert r.headers.get("Cache-Control") == "no-store"
             h = c.get("/api/research/health").json()
             assert h["flags"]["intel_capture_enabled"] is False and "storage_rows" in h
+            ov = c.get("/api/research/sm/overview").json()
+            assert ov["experimental"] is True and ov["calibrated"] is False
+            assert ov["flags"]["intel_sm_enabled"] is False
+            assert c.get("/api/research/sm/validation").json()["enough_data"] is False     # never invented
+            assert c.get("/api/research/sm/wallets?page_size=100000").status_code == 422
+            assert c.get("/api/research/sm/wallets/solana/not-an-address!").status_code in (404, 422)
             base = c.get("/api/research/baseline").json()
             assert base["enough_data"] is False and "Not enough" in base["note"]     # never invented
     finally:

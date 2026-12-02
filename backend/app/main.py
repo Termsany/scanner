@@ -26,6 +26,7 @@ from app.api import ai as ai_routes
 from app.api import live as live_routes
 from app.api import me as me_routes
 from app.api import research as research_routes
+from app.api import research_sm as research_sm_routes
 from app.api import tokens as token_routes
 from app.cache import Cache
 from app.config import get_settings
@@ -123,6 +124,7 @@ app.include_router(ai_routes.router)
 app.include_router(live_routes.router)
 app.include_router(me_routes.router)
 app.include_router(research_routes.router)
+app.include_router(research_sm_routes.router)
 
 
 @app.get("/healthz", tags=["ops"])

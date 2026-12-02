@@ -409,3 +409,7 @@ class JobCheckpoint(Base):
     status: Mapped[str] = mapped_column(String(16), default="idle")  # idle | running | done | failed
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+# Smart Money Intelligence V2 tables (intel_sm_*), Phase 3 and 4.
+from app.intel.sm import models as _sm_models  # noqa: E402,F401

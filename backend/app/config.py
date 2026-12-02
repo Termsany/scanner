@@ -529,6 +529,34 @@ class Settings(BaseSettings):
     intel_backtest_timeout_seconds: float = 300.0
     intel_backtest_max_concurrent: int = 1
 
+    # Smart Money Intelligence V2 (Phase 3/4): shadow only, off by default (docs/intelligence/SMART_MONEY_V2.md).
+    intel_sm_enabled: bool = False               # the shadow engine (registry, scores, graph, clusters, attribution)
+    intel_sm_interval_seconds: int = 900
+    intel_sm_run_timeout_seconds: float = 600.0
+    intel_sm_rows_per_step: int = 2000           # rows read per step per pass (tracker trades, snapshots, entries)
+    intel_sm_wallets_per_run: int = 200          # wallets evaluated per pass (least recently evaluated first)
+    intel_sm_discovery_interval_minutes: int = 360
+    intel_sm_discovery_max_per_run: int = 200    # new wallets per discovery run
+    intel_sm_discovery_per_token: int = 10       # wallets taken per sampled token
+    intel_sm_discovery_token_rate: float = 0.1   # outcome-blind hash sample of observed candidates
+    intel_sm_discovery_max_tokens: int = 100
+    intel_sm_early_fetch_tokens: int = 5         # tokens per run whose first buyers are fetched on chain
+    intel_sm_sync_enabled: bool = False          # Solana RPC history sync of registry wallets
+    intel_sm_sync_wallets_per_run: int = 20
+    intel_sm_sync_max_calls: int = 400           # RPC calls per pass
+    intel_sm_rpc_per_minute: int = 60            # shared RPC window (Redis) ...
+    intel_sm_rpc_scanner_reserve: int = 30       # ... of which research may never take the last N
+    intel_sm_history_days: int = 30              # history depth on the first sync
+    intel_sm_history_pages: int = 5              # x 100 signatures
+    intel_sm_max_tx_per_day: int = 500           # above this a wallet is not synced further (bot)
+    intel_sm_graph_days: int = 30
+    intel_sm_graph_max_moves: int = 200_000
+    intel_sm_graph_max_edges: int = 50_000
+    intel_sm_attribution_events: bool = True     # tracked wallet buys become research events (priced by outcomes)
+    intel_sm_infra_addresses: list[str] = Field(default_factory=list)  # extra exchange / bridge / router addresses (never clustered)
+    intel_sm_retention_days: int = 180           # wallet movements, edges, metrics, cluster snapshots
+    intel_max_db_sessions: int = 2               # concurrent DB sessions all intel background work may hold
+
     log_level: str = "INFO"
 
     @field_validator("llm_base_url")

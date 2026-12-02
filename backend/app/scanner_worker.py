@@ -1088,6 +1088,7 @@ async def _main(once: bool) -> None:
             from app.performance import PerformanceTracker
             from app.loop_watch import watch_loop
             from app.intel.outcomes import OutcomeTracker, dexscreener_fetch
+            from app.intel.sm.engine import from_settings as sm_engine
 
             await asyncio.gather(scanner.run_forever(), tracker.run_forever(),
                                  PerformanceTracker(scanner.gecko, scanner.settings).run_forever(),
@@ -1102,6 +1103,8 @@ async def _main(once: bool) -> None:
                                  # research only; returns at once unless INTEL_OUTCOMES_ENABLED
                                  OutcomeTracker(scanner.settings, SessionLocal,
                                                 dexscreener_fetch(scanner.dex)).run_forever(),
+                                 # research only (shadow); returns at once unless INTEL_SM_ENABLED
+                                 sm_engine(scanner.settings, SessionLocal, scanner.cache).run_forever(),
                                  watch_loop(scanner.settings))
     finally:
         await tracker.close()
