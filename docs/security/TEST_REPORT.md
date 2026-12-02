@@ -44,3 +44,35 @@ command with network access passed.)
 | bandit 1.9.4 | `bandit -r app` | 0 high, 0 medium; 21 low (B105 Solana program ids, B311 `random` for tip-account choice and backoff jitter, B110/B112 try-except, B101 one assert): reviewed, false positives |
 | Secret scan | regex scan of `git log -p --all` (228 commits) | none (npm integrity hashes and the ERC-20 Transfer topic only) |
 | gitleaks / semgrep / trivy | not installed on this machine | not run |
+
+
+## Phase 2 (final remediation, 2026-12-02)
+
+| Run | Command | Result |
+|-----|---------|--------|
+| Validator on recorded fixtures + mutations | `python -m pytest -q tests/test_tx_guard.py` | 33 passed |
+| Phase-2 regression tests | `python -m pytest -q tests/test_security_phase2.py` | 12 passed |
+| Engine tests after wiring the validator | `python -m pytest -q tests/test_live.py` | 122 passed (fakes now build well-formed Jupiter / PumpSwap transactions: `tests/solana_fakes.py`) |
+| Admin MFA | `python -m pytest -q tests/test_admin_login.py` | 3 passed |
+| Full suite | `<venv with requirements.txt>/python -m pytest -q tests` (cryptography 50.0.2, pytest 9.2.0) | 488 passed, 0 failed (6 min 59 s) |
+| Full suite again, branch head 9a85f99 / ce51043 | same | **488 passed, 0 failed** (5 min 12 s) |
+| Frontend | `NEXT_PUBLIC_API_URL= npm run build` | compiled, TypeScript ok |
+| npm audit | `npm audit` | found 0 vulnerabilities |
+| pip-audit 2.10.1 | `pip-audit -r requirements.txt` | No known vulnerabilities found |
+| bandit 1.9.4 | `bandit -q -r app -ll` | no medium / high findings |
+| Semgrep | installed from PyPI into a throwaway venv | **not run**: Windows Application Control blocks `semgrep.exe` on this machine |
+| gitleaks, trivy | — | **not available** (standalone binaries not installed; not downloaded) |
+
+### Transaction fixtures
+`backend/tests/fixtures/solana_tx/recorded.json`: unsigned transactions that the real Jupiter (lite-api swap/v1,
+5) and PumpPortal (trade-local, 12) APIs built on 2026-12-02 for a freshly generated throwaway wallet, plus the
+address lookup tables they reference (read from a public RPC). Nothing was signed or sent; no user wallet was
+used. They cover Jupiter `route` buys and sells (including a multi-hop route creating 4 token accounts), PumpSwap
+buys and sells, and PumpPortal's bonding-curve wrapper program (refused).
+
+### What the tests do not prove
+- The validator has not run on production traffic. Jupiter may answer with other instructions
+  (`shared_accounts_route`, `exact_out_route`, new versions) that are refused until recorded and reviewed.
+- No local validator (solana-test-validator) was used: simulation is mocked in tests; on production it uses the
+  configured RPC.
+- Unit tests do not replace the staged canary in DEPLOYMENT_CHECKLIST ("Live trading").

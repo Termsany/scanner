@@ -30,6 +30,13 @@ auth/authorization bypass; **Medium** = defense weakened or a limited impact; **
 | SEC-19 | Low | Containers with default privileges; nginx forwards client X-Forwarded-For; no general API limit | Fixed |
 | SEC-20 | Low | No CI: tests and audits never run automatically | Fixed (read-only workflow) |
 | SEC-21 | Info | Secrets in files / git history | None found |
+| SEC-22 (R1) | High | Solana swap transactions signed without instruction checks | Fixed (phase 2) |
+| SEC-23 (R2) | Medium | Admin two-step codes optional | Fixed (phase 2) |
+| SEC-24 (R5) | Medium | One unversioned wallet encryption key, no rotation | Fixed: versioned keys + rotation tool (not run) |
+| SEC-25 (R4) | Medium | Float money arithmetic in billing and withdrawals | Partly fixed: exact conversions; DB migration designed, not run |
+| SEC-26 (R6) | Medium | No withdrawal address allowlist | Fixed (optional, per user) |
+| SEC-27 | Medium | Billing sizes a SOL transfer from an unchecked price; no stored signature | Fixed (phase 2) |
+| SEC-28 | Low | In-flight withdrawal without last valid height blocks the account forever (review) | Fixed (phase 2) |
 
 Remaining risks that were not fixed (design work, product decisions or production access needed) are listed at the
 end (R1-R12) and tracked in `REMEDIATION_TRACKER.md`.
@@ -256,25 +263,111 @@ end (R1-R12) and tracked in `REMEDIATION_TRACKER.md`.
 
 ---
 
+## Phase 2 (final remediation)
+
+### SEC-22 High (was R1): Solana swap transactions signed blindly
+- **CWE**: CWE-345, CWE-347
+- **Where**: new `backend/app/tx_guard.py`; `backend/app/live.py` `_guard`, `_send` (Jupiter), `_sign_direct`
+  (PumpPortal), `_local_tx` (our pump.fun builder), `_send_tx` (every send), `_simulate_check`
+- **Root cause**: the Jupiter `swapTransaction` and PumpPortal `trade-local` answers were signed as received.
+- **Fix**: every externally built transaction is decoded (legacy and v0; lookup tables resolved, unresolvable =
+  refused) and checked **before it is signed** and again **right before it is broadcast**: one signer = our wallet as
+  fee payer; program allowlist (Compute Budget, System, SPL Token/Token-2022, ATA, Jupiter v6 `route`, pump.fun,
+  PumpSwap; `LIVE_TX_EXTRA_PROGRAMS` for more); System transfers only to our own wrapped-SOL account (within the
+  spend limit), to a Sender tip account (within the tip) or to PumpPortal's fee account (within
+  `PUMPPORTAL_FEE_MAX_PCT`, PumpPortal transactions only); SPL Token only SyncNative and CloseAccount of our own
+  wrapped SOL back to us (Transfer, Approve, SetAuthority, Burn, other closes refused); ATA creates only our own
+  accounts (max 4); priority fee capped; exactly one swap instruction, and it must name our wallet, our token
+  accounts, the coin we asked for, an input within what we asked, a spend limit within slippage (buys), a non-zero
+  minimum output (sells), slippage within `LIVE_MAX_SLIPPAGE_BPS`, no Jupiter platform fee. Jupiter swaps are then
+  simulated and the wallet's SOL/token changes checked (PumpPortal/local were already simulated); a simulation that
+  can't run refuses the swap. A send with no expectation is refused.
+- **Route disabled**: PumpPortal sends pump.fun bonding-curve trades through its own wrapper program
+  (`FAdo9NCw1ssek6Z6yeWzWjhLVsr8uiCwcWNUnKgzTnHe`), and its recorded sell carries a minimum output of 0 (no slippage
+  protection). It is not on the allowlist, so that route is refused; those trades use our own pump.fun builder
+  (validated too) or Jupiter.
+- **Evidence**: 17 transactions recorded on 2026-12-02 from the real Jupiter and PumpPortal APIs for a throwaway
+  wallet (`backend/tests/fixtures/solana_tx/recorded.json`, never signed or sent): every Jupiter and PumpSwap one
+  passes; the wrapper-program ones are refused; 16 malicious variants of real transactions are refused.
+- **Tests**: `tests/test_tx_guard.py` (33), `tests/test_security_phase2.py::test_r1_*` (4), updated `test_live.py` fakes
+  (`tests/solana_fakes.py`). **Limit**: fixtures cover Jupiter `route` and PumpSwap only. A Jupiter answer using
+  another instruction (`shared_accounts_route`, `exact_out_route`, a future v2) is refused (the buy fails, fail
+  closed); watch the worker log for "refused before signing" after deploy.
+
+### SEC-23 Medium (was R2): admin two-step codes optional
+- **Where**: `backend/app/api/live.py` `check_password`, `admin_me`; `backend/app/users.py` `new_session`,
+  `session_row`; `backend/app/models.py` `UserSession.mfa`; `backend/app/api/me.py` login / passkey / 2FA enable /
+  password change; `frontend/components/AdminAuth.tsx`
+- **Fix**: `ADMIN_REQUIRE_2FA=true` (default): every admin endpoint (wallets, trading, users, billing, audit) needs an
+  admin session signed in with a second factor (two-step code or passkey). Enrollment without lockout: the admin
+  can still sign in with the password, the account menu shows "Turn on two-step codes (required)", and the code
+  that turns 2FA on upgrades that session. Sessions made before 2FA stay locked out of admin endpoints. Recovery:
+  `python -m app.admin_tools reset-2fa <email>` from the server shell. The legacy shared password works only for
+  the first setup, before any admin login exists.
+- **Test**: `test_admin_login.py::test_admin_pages_need_a_second_factor_with_safe_enrollment_and_recovery`.
+
+### SEC-24 Medium (was R5): wallet encryption keys
+- **Where**: `backend/app/accounts.py` (`encryption_keys`, `encrypt_key`, `decrypt_key`, `key_id_of`, `reencrypt`),
+  `backend/app/admin_tools.py rotate-keys`
+- **Fix**: versioned keys. `LIVE_KEY_ENCRYPTION_KEY` is id `v1` and keeps the exact old storage format (bare Fernet
+  token: a rollback still reads every row). Other ids (`LIVE_KEY_ENCRYPTION_KEYS` JSON, `LIVE_KEY_ENCRYPTION_KEY_ID`)
+  write `k:<id>:<token>`. `rotate-keys` is a dry run by default; `--apply` re-encrypts all wallet keys and two-step
+  secrets in one transaction, decrypting each new value back first. **Not run on production; no key rotated.**
+- **Tests**: `test_r5_*`. Custody model unchanged (one server-side key set; no KMS/HSM).
+
+### SEC-25 Medium (was R4): money precision
+- **Where**: new `backend/app/money.py`; `billing.charge`, `billing.discount`, `billing.collect`; withdrawal amounts
+- **Fix**: SOL→lamports and USD→lamports conversions are exact (Decimal from the shortest text form; withdrawals
+  round down, bills round up); bill amounts are whole cents rounded half-up (float `round()` rounded 2.675 to 2.67).
+  New tables use integer base units (`withdrawals.lamports` BigInteger); token amounts were already integer strings.
+- **Not done (needs approval)**: changing existing `Float` USD columns (`live_positions.cost_usd`, `pnl_usd`, bills…)
+  to `Numeric`. Migration plan in SECURITY_ARCHITECTURE.md (additive shadow columns, backfill, dual-write, switch).
+- **Tests**: `test_money_conversions_are_exact`, `test_bill_amounts_are_whole_cents_rounded_half_up`.
+
+### SEC-26 Medium (was R6): withdrawal address allowlist
+- **Where**: `backend/app/models.py` `WithdrawAddress`, `User.withdraw_allowlist_on`; `backend/app/api/me.py`
+  `/withdraw-addresses`, `/withdraw-allowlist`, `withdraw`; `frontend/components/MeView.tsx` `AllowlistCard`
+- **Fix**: optional per user. Every change needs password + a two-step code; addresses are validated (base58,
+  32-byte key, not the trading wallet); a new address is usable after `WITHDRAW_ADDRESS_COOLDOWN_HOURS` (24);
+  turning the list off locks withdrawals for `WITHDRAW_LOCK_HOURS`; every change is audited, the user is told
+  (Telegram if linked, else email) and the operator is told; changes take a row lock on the user and a unique
+  (user, address) constraint stops duplicates. With the list on, a withdrawal to any other address is refused.
+- **Tests**: `test_allowlist_mfa_cooldown_enforcement_and_audit`, `test_allowlist_needs_two_step_codes`.
+
+### SEC-27 Medium: billing transfer
+- **Where**: `backend/app/billing.py` `collect`
+- **Fix**: the SOL price must be finite and inside `RISK_SOL_USD_MIN..MAX` (5..10,000), or the bill waits; the
+  transfer is signed first and its signature stored on the bill before the broadcast (a "check" bill names the
+  transaction). The existing "sending is never resent" rule is kept.
+- **Test**: `test_billing_refuses_a_broken_sol_price`.
+
+### SEC-28 Low: withdrawal settle without a last valid height (found in the review)
+- **Where**: `backend/app/api/me.py` `_settle_withdrawals`
+- **Fix**: with no last valid height, a row with no trace of its signature after 10 minutes is settled as expired.
+- **Test**: `test_review_withdrawal_without_last_valid_height_expires_by_age`.
+
+### Independent review of the first-phase fixes
+| Area | Result |
+|------|--------|
+| Withdrawal reconciliation | Correct; one gap fixed (SEC-28). RPC errors while settling fail closed (500, nothing sent). |
+| Transaction idempotency | Cursors commit before the swap (at most once); manual sells clear their flag first; ETH same. A swap that landed without a position relies on the wallet reconciliation. |
+| Worker leases | Compare-and-swap, 120 s TTL, renewed every ≤ 30 s, released on clean stop. Limits: wall-clock based (hosts must share a clock); if a worker's loop stalls > 120 s another may take over and both trade for up to one cycle (30 s). |
+| Redis fail-closed | Correct (503). Needs Redis ≥ 7 (`EXPIRE ... NX`); compose ships redis:7. |
+| Atomic TOTP | Correct (conditional UPDATE + commit; tested with two sessions). |
+| Risk enforcement on all signing paths | Buy, sell, withdrawal, billing transfer and ETH buy pass `app/risk.py`; every Solana swap also passes `tx_guard`. |
+| Ethereum router validation | Correct (router allowlist, exact value, gas bounds, sane price). Calldata not decoded. |
+| Telegram authorization | Correct; sender set per update, channel posts (no sender) refused in a group. |
+| Rollback safety | New tables/columns are additive; v1 key format unchanged; a rollback after `rotate-keys --apply` to a new key id would make those rows unreadable to old code (see ROLLBACK_PLAN). |
+
 ## Remaining risks (not fixed)
 
-- **R1 (High)** Solana swaps built by Jupiter / PumpPortal are signed without checking their instructions. A compromised
-  aggregator or a TLS-intercepting attacker could return a transaction that also transfers SOL or tokens away.
-  Mitigation to build: simulate every externally built transaction and refuse when the wallet's SOL/token deltas
-  differ from the quote, or allowlist program ids. Needs careful testing against real routes (not done: no real
-  transactions in this audit). ETH: calldata is not decoded (router allowlist and exact value limit the damage).
-- **R2 (Medium)** Admin two-step codes are optional; the admin can approve users, reset a user's 2FA (which locks
-  withdrawals for 24 h), change caps, sell and pause. Recommend: require admin 2FA (setting), step-up code for
-  reset-2fa and caps.
+- **R1-residual (Medium)** Fixture coverage is Jupiter `route` and PumpSwap. Other Jupiter instructions are refused
+  (trades fail instead of going through); the validator has not run against live production traffic yet.
+- **R4-residual (Medium)** Existing USD columns are still `Float` (migration designed, not executed).
+- **R5-residual (Medium)** Custody: all keys open with server-side keys next to the database (no KMS/HSM).
 - **R3 (Low, verified)** Passkey sign-in stands in for the admin code by design. Checked: registration and
   sign-in both require user verification (`app/passkeys.py` lines 60, 71, 79, 89). Challenges live in process memory
   (`_pending`): fine for one API process, move to Redis before running several.
-- **R4 (Medium)** Money is stored as `Float` (USD, SOL, P&L). The new `withdrawals` table uses integer lamports;
-  moving existing columns to `Numeric`/base units is a data migration (not done without approval).
-- **R5 (Medium)** Custody: private keys are Fernet-encrypted with one key in the server environment, next to the
-  database. No HSM/KMS, no per-user key. Unchanged (custody model is out of scope without approval).
-- **R6 (Medium)** No withdrawal address allowlist or first-use delay (product decision). Today: password + TOTP +
-  24 h lock after password/2FA reset + Telegram notice to the operator.
 - **R7 (Low)** ETH sell confirmation timeout leaves the position open and a later sell may be attempted (gas only;
   balance bounds it). Solana unknown buy outcomes rely on the wallet reconciliation.
 - **R8 (Low)** Telegram assistant reads token names written by anyone (prompt injection). It is owner-only and has
@@ -282,6 +375,9 @@ end (R1-R12) and tracked in `REMEDIATION_TRACKER.md`.
 - **R9 (Low)** CSP allows inline scripts (Next.js without nonces).
 - **R10 (Low)** Audit log is in the same database (not tamper-evident); alerts go to Telegram only.
 - **R11 (Low)** `docker-compose.yml` falls back to the Postgres password `alpha` when `POSTGRES_PASSWORD` is unset
-  (no port is published). Kept to avoid breaking a running database; see DEPLOYMENT_CHECKLIST.
+  (no port is published).
 - **R12 (Low)** Sessions last 14 days, are not bound to a device, and have no "sign out other devices" button besides
   changing the password.
+- **Tooling** gitleaks and trivy are not installed; Semgrep was installed from PyPI but Windows Application Control
+  blocks its binary on this machine. Coverage: bandit (Python SAST), pip-audit, npm audit, a regex secret scan of
+  the whole git history, and the CI workflow (which runs pip-audit, bandit and npm audit on Linux).

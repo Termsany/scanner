@@ -29,12 +29,14 @@ owner's OK (see DEPLOYMENT_CHECKLIST.md).
 | SEC-21 | Info | Secrets in history | None found | — | — |
 | bc42977 | — | Separate TOTP / password limits | Verified | test_sec03 | — |
 | eade467 | — | MFA + cooldown for key export | Verified + frontend finished + test fixed | test_users, test_sec03 | — |
-| R1 | High | Solana aggregator transactions signed without instruction checks | Open | — | Approve design: simulate + balance-delta check |
-| R2 | Medium | Admin 2FA optional | Open | — | Turn on admin 2FA now; approve making it mandatory |
+| SEC-22 / R1 | High | Solana aggregator transactions signed without instruction checks | Fixed (phase 2) | test_tx_guard (33), test_security_phase2 r1 | Watch "refused before signing" logs in the dry-run canary |
+| SEC-23 / R2 | Medium | Admin 2FA optional | Fixed (phase 2) | test_admin_login (mandatory 2FA) | Enroll admin 2FA **before** deploying |
 | R3 | Low | Passkey UV requirement | Verified (UV required) | — | Move challenges to Redis before multi-process API |
-| R4 | Medium | Money as Float | Open | — | Approve a Numeric/base-unit migration |
-| R5 | Medium | Single Fernet key next to DB | Open | — | Decide on KMS/HSM (custody change) |
-| R6 | Medium | No withdrawal allowlist / delay | Open | — | Product decision |
+| SEC-25 / R4 | Medium | Money as Float | Partly fixed (exact conversions, cents half-up); DB migration designed, not run | test_money, test_bill | Approve the Numeric migration (SECURITY_ARCHITECTURE) |
+| SEC-24 / R5 | Medium | Single unversioned Fernet key | Fixed: versioned keys + `rotate-keys` (dry run default); not run | test_r5_* | Decide when to rotate; KMS/HSM is still a custody decision |
+| SEC-26 / R6 | Medium | No withdrawal allowlist / delay | Fixed (optional per user, MFA, 24 h cooldown) | test_allowlist_* | Tell users it exists |
+| SEC-27 | Medium | Billing transfer from unchecked SOL price; no stored signature | Fixed | test_billing_refuses_a_broken_sol_price | — |
+| SEC-28 | Low | Withdrawal without last valid height blocks forever (review) | Fixed | test_review_withdrawal_* | — |
 | R7 | Low | ETH sell timeout retry; Solana unknown buys | Open | — | Monitor |
 | R8 | Low | Assistant prompt injection | Open (accepted) | — | — |
 | R9 | Low | CSP `unsafe-inline` | Open | — | Nonce-based CSP later |

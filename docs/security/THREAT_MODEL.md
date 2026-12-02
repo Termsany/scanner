@@ -41,7 +41,7 @@ worker ──> Ethereum RPC / Flashbots / KyberSwap
 | T4 | IDOR on positions, passkeys, accounts | Every `/api/me` query is scoped to the session's user/account; admin API behind admin session | Re-check on every new endpoint |
 | T5 | Abuse of limits (NaN, huge values) | `StrictIn` models, finite checks, engine fail-closed, risk layer before signing | — |
 | T6 | Double withdrawal / double swap | Withdrawal intent table + one in-flight per account, signature stored before broadcast, settle-before-retry; cursor before swap; DB lease | Solana buys with unknown outcome rely on reconciliation |
-| T7 | Malicious provider transaction | ETH: router allowlist, exact value, gas bounds; Solana: none beyond quote checks | **R1** |
+| T7 | Malicious provider transaction | Solana: `tx_guard` before signing and before sending (programs, transfers, token ops, accounts, amounts, fees) + simulation balance check; ETH: router allowlist, exact value, gas bounds | Unrecorded Jupiter instruction types are refused (trade fails) |
 | T8 | Bad price data sizing trades | ETH price sanity range; chase limits (existing); hard USD ceiling | Solana quotes trusted for sizing within limits |
 | T9 | Stored XSS from token metadata | https-only URLs (backend + frontend), React escaping, CSP | `unsafe-inline` scripts (R9) |
 | T10 | CSRF | Cookie `SameSite=Strict`, JSON bodies, CORS allow-list | — |
@@ -52,4 +52,5 @@ worker ──> Ethereum RPC / Flashbots / KyberSwap
 | T15 | Secrets leak via repo / logs / responses | `.env` ignored, history scanned clean, 422 bodies no longer echo input, keys never logged | Insider access to server |
 | T16 | Prompt injection into the AI assistant | Owner-only, read-only tools, no signing access | Misleading answers (R8) |
 | T17 | Supply chain | pip-audit, npm audit, bandit in CI; cryptography upgraded | Unpinned transitive versions |
-| T18 | Admin account compromise | Admin login, optional TOTP, audit log, Telegram notices | **R2** (admin 2FA optional) |
+| T18 | Admin account compromise | Admin login + mandatory second factor on every admin endpoint, shell-only recovery, audit log, Telegram notices | Phishing of password + live code (use passkeys) |
+| T19 | Withdrawal to an attacker's address with stolen password + TOTP | Optional allowlist: new address waits 24 h, switching off locks withdrawals 24 h, owner notified | Users who don't turn it on |
