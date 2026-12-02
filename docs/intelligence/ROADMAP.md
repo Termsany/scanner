@@ -45,24 +45,43 @@ Turn-on order:
 
 No accuracy claim until then.
 
-## Phase 7: Entry Timing Intelligence and Alpha Scoring V2 (recommended next)
+## Phase 7: research worker process (done on this branch, off until staging)
 
-Why: early discovery tells *what* and *how early*; the copy-latency and tick data tell *how much edge decays per
-second*. The next step is *when* to enter, and a scoring model that combines the validated parts.
+* All research runs in the `intel-worker` service: its own process, event loop and database pool, fed through
+  bounded Redis Streams with consumer groups, a dead-letter stream, gap detection, leases, throttling,
+  pause/resume and health checks. It holds no trading secret and uses a least-privilege database role.
+  See [RESEARCH_WORKER.md](RESEARCH_WORKER.md).
+* Isolation is measured by `bench/isolation_bench.py` in CI, with explicit PASS / FAIL against the unchanged
+  targets ([PERFORMANCE_OPTIMIZATION.md](PERFORMANCE_OPTIMIZATION.md)).
 
-* **Entry timing:**
-  - entry windows from tick paths: first pullback after an accumulation burst, curve-progress bands, post-graduation
-    re-entry;
-  - each window measured with copy costs at 1–20 s.
-* **Alpha Scoring V2:**
-  - a versioned research score from the V1 components, SM V2, the early score and the risk score;
-  - weights fitted only on walk-forward training folds, with purging, embargo and ablation;
-  - compared with V1 on identical candidates.
-* **Infrastructure:**
-  - move research to its own worker process (Redis stream for the tap) to meet the contention targets;
-  - add holder snapshots if a budgeted provider becomes available.
-* **Discipline:** shadow first; nothing reaches live trading without a reviewed, statistically defensible result
-  and explicit approval.
+## Phase 8: Entry Timing Intelligence and Alpha Scoring V2 (implemented, EXPERIMENTAL, off, not validated)
+
+* Built: separate dimensions (opportunity, smart money, entry timing, market phase, execution, risk, data
+  confidence, regime); ordered decision gates with ablations; deterministic explanations; versioned,
+  content-hashed configurations; immutable input snapshots with reproduction; an episode lifecycle; shadow outcome
+  events with weighted sampling; the V1 vs V2 comparison with matched coverage and clustered bootstrap; an admin
+  API and a dashboard tab.
+  - [ALPHA_SCORING_V2.md](ALPHA_SCORING_V2.md), [ENTRY_TIMING.md](ENTRY_TIMING.md),
+    [MARKET_PHASES.md](MARKET_PHASES.md), [DECISION_GATES.md](DECISION_GATES.md),
+    [SIGNAL_EXPLAINABILITY.md](SIGNAL_EXPLAINABILITY.md), [MARKET_REGIMES.md](MARKET_REGIMES.md),
+    [SCORING_VALIDATION.md](SCORING_VALIDATION.md).
+* **Not done:**
+  - no production run, so no outcome data and no statistical result;
+  - weights are priors, not fitted;
+  - no read-only quote client in the worker;
+  - tick ingestion time is assumed to equal the tick time.
+* **Next, in order:**
+  1. Run [STAGING_CHECKLIST.md](STAGING_CHECKLIST.md).
+  2. Turn on capture, outcomes, then Alpha V2 in production (shadow only), with the owner's approval.
+  3. Collect about 330 independent outcomes per arm for a first development comparison.
+  4. Confirm once on the final test split.
+  5. Write up the result for review.
+
+## Phase 9 candidates (not started)
+
+* A read-only, budgeted quote client for the research worker (needs a provider and secret design review).
+* Weights fitted on walk-forward development folds with purge and embargo, only after Phase 8 has enough outcomes.
+* Regime-specific thresholds, only after per-regime results hold on held-out data.
 
 ## Later
 

@@ -90,13 +90,7 @@ Other measurements:
 * **SQLite** (local development) has a single writer. Contention there is structural; it is not a production
   concern.
 
-The remaining step is to run research in **its own process**. That means a separate `intel-worker` service with
-its own event loop, reading the tap through Redis streams instead of process memory. That is an architecture
-change to the deployment, so it is left for review and not done on this branch. Until then:
-
-* every research flag stays off;
-* in staging, compare `scanner_runs` cycle time and live-order latency with and without research before
-  turning anything on.
+The remaining step was to run research in **its own process**. Phase 7 did that; see below.
 
 ## Settings
 
@@ -104,3 +98,27 @@ change to the deployment, so it is left for review and not done on this branch. 
 `INTEL_DB_LOCK_TIMEOUT_MS` (2000), `INTEL_DB_IDLE_TX_TIMEOUT_MS` (60000), `INTEL_BATCH_ROWS` (250),
 `INTEL_YIELD_MS` (4), `INTEL_PAUSE_MS` (20), `INTEL_OFFLOAD` (process | thread | inline),
 `INTEL_OFFLOAD_WORKERS` (1).
+
+## Phase 7: research worker process
+
+Research now runs in the `intel-worker` service ([RESEARCH_WORKER.md](RESEARCH_WORKER.md)). The scanner only
+puts a message on a bounded local queue.
+
+`bench/isolation_bench.py` runs the same synthetic workload both ways, on the same PostgreSQL 16 and Redis 7 in CI:
+
+* **in-process:** research engines on the scanner's event loop and in the scanner's process, as before Phase 7;
+* **isolated:** a real OS subprocess (`bench.isolation_worker`) with trading secrets stripped from its environment,
+  consuming the Redis streams; it includes a kill-and-restart recovery test.
+
+`bench/compare_isolation.py` reports the medians of 3 runs and **PASS / FAIL against the unchanged targets**:
+
+* scanner cycle p95 degradation below 5 %;
+* hand-over p95 below 1 ms;
+* ordinary query p95 at most 2× idle;
+* no capture loss, no publisher drops, bounded backlog, no scanner errors;
+* exactly-once after a worker restart.
+
+CI prints a FAIL rather than failing the job, because the runner is shared and noisy. `--enforce` exits 1 on any
+FAIL (for staging).
+
+<!-- PHASE7_RESULTS -->
