@@ -526,6 +526,81 @@ function SettingsCard({ a, onSaved }: { a: MyAccount; onSaved: () => void }) {
   );
 }
 
+function AllowlistCard({ totp }: { totp: boolean }) {
+  const { t, srv } = useT();
+  const [data, setData] = useState<Awaited<ReturnType<typeof api.withdrawAddresses>> | null>(null);
+  const [pw, setPw] = useState("");
+  const [code, setCode] = useState("");
+  const [addr, setAddr] = useState("");
+  const [label, setLabel] = useState("");
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => { api.withdrawAddresses().then(setData).catch(() => setData(null)); }, []);
+  useEffect(() => load(), [load]);
+  if (!data) return null;
+
+  async function run(f: () => Promise<unknown>) {
+    setBusy(true);
+    setMsg(null);
+    try {
+      await f();
+      setPw("");
+      setCode("");
+      setMsg({ ok: true, text: "✓" });
+      load();
+    } catch (e) {
+      setMsg({ ok: false, text: errText(e, srv, "") });
+    } finally {
+      setBusy(false);
+    }
+  }
+  const ready = totp && !!pw && code.length === 6 && !busy;
+  return (
+    <section className="card p-4 sm:p-5">
+      <h2 className="mb-2 flex items-center gap-2 text-sm font-semibold">
+        {t("al.title")}
+        <span className={`rounded-full px-2 py-0.5 text-[10px] ${data.enabled ? "bg-mint-soft text-mint" : "bg-raised text-muted"}`}>
+          {data.enabled ? t("al.on") : t("al.off")}
+        </span>
+      </h2>
+      <p className="mb-3 text-xs text-muted">{t("al.help", { h: data.cooldown_hours })}</p>
+      <ul className="mb-3 flex flex-col gap-1.5">
+        {data.addresses.map((w) => (
+          <li key={w.id} className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="num break-all">{w.address}</span>
+            {w.label && <span className="text-muted">({w.label})</span>}
+            {!w.active && <span className="text-warn">{t("al.pending", { t: new Date(w.active_at).toLocaleString() })}</span>}
+            <button type="button" disabled={!ready} className="ms-auto text-bear disabled:opacity-40"
+              onClick={() => run(() => api.removeWithdrawAddress(w.id, pw, code))}>{t("al.remove")}</button>
+          </li>
+        ))}
+      </ul>
+      <div className="grid gap-2 sm:grid-cols-2">
+        <input className={`${input} num`} dir="ltr" placeholder={t("w.to")} value={addr} onChange={(e) => setAddr(e.target.value)} />
+        <input className={input} placeholder={t("al.label")} value={label} maxLength={40} onChange={(e) => setLabel(e.target.value)} />
+        <input className={input} type="password" placeholder={t("w.acct_pw")} autoComplete="current-password"
+          value={pw} onChange={(e) => setPw(e.target.value)} />
+        <input className={codeInput} inputMode="numeric" maxLength={6} placeholder={t("w.code")} value={code}
+          onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} />
+      </div>
+      <div className="mt-2 flex flex-wrap gap-2">
+        <button type="button" disabled={!ready || !addr.trim()}
+          className="rounded-md bg-accent px-3 py-1.5 text-xs font-semibold text-carbon disabled:opacity-40"
+          onClick={() => run(() => api.addWithdrawAddress(pw, code, addr.trim(), label.trim()).then(() => { setAddr(""); setLabel(""); }))}>
+          {t("al.add")}
+        </button>
+        <button type="button" disabled={!ready}
+          className="rounded-md border border-line px-3 py-1.5 text-xs hover:bg-raised disabled:opacity-40"
+          onClick={() => run(() => api.setWithdrawAllowlist(pw, code, !data.enabled))}>
+          {data.enabled ? t("al.turn_off") : t("al.turn_on")}
+        </button>
+      </div>
+      <p className="mt-2 text-[11px] text-faint">{totp ? t("al.need") : t("w.need_2fa")}</p>
+      {msg && <span className={`text-xs ${msg.ok ? "text-bull" : "text-bear"}`}>{msg.text}</span>}
+    </section>
+  );
+}
+
 function WalletCard({ a, onDone, totp, lockHours }: { a: MyAccount; onDone: () => void; totp: boolean; lockHours: number }) {
   const { t, srv } = useT();
   const [pw, setPw] = useState("");
@@ -765,6 +840,7 @@ function Page() {
           <SettingsCard a={a} onSaved={() => load()} />
           <WalletCard a={a} onDone={() => load()} totp={data!.security.totp_enabled}
             lockHours={data!.security.withdraw_lock_hours} />
+          <AllowlistCard totp={data!.security.totp_enabled} />
           <TelegramCard me={data!} onDone={() => load()} />
           <SecurityCard me={data!} onDone={() => load()} />
           <section className="card">

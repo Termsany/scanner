@@ -866,7 +866,7 @@ export interface PublicTerms {
 
 export interface Me {
   user: { email: string; name: string; status: "pending" | "active" | "blocked"; lang?: "ar" | "en" };
-  security: { totp_enabled: boolean; withdraw_lock_hours: number };
+  security: { totp_enabled: boolean; withdraw_lock_hours: number; withdraw_allowlist?: boolean };
   telegram: { linked: boolean; daily: boolean };
   account: MyAccount | null;
 }

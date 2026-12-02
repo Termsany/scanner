@@ -191,7 +191,8 @@ export function AdminSignIn({ onDone }: { onDone: () => void }) {
 
 /** Top-bar account menu for the operator: who is signed in, change password, sign out. */
 export function AdminMenu() {
-  const [me, setMe] = useState<{ email: string | null; via: string; totp_enabled?: boolean } | null>(null);
+  const [me, setMe] = useState<{ email: string | null; via: string; totp_enabled?: boolean;
+    mfa_session?: boolean; mfa_required?: boolean } | null>(null);
   const [open, setOpen] = useState(false);
   const [pwOpen, setPwOpen] = useState(false);
   const [tfOpen, setTfOpen] = useState(false);
@@ -211,7 +212,19 @@ export function AdminMenu() {
   }, [open]);
   if (!me) return null;
   return (
-    <div className="relative shrink-0" ref={ref}>
+    <div className="relative flex shrink-0 items-center gap-2" ref={ref}>
+      {me.mfa_required && (
+        // ADMIN_REQUIRE_2FA: admin pages answer only to a session signed in with a code or a passkey
+        <button type="button"
+          onClick={async () => {
+            if (!me.totp_enabled) setTfOpen(true);
+            else { await adminSignOut(); window.location.reload(); }
+          }}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-gold/60 bg-gold-soft px-2.5 py-1.5 text-xs font-semibold text-gold">
+          <ShieldCheck className="size-4" />
+          {me.totp_enabled ? "Sign in again with your code" : "Turn on two-step codes (required)"}
+        </button>
+      )}
       <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}
         className="inline-flex items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-sm text-muted hover:text-ink">
         <UserRound className="size-4" />

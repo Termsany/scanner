@@ -312,7 +312,8 @@ export const api = {
     }),
 
   adminStatus: () => request<{ has_admin: boolean }>("/api/live/admin/status"),
-  adminMe: (password?: string) => request<{ email: string | null; via: string; totp_enabled?: boolean }>("/api/live/admin/me",
+  adminMe: (password?: string) => request<{ email: string | null; via: string; totp_enabled?: boolean;
+    mfa_session?: boolean; mfa_required?: boolean }>("/api/live/admin/me",
     password ? adm(password) : { credentials: "include" }),
   adminSetup: (current_password: string, email: string, password: string) =>
     request<{ ok: boolean; email: string }>("/api/live/admin/setup", {
@@ -353,6 +354,26 @@ export const api = {
   mySettings: (body: Record<string, unknown>) =>
     request<{ settings: MySettings }>("/api/me/account", {
       method: "PATCH", credentials: "include", body: JSON.stringify(body),
+    }),
+
+  withdrawAddresses: () =>
+    request<{ enabled: boolean; cooldown_hours: number;
+      addresses: { id: number; address: string; label: string; active_at: string; active: boolean }[] }>(
+      "/api/me/withdraw-addresses", { credentials: "include" }),
+
+  addWithdrawAddress: (password: string, code: string, address: string, label: string) =>
+    request<{ id: number }>("/api/me/withdraw-addresses", {
+      method: "POST", credentials: "include", body: JSON.stringify({ password, code, address, label }),
+    }),
+
+  removeWithdrawAddress: (id: number, password: string, code: string) =>
+    request<{ ok: boolean }>(`/api/me/withdraw-addresses/${id}/remove`, {
+      method: "POST", credentials: "include", body: JSON.stringify({ password, code }),
+    }),
+
+  setWithdrawAllowlist: (password: string, code: string, enabled: boolean) =>
+    request<{ enabled: boolean }>("/api/me/withdraw-allowlist", {
+      method: "POST", credentials: "include", body: JSON.stringify({ password, code, enabled }),
     }),
 
   revealKey: (password: string, code: string) =>
