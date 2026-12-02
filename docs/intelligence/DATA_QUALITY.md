@@ -22,6 +22,17 @@
 | Graph and clusters only use relationships known at `t` | `sm.graph`, `sm.cluster` | `test_historical_graph_never_uses_later_relationships` |
 | Copy delays the price data cannot resolve are `unavailable`, never interpolated | `sm.copyability` | `test_minute_candles_never_answer_second_level_delays` |
 | String lengths enforced on PostgreSQL (SQLite does not) | CI `intel-integration` job | `test_pg_capture_and_smart_money_engine` |
+| Discovery events and ticks idempotent across restarts; duplicates counted | `early.ingest` | `test_duplicates_are_stored_once_and_out_of_order_items_keep_their_times` |
+| Provisional (processed / provider) events upgraded by a confirmed source for the same transaction | `early.ingest.write` | `test_confirmed_source_upgrades_provisional_events_of_the_same_transaction` |
+| Disconnects, tap overflow, restarts and tick-budget overflow become gap rows, never silence | `early.ingest.gaps` | `test_reconnects_restarts_overflow_and_tick_budget_become_gap_rows` |
+| Block time never guessed: receipt-time events are "not measurable" for source delay | `early.latency` | `test_latency_compares_sources_on_the_same_tokens_and_never_guesses_block_time` |
+| Exact u64 reserves and Decimal prices; missing SOL/USD leaves price_usd NULL with a flag | `early.normalize` | `test_curve_state_is_parsed_exactly_and_missing_sol_price_stays_null`, `test_pg_early_discovery_engine_and_exact_tick_units` |
+| Stale (lower slot) and abnormal (20×) ticks kept but excluded | `early.ticks` | `test_stale_and_abnormal_ticks_are_flagged_not_used` |
+| Momentum windows only from sources fine enough; gaps make a window unavailable; holder growth unavailable | `early.momentum` | `test_momentum_respects_source_resolution_and_gaps` |
+| First buyers judged with wallet state as of launch | `early.first_buyers`, `early.engine._wallet_views` | `test_first_buyers_are_judged_with_wallet_state_at_launch` |
+| Deployer history only from outcomes known before the launch | `early.deployer` | `test_deployer_history_never_uses_outcomes_learned_later` |
+| Unknown risk is not safe (raises the floor) | `early.score.risk_score` | `test_scores_treat_missing_data_as_unknown_not_safe` |
+| SOL price points stored once (conflict target = unique constraint) | `sm.sync.record_sol_price` | `test_sol_price_points_are_stored_once` |
 
 ## Known biases and how V2 handles them
 
@@ -46,9 +57,18 @@
 * **Price at detection.** V1 `wallet_trades` are priced by DexScreener when the tracker saw them. V2 keeps SOL-quoted
   trades exact in lamports and values USD from a recorded SOL price series (within 15 min), flagged otherwise.
 
+* **Early discovery coverage.** Only tokens the paper curve engine watches are streamed. Wallet-level features
+  (first buyers, wash, bundles, concentration) are `available: false` elsewhere and risk dimensions stay unknown,
+  so unstreamed tokens can never look "clean". Receipt time stands in for block time on most early events.
+* **Liquidity removal vs migration.** A removal within 10 minutes of graduation is a migration, not a rug.
+
 ## Monitoring
 
 `GET /api/research/health` (dashboard: Research → Pipeline health): ingestion throughput (1h / 24h), freshness
 (last observation, last outcome), missing-feature rate (24h), provider failures and rate limits by provider,
 duplicates, dropped captures, outcome backlog (tracking / overdue), backtest queue and durations, row counts per
 table (storage growth), worker heartbeats and checkpoints.
+
+Early discovery: `GET /api/research/early/overview` (Research → Early discovery): tap received / dropped per
+source and backlog, open and recent coverage gaps, events, decisions and lifecycle in 24 h, engine heartbeat;
+`/api/research/early/db` gives the research engines' step timings and pool limits.

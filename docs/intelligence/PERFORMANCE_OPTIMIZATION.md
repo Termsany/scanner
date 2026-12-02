@@ -1,0 +1,90 @@
+# Performance optimization: research vs. the scanner (Phase 5, §2)
+
+## What was wrong (root causes, found in the Phase 3/4 benchmark)
+
+1. **Shared pool.** Research used the scanner's own SQLAlchemy pool, so a long research step could hold a
+   connection the scanner needed.
+2. **Whole-step transactions.** Capture and the Smart Money engine wrote a full step in one transaction. On SQLite
+   this held the single writer lock for up to 14 s. The outcome tracker held a transaction open across DexScreener
+   HTTP calls.
+3. **N+1 queries.** Attribution and token scoring looked up registry state, metrics and clusters once per row.
+4. **CPU on the event loop.** The scanner worker runs everything on one asyncio loop: the scanner, LiveTrader
+   (real money), the paper engines and the research engines. Wallet evaluation, graph building, clustering and
+   capture record building ran on that loop. INSERT statements were compiled per chunk.
+
+## What changed
+
+| Fix | Where |
+|---|---|
+| Separate research pool: 2 connections, no overflow. On PostgreSQL also `statement_timeout` 15 s, `lock_timeout` 2 s, `idle_in_transaction_session_timeout` 60 s and `application_name=sirb-intel`. | `app/intel/db.py` |
+| Short transactions: one commit per `INTEL_BATCH_ROWS` (250), with the cursor committed alongside its rows | engine steps, attribution, token scores, copy outcomes |
+| No transaction across network calls: the outcome tracker reads ids, fetches prices with no session open, then writes each batch | `app/intel/outcomes.py` |
+| Batched point-in-time lookups (one query per batch, then bisect in memory) | `app/intel/sm/pit.py` |
+| Event-loop pacing: yield every 4 ms of work; 20 ms pause between batches | `app/intel/pace.py` |
+| CPU-heavy work in a worker process (spawn); falls back to a thread when arguments do not pickle or the pool breaks | `pace.offload`, `INTEL_OFFLOAD` |
+| One cached Core INSERT, executemany + `RETURNING`, 200 rows per chunk, yielding between chunks | `app/intel/store.py` |
+| Indexes for the hot research reads | `ix_intel_sm_tx_chain_time`, `ix_intel_sm_edge_avail`, `ix_intel_sm_entry_detected` |
+
+The early-discovery engine (Phase 5/6) follows the same rules. It uses the research pool, holds a lease, runs
+bounded passes and short transactions, and keeps a bounded tap queue.
+
+## Results: PostgreSQL 16, GitHub runner (2 vCPU), synthetic, median of 3 runs
+
+Measured in CI run 46931603684 (`bench/intel_bench.py --only contention`, compared with `bench/compare.py`). The
+"before" column is commit 3e2105d, checked out and run on the same runner in the same job.
+
+| Metric | Before (3e2105d) | After, thread offload | After, process offload (default) |
+|---|---|---|---|
+| Scanner cycle p50 while research runs | 10.1 ms | 10.8 ms | 10.2 ms |
+| Scanner cycle p95 while research runs | **88.8 ms** | 42.4 ms | **46.4 ms** |
+| Scanner cycle max | 432 ms | 163 ms | 277 ms |
+| Scanner cycle p95 when idle (same run) | 13.7 ms | 17.8 ms | 12.2 ms |
+| Event-loop lag p99 while research runs | **108 ms** | 29 ms | **13 ms** |
+| Event-loop lag max | 281 ms | 129 ms | 115 ms |
+| One Smart Money engine pass | 12.8 s | 3.6 s | 4.8 s |
+
+A "scanner cycle" is 8 reads, 1 write and about 3 ms of CPU, run on the same loop as research.
+
+Other measurements:
+
+* **Hand-over** from the scanner cycle to capture: p50 24 µs, p95 43 µs. Target: under 1 ms. **Met.**
+* **Memory:** heap 25 KB after 10 passes and 26 KB after 40. Stable.
+* **Queues:**
+  - The capture queue and the discovery tap are bounded.
+  - Overflow is counted. It becomes `captures_dropped_24h` for capture and a `tap_overflow` gap row for the tap.
+  - Nothing is lost silently.
+
+## Targets
+
+| Target | Result |
+|---|---|
+| Hand-over p95 under 1 ms | **met**: 43 µs |
+| No silent capture loss, no unbounded queue, stable memory | **met** |
+| Ordinary query p95 under load below 20 ms, or at most 2× idle | **not met**: 46 ms vs. 12 ms idle (3.8×). It was 88.8 ms (6.5×) before. |
+| Scanner cycle p95 degradation below 5 % | **not met** |
+
+## Why the last two targets are not met (bottleneck)
+
+* **One event loop for everything.** The scanner, the live trader, the paper engines and research all share one
+  asyncio loop. Moving CPU to a worker process (lag p99 108 → 13 ms) cut the loop stall. What remains is I/O on
+  the same loop and the same database: a research write and a scanner read still queue behind each other inside
+  PostgreSQL and asyncpg.
+* **A 2-vCPU runner.** The worker process, PostgreSQL and the benchmark share two cores. Production hardware
+  differs, so staging must measure it.
+* **SQLite** (local development) has a single writer. Contention there is structural; it is not a production
+  concern.
+
+The remaining step is to run research in **its own process**. That means a separate `intel-worker` service with
+its own event loop, reading the tap through Redis streams instead of process memory. That is an architecture
+change to the deployment, so it is left for review and not done on this branch. Until then:
+
+* every research flag stays off;
+* in staging, compare `scanner_runs` cycle time and live-order latency with and without research before
+  turning anything on.
+
+## Settings
+
+`INTEL_DB_POOL_SIZE` (2), `INTEL_DB_POOL_TIMEOUT` (10 s), `INTEL_DB_STATEMENT_TIMEOUT_MS` (15000),
+`INTEL_DB_LOCK_TIMEOUT_MS` (2000), `INTEL_DB_IDLE_TX_TIMEOUT_MS` (60000), `INTEL_BATCH_ROWS` (250),
+`INTEL_YIELD_MS` (4), `INTEL_PAUSE_MS` (20), `INTEL_OFFLOAD` (process | thread | inline),
+`INTEL_OFFLOAD_WORKERS` (1).

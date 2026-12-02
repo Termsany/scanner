@@ -20,6 +20,7 @@ Correctness rules:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -229,7 +230,12 @@ class Ingestor:
         items, marks = self.tap.drain(int(self.s.intel_discovery_drain_max))
         out["items"] = len(items)
         self.stats["items"] += len(items)
-        evs, tks = self.normalize(items)
+        evs, tks = [], []
+        for i in range(0, len(items), 250):            # yield the shared event loop between chunks
+            e, t = self.normalize(items[i:i + 250])
+            evs += e
+            tks += t
+            await asyncio.sleep(0)
         w = await self.write(session, evs, tks)
         out.update(w)
         out["gaps"] = await self.gaps(session, marks)

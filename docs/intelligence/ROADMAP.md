@@ -25,19 +25,44 @@ See `SMART_MONEY_V2.md`. No accuracy claim yet: it needs data collected with it 
 Turn-on order: staging `INTEL_SM_ENABLED=true` (no RPC) → check scanner cycle time and health → only then
 `INTEL_SM_SYNC_ENABLED=true` with the default budgets → let validation groups reach their minimum sizes.
 
-## Phase 5: Early Discovery and Anti-Manipulation Intelligence (recommended next)
+## Phase 5 & 6: Early Discovery and Anti-Manipulation (done on this branch, shadow, off)
 
-Why: Smart Money V2 can only rank wallets that already traded; the copy-latency study shows how much edge is lost
-to delay, so the next gain is seeing good tokens earlier and avoiding manufactured ones.
+* DB contention fixed and measured: own research pool, short transactions, batching, event-loop pacing, CPU in a
+  worker process. Scanner p95 under load 88.8 → 46.4 ms; event-loop lag p99 108 → 13 ms
+  (`PERFORMANCE_OPTIMIZATION.md`). The p95 targets are not met yet; the remaining step is a separate research
+  worker process.
+* Read-only tap on existing streams; normalized events; latency; ticks with retention and bars; momentum;
+  lifecycle; first buyers; manipulation indicators; deployer reputation; early and risk scores; shadow signals;
+  validation; dashboard tab. See `EARLY_DISCOVERY.md`, `TICK_DATA.md`, `ANTI_MANIPULATION.md`,
+  `DEPLOYER_REPUTATION.md`.
 
-Scope:
-* Early discovery: new-pool and first-trade streams (budgeted), time-to-first-detection as a measured metric,
-  the first N buyers' quality from the V2 registry as a feature.
-* Anti-manipulation: wash-trading and self-trading detection from the wallet graph, bundled launches (same-slot
-  buys from one funder), sniper concentration, fake volume vs. unique-wallet volume, liquidity pull patterns.
-* Deployer and funding-source reputation over time (point-in-time), extending the insider indicators.
-* Tick-level (on-chain swap) price paths for the first minutes, so 1–20 s copy delays become measurable.
-* Same discipline: shadow first, versioned, chronological validation, no claim without CIs.
+Turn-on order:
+
+1. Staging: `INTEL_DISCOVERY_ENABLED=true`, with the curve engine running, for 24 h. Check tap drops, gaps,
+   `scanner_runs` cycle time and live-order latency.
+2. Then `INTEL_EARLY_ENABLED=true`. Watch `/api/research/early/db` step timings.
+3. Let shadow signals and near-misses collect outcomes until the validation groups reach 30.
+
+No accuracy claim until then.
+
+## Phase 7: Entry Timing Intelligence and Alpha Scoring V2 (recommended next)
+
+Why: early discovery tells *what* and *how early*; the copy-latency and tick data tell *how much edge decays per
+second*. The next step is *when* to enter, and a scoring model that combines the validated parts.
+
+* **Entry timing:**
+  - entry windows from tick paths: first pullback after an accumulation burst, curve-progress bands, post-graduation
+    re-entry;
+  - each window measured with copy costs at 1–20 s.
+* **Alpha Scoring V2:**
+  - a versioned research score from the V1 components, SM V2, the early score and the risk score;
+  - weights fitted only on walk-forward training folds, with purging, embargo and ablation;
+  - compared with V1 on identical candidates.
+* **Infrastructure:**
+  - move research to its own worker process (Redis stream for the tap) to meet the contention targets;
+  - add holder snapshots if a budgeted provider becomes available.
+* **Discipline:** shadow first; nothing reaches live trading without a reviewed, statistically defensible result
+  and explicit approval.
 
 ## Later
 

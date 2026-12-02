@@ -297,6 +297,113 @@ async def bench_contention(url: str, rng) -> dict:
             "sm_engine_errors": [k for k, v in sm_out.items() if isinstance(v, dict) and "error" in v]}
 
 
+async def bench_early_contention(url: str, rng, tokens: int = 200, trades: int = 30) -> dict:
+    """Scanner-like cycles idle and while the early-discovery engine ingests a synthetic stream (creates, trades,
+    curve updates for `tokens` tokens) and evaluates them. Same scanner cycle and lag monitor as above."""
+    import base64
+    import struct
+
+    from app import discovery_tap
+    from app.intel.early.engine import EarlyEngine
+    from app.models import Token
+
+    eng, sf = await fresh(url)
+    ieng, isf, _pool = research_factory(url)
+    isf = isf or sf
+    async with sf() as s:
+        for i in range(400):
+            s.add(Token(chain=Chain.solana, address=f"Seed{i:040d}", symbol="S"))
+        await s.commit()
+    now = T0 + timedelta(minutes=10)
+    tap = discovery_tap.Tap(200_000)
+
+    def put(source, kind, at, **data):
+        tap.q.append({"seq": 0, "source": source, "kind": kind, "wall": at.timestamp(), "mono": 0.0, "data": data})
+
+    for k in range(tokens):                    # generated before timing
+        mint = f"BenchMint{k:035d}"
+        t0 = T0 + timedelta(seconds=k)
+        put("pumpportal", "create", t0, msg={"txType": "create", "mint": mint, "traderPublicKey": f"Dev{k}",
+                                              "signature": f"c{k}", "initialBuy": 1e7, "solAmount": 0.5})
+        for j in range(trades):
+            at = t0 + timedelta(seconds=1 + j * 3)
+            side = "buy" if rng.random() < 0.7 else "sell"
+            put("pumpportal", side, at, msg={"txType": side, "mint": mint, "traderPublicKey": f"W{rng.randrange(500)}",
+                                             "signature": f"s{k}-{j}", "solAmount": round(rng.uniform(0.05, 2), 4),
+                                             "tokenAmount": round(rng.uniform(1e5, 5e6), 2)})
+            raw = b"\0" * 8 + struct.pack("<QQQQQ", 10 ** 15, 30 * 10 ** 9 + j * 10 ** 9, 7 * 10 ** 14 - j * 10 ** 12,
+                                          j * 10 ** 9, 10 ** 15) + b"\0"
+            put("helius_curve", "curve_account", at, mint=mint, data=base64.b64encode(raw).decode(), slot=1000 + j)
+    st = get_settings().model_copy(update={"intel_early_enabled": True, "intel_early_tokens_per_pass": 300})
+    errors = {"idle": 0, "busy": 0}
+
+    async def scanner_cycle(tag: str) -> float:
+        from sqlalchemy.exc import OperationalError
+
+        t = time.perf_counter()
+        try:
+            async with sf() as s:
+                for _ in range(8):
+                    await s.execute(select(Token.id).where(Token.chain == Chain.solana,
+                                                           Token.address == f"Seed{rng.randrange(400):040d}"))
+                s.add(Token(chain=Chain.solana, address=f"Scan{rng.random():.12f}"[:44], symbol="S"))
+                await s.commit()
+        except OperationalError:
+            errors[tag] += 1
+        x = 0.0
+        for k in range(30_000):
+            x += k * 0.5
+        return (time.perf_counter() - t) * 1000
+
+    lags: dict[str, list] = {"idle": [], "busy": []}
+    phase = ["idle"]
+    stop = asyncio.Event()
+
+    async def lag_monitor():
+        while not stop.is_set():
+            t = time.perf_counter()
+            await asyncio.sleep(0.01)
+            lags[phase[0]].append(max(0.0, (time.perf_counter() - t) * 1000 - 10))
+
+    mon = asyncio.create_task(lag_monitor())
+    idle = [await scanner_cycle("idle") for _ in range(80)]
+    phase[0] = "busy"
+    done = asyncio.Event()
+
+    async def load():
+        try:
+            t = time.perf_counter()
+            r = await EarlyEngine(st, isf, tap, clock=lambda: now).run_once(now)
+            return time.perf_counter() - t, r
+        finally:
+            done.set()
+
+    async def busy_cycles():
+        out = []
+        while not done.is_set() or len(out) < 80:
+            out.append(await scanner_cycle("busy"))
+        return out
+
+    (secs, r), busy = await asyncio.gather(load(), busy_cycles())
+    stop.set()
+    await mon
+    await eng.dispose()
+    if ieng is not None:
+        await ieng.dispose()
+
+    def summ(xs):
+        return {"n": len(xs), "p50": pct(xs, .5), "p95": pct(xs, .95), "p99": pct(xs, .99),
+                "max": round(max(xs), 3) if xs else None}
+    p95i, p95b = pct(idle, .95), pct(busy, .95)
+    return {"stream_items": tokens * (1 + 2 * trades), "tokens": tokens,
+            "scanner_cycle_ms_idle": summ(idle), "scanner_cycle_ms_with_early": summ(busy),
+            "scanner_cycle_p95_degradation_pct": round((p95b / p95i - 1) * 100, 1) if p95i else None,
+            "event_loop_lag_ms_idle": summ(lags["idle"]), "event_loop_lag_ms_with_early": summ(lags["busy"]),
+            "scanner_errors": errors, "early_pass_s": round(secs, 3), "early_steps_s": r.get("_timing_s"),
+            "early_evaluated": (r.get("evaluate") or {}).get("scores"),
+            "early_errors": [k for k, v in r.items() if isinstance(v, dict) and "error" in v]}
+
+
 async def bench_memory(rng) -> dict:
     """Python heap growth over 40 capture builds (steady state: should stay flat)."""
     import gc
@@ -343,17 +450,20 @@ async def main() -> None:
     ap.add_argument("--db", default=None)
     ap.add_argument("--cycles", type=int, default=60)
     ap.add_argument("--out", default=None)
-    ap.add_argument("--only", default=None, help="contention: run only the contention benchmark")
+    ap.add_argument("--only", default=None, help="contention | early: run only that benchmark")
     a = ap.parse_args()
     url = a.db or "sqlite+aiosqlite:///" + os.path.join(tempfile.mkdtemp(), "bench.db").replace("\\", "/")
     rng = random.Random(42)
     out = {"synthetic": True, "note": "synthetic workload on this machine; not a production measurement",
            "db": url.split("://")[0], "python": sys.version.split()[0]}
-    if a.only != "contention":
+    if a.only is None:
         out["handover"] = await bench_handover(rng)
         out["capture"] = await bench_capture(url, a.cycles, rng)
-    out["contention"] = await bench_contention(url, rng)
-    if a.only != "contention":
+    if a.only in (None, "contention"):
+        out["contention"] = await bench_contention(url, rng)
+    if a.only in (None, "early"):
+        out["early_contention"] = await bench_early_contention(url, rng)
+    if a.only is None:
         out["memory"] = await bench_memory(rng)
     txt = json.dumps(out, indent=1, default=str)
     print(txt)

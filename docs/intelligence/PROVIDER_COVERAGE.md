@@ -35,3 +35,25 @@ counts (COMPLETE / DATA_UNAVAILABLE / EXPIRED), first and last event. Gaps from 
 Outcome tracker: ~5,600 concurrently tracked tokens under the default profile; by cadence about 500k price points
 a day → ~16,700 DexScreener calls/day (30 per call) ≈ 12/min average, bursts capped at 60/min. The scanner keeps
 the remaining ~220/min of the pairs budget.
+
+## Early discovery (Phase 5/6): providers, budgets and reliability (§20)
+
+| Provider | Use | Budget / protection | Free-tier note |
+|---|---|---|---|
+| PumpPortal WebSocket | creates, trades, migrations | **no new connection**: the curve / graduation engines' existing sockets are tapped (multiplexing); their reconnect backoff applies | the trade stream covers only tokens the curve engine subscribes to |
+| Helius WebSocket (bonding-curve accounts) | exact curve state per slot | same: existing subscriptions only, subscription limits are the curve engine's | processed commitment |
+| Solana public RPC (`SOLANA_RPC_URL`, never `LIVE_RPC_URL`) | block time for a 5 % sample of creations | shared Redis budget `solana_rpc` (`INTEL_SM_RPC_PER_MINUTE`, research stops at per-minute − `INTEL_SM_RPC_SCANNER_RESERVE`); local cap `INTEL_DISCOVERY_RPC_PER_MINUTE` without Redis; circuit breaker | public endpoint rate limits; lookups are skipped, never queued, when refused |
+| DexScreener | pool creation (from the scanner's snapshots) and inferred liquidity drops (from the outcome tracker's points) | no extra calls: stored rows are read through cursors | 30 s cache |
+
+* **Backpressure.** The tap is a bounded deque (`INTEL_DISCOVERY_TAP_MAX`). When research falls behind, the oldest
+  items are dropped, counted per source, and recorded as `tap_overflow` gaps. `emit` never blocks the feed.
+* **Prioritization.** Scanner-critical requests keep the RPC reserve. Research requests use `try_take` (never
+  wait); a refused request is skipped.
+* **Incremental synchronization.** Stored sources use persistent cursors (`early:derive:*`); the tap's position
+  is checkpointed (`early:ingest`).
+* **Storage budgets.** At most `INTEL_TICK_MAX_PER_MINUTE` ticks are stored per minute (overflow counted as a gap).
+  Ticks are kept 48 h, then become one-minute bars (kept 30 days).
+* **Health.** `/api/research/early/overview` shows per-source received / dropped counts, backlog, and open gaps.
+
+Unavailable with the current providers: holder counts and distributions, LP-holder lists, token transfers between
+wallets, and block times for streamed trades (receipt time is used and labelled).
