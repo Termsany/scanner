@@ -12,13 +12,16 @@ from typing import Annotated, Any
 
 import httpx
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel  # noqa: F401
+
+from app.risk import StrictIn
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.db import get_session
-from app.models import LivePosition, TradingAccount, User
+from app.models import LivePosition, TradingAccount, User, Withdrawal
 from app.notify import tell_admin
 from app.users import (EMAIL_RE, COOKIE, CurrentUser, _DUMMY, audit, check_password, clear_cookie, cleared,
                        end_all_sessions, end_session, failed, hash_password, ip_of, new_session, password_problem,
@@ -39,7 +42,7 @@ def _enabled() -> None:
 
 
 # ---- sign up / in / out ------------------------------------------------------------
-class RegisterIn(BaseModel):
+class RegisterIn(StrictIn):
     email: str
     password: str
     name: str = ""
@@ -48,7 +51,7 @@ class RegisterIn(BaseModel):
     coupon: str | None = None
 
 
-class LoginIn(BaseModel):
+class LoginIn(StrictIn):
     email: str
     password: str
     code: str | None = None       # two-step code: required for an admin who turned them on
@@ -61,7 +64,7 @@ async def register(body: RegisterIn, request: Request, response: Response, sessi
     ip = ip_of(request)
     if not s.users_registration_open:
         raise HTTPException(403, "Sign-ups are closed")
-    if too_many("reg:" + ip):
+    if await too_many("reg:" + ip):
         raise HTTPException(429, "Too many sign-ups from here, try again later")
     email = body.email.strip().lower()
     if not EMAIL_RE.fullmatch(email):
@@ -74,9 +77,9 @@ async def register(body: RegisterIn, request: Request, response: Response, sessi
 
     if (await get_config(session, s))["enabled"] and not body.accept_terms:
         raise HTTPException(400, "Accept the fees and terms to sign up")
-    if body.coupon and body.coupon.strip() and too_many("coupon:" + ip):
+    if body.coupon and body.coupon.strip() and await too_many("coupon:" + ip):
         raise HTTPException(429, "Too many wrong codes, try again later")
-    failed("reg:" + ip)                       # counts sign-ups per IP (limits mass registration)
+    await failed("reg:" + ip)                       # counts sign-ups per IP (limits mass registration)
     user = User(email=email, name=body.name.strip()[:80], password_hash=hash_password(body.password),
                 lang="en" if body.lang == "en" else "ar",
                 terms_accepted_at=datetime.now(timezone.utc) if body.accept_terms else None)
@@ -89,7 +92,7 @@ async def register(body: RegisterIn, request: Request, response: Response, sessi
             await apply_coupon(session, user, body.coupon)
         except BillingError as exc:
             await session.rollback()
-            failed("coupon:" + ip)
+            await failed("coupon:" + ip)
             raise HTTPException(400, str(exc)) from None
     await audit(session, f"user:{user.id}", "register", email, ip=ip)
     token = await new_session(session, user)
@@ -103,15 +106,15 @@ async def register(body: RegisterIn, request: Request, response: Response, sessi
 async def login(body: LoginIn, request: Request, response: Response, session: Session) -> dict[str, Any]:
     _enabled()
     ip, email = ip_of(request), body.email.strip().lower()
-    if too_many("ip:" + ip, "em:" + email):
+    if await too_many("ip:" + ip, "em:" + email):
         raise HTTPException(429, "Too many wrong passwords, try again in 15 minutes")
     user = await user_by_email(session, email)
     if user is None:
         check_password(body.password, _DUMMY)
-        failed("ip:" + ip, "em:" + email)
+        await failed("ip:" + ip, "em:" + email)
         raise HTTPException(401, "Wrong email or password")
     if not check_password(body.password, user.password_hash):
-        failed("ip:" + ip, "em:" + email)
+        await failed("ip:" + ip, "em:" + email)
         await audit(session, f"user:{user.id}", "login_failed", ip=ip)
         await session.commit()
         raise HTTPException(401, "Wrong email or password")
@@ -121,8 +124,8 @@ async def login(body: LoginIn, request: Request, response: Response, session: Se
         # the password was right; the admin also needs the code from their authenticator app
         if not (body.code or "").strip():
             raise HTTPException(401, "Two-step code required")
-        _check_code(user, body.code, request)
-    cleared("ip:" + ip, "em:" + email)
+        await _check_code(session, user, body.code, request)
+    await cleared("ip:" + ip, "em:" + email)
     from datetime import datetime, timezone
 
     user.last_login_at = datetime.now(timezone.utc)
@@ -142,7 +145,7 @@ async def logout(response: Response, session: Session,
     return {"ok": True}
 
 
-class PasswordIn(BaseModel):
+class PasswordIn(StrictIn):
     current: str
     new: str
 
@@ -150,8 +153,7 @@ class PasswordIn(BaseModel):
 @router.post("/password")
 async def change_password(body: PasswordIn, user: CurrentUser, request: Request, response: Response,
                           session: Session) -> dict[str, bool]:
-    if not check_password(body.current, user.password_hash):
-        raise HTTPException(401, "Current password is wrong")
+    await _confirm(user, body.current, request)       # same lockout as every other password check
     if problem := password_problem(body.new):
         raise HTTPException(400, problem)
     user.password_hash = hash_password(body.new)
@@ -261,7 +263,7 @@ async def _my_billing(session: AsyncSession, a: TradingAccount, mode: str) -> di
                       for b in bills]}
 
 
-class CouponIn(BaseModel):
+class CouponIn(StrictIn):
     code: str
 
 
@@ -271,12 +273,12 @@ async def use_coupon(body: CouponIn, user: CurrentUser, request: Request, sessio
     from app.billing import BillingError, apply_coupon
 
     ip = ip_of(request)
-    if too_many("coupon:" + ip, f"coupon:u{user.id}"):
+    if await too_many("coupon:" + ip, f"coupon:u{user.id}"):
         raise HTTPException(429, "Too many wrong codes, try again later")
     try:
         c = await apply_coupon(session, user, body.code)
     except BillingError as exc:
-        failed("coupon:" + ip, f"coupon:u{user.id}")
+        await failed("coupon:" + ip, f"coupon:u{user.id}")
         raise HTTPException(400, str(exc)) from None
     await audit(session, f"user:{user.id}", "coupon", c.code, {"percent": c.percent, "months": c.months}, ip)
     await session.commit()
@@ -293,7 +295,7 @@ async def terms(session: Session) -> dict[str, Any]:
             "trial_days": cfg["trial_days"], "grace_days": cfg["grace_days"]}
 
 
-class MySettingsIn(BaseModel):
+class MySettingsIn(StrictIn):
     size_usd: float | None = None
     max_open_usd: float | None = None
     max_daily_loss_usd: float | None = None
@@ -317,7 +319,7 @@ async def edit_my_account(body: MySettingsIn, user: CurrentUser, request: Reques
         check_limits(size, max_open, loss, take, a.max_hold_hours)
         for v, cap, what in ((size, a.cap_size_usd, "entry per trade"), (max_open, a.cap_open_usd, "trading budget"),
                              (loss, a.cap_loss_usd, "max loss")):
-            if cap is not None and v > cap + 1e-9:
+            if cap is not None and not v <= cap + 1e-9:          # "not <=": a NaN is over every cap
                 raise AccountError(f"{what} can be at most ${cap:,.0f} for your account")
     except AccountError as exc:
         raise HTTPException(400, str(exc)) from None
@@ -340,7 +342,7 @@ async def _need_account(session: AsyncSession, user: User) -> TradingAccount:
     return a
 
 
-class ConfirmIn(BaseModel):
+class ConfirmIn(StrictIn):
     password: str
     code: str | None = None       # two-step code, when 2FA is on
 
@@ -356,8 +358,8 @@ async def reveal_key(body: ConfirmIn, user: CurrentUser, request: Request, sessi
     response.headers["Pragma"] = "no-cache"
 
     a = await _need_account(session, user)
-    _confirm(user, body.password, request)
-    _check_code(user, body.code, request)
+    await _confirm(user, body.password, request)
+    await _check_code(session, user, body.code, request)
     if withdraw_lock_left(user) > 0:
         raise HTTPException(423, "Key export is locked after a security reset")
     if a.key_revealed:
@@ -372,33 +374,33 @@ async def reveal_key(body: ConfirmIn, user: CurrentUser, request: Request, sessi
     return {"secret": secret, "pubkey": a.pubkey}
 
 
-def _confirm(user: User, password: str, request: Request) -> None:
+async def _confirm(user: User, password: str, request: Request) -> None:
     ip = ip_of(request)
-    if too_many("cf:" + str(user.id)):
+    if await too_many("cf:" + str(user.id)):
         raise HTTPException(429, "Too many wrong passwords, try again in 15 minutes")
-    if not check_password(password, user.password_hash):
-        failed("cf:" + str(user.id), "ip:" + ip)
+    if not check_password(password or "", user.password_hash):
+        await failed("cf:" + str(user.id), "ip:" + ip)
         raise HTTPException(401, "Wrong password")
-    cleared("cf:" + str(user.id))
+    await cleared("cf:" + str(user.id))
 
 
-def _check_code(user: User, code: str | None, request: Request) -> None:
+async def _check_code(session: AsyncSession, user: User, code: str | None, request: Request) -> None:
+    """A valid two-step code, spent for good before anything else happens (no replay, no race)."""
     from app.accounts import decrypt_key
-    from app.users import totp_check
+    from app.users import consume_totp_step, totp_check
 
-    if too_many("totp:" + str(user.id)):
+    if await too_many("totp:" + str(user.id)):
         raise HTTPException(429, "Too many wrong codes, try again in 15 minutes")
     if not user.totp_enabled or not user.totp_secret_enc:
         raise HTTPException(403, "Turn on two-step codes first (Security, on this page)")
     step = totp_check(decrypt_key(get_settings(), user.totp_secret_enc), code or "", user.totp_last_step)
-    if step is None:
-        failed("totp:" + str(user.id), "ip:" + ip_of(request))
+    if step is None or not await consume_totp_step(session, user, step):
+        await failed("totp:" + str(user.id), "ip:" + ip_of(request))
         raise HTTPException(401, "Wrong or already used code: wait for the next one in your authenticator app")
-    user.totp_last_step = step
-    cleared("totp:" + str(user.id))
+    await cleared("totp:" + str(user.id))
 
 
-class SellIn(BaseModel):
+class SellIn(StrictIn):
     share: float
 
 
@@ -420,7 +422,7 @@ async def sell_mine(position_id: int, body: SellIn, user: CurrentUser, request: 
     return {"queued": True, "message": note}
 
 
-class WithdrawIn(BaseModel):
+class WithdrawIn(StrictIn):
     password: str
     code: str | None = None       # two-step code (required)
     to: str
@@ -440,8 +442,8 @@ async def withdraw(body: WithdrawIn, user: CurrentUser, request: Request, sessio
     from app.users import withdraw_lock_left
 
     a = await _need_account(session, user)
-    _confirm(user, body.password, request)
-    _check_code(user, body.code, request)
+    await _confirm(user, body.password, request)
+    await _check_code(session, user, body.code, request)
     await session.commit()                       # the code is spent even if the withdrawal stops below
     if (left := withdraw_lock_left(user)) > 0:
         raise HTTPException(423, f"Withdrawals are locked for {left:.0f} more hours after a password or "
@@ -459,6 +461,8 @@ async def withdraw(body: WithdrawIn, user: CurrentUser, request: Request, sessio
     async with _withdraw_lock:
         x = JupiterExecutor(s, live=True, private_key=private_key_for(a, s))
         try:
+            # 1. an earlier withdrawal still in flight is settled on-chain first, never sent again blindly
+            await _settle_withdrawals(session, x, a.name)
             bal = int(round(await x.sol_balance() * LAMPORTS))
             keep = FEE_LAMPORTS + (KEEP_WITH_OPEN if open_n else 0)
             room = bal - keep
@@ -466,30 +470,70 @@ async def withdraw(body: WithdrawIn, user: CurrentUser, request: Request, sessio
             if amount <= 0 or amount > room:
                 raise HTTPException(400, f"You can send at most {max(room, 0) / LAMPORTS:.4f} SOL"
                                     + (" (0.01 SOL stays for the fees of your open positions)" if open_n else ""))
+            # 2. the intent is written first; the partial unique index allows one in flight per account, across
+            #    every API process
+            w = Withdrawal(account=a.name, user_id=user.id, to_address=to, lamports=amount, status="pending")
+            session.add(w)
             await audit(session, f"user:{user.id}", "withdraw_start", a.name,
                         {"to": to, "sol": amount / LAMPORTS}, ip_of(request))
-            await session.commit()
             try:
-                sig = await x.transfer_sol(to, amount)
-            except Exception as exc:
-                await audit(session, f"user:{user.id}", "withdraw_failed", a.name,
-                            {"to": to, "sol": amount / LAMPORTS, "error": str(exc)[:200]}, ip_of(request))
                 await session.commit()
-                await tell_admin(f"⚠️ Withdrawal by {user.email} [{a.name}] failed: {amount / LAMPORTS:.4f} SOL "
-                                 f"to {to}\n{str(exc)[:160]}")
+            except IntegrityError:
+                await session.rollback()
+                raise HTTPException(409, "Another withdrawal from this wallet is still being confirmed: "
+                                         "wait a minute and refresh") from None
+            # 3. signed, and the signature stored, before the broadcast
+            try:
+                raw, sig, last_valid = await x.sign_transfer(to, amount)
+            except Exception as exc:
+                w.status, w.error = "failed", f"not signed: {str(exc)[:200]}"
+                await session.commit()
                 raise HTTPException(502, f"Withdrawal failed: {str(exc)[:160]}") from None
-            await audit(session, f"user:{user.id}", "withdraw", a.name,
-                        {"to": to, "sol": amount / LAMPORTS, "sig": sig}, ip_of(request))
+            w.status, w.signature, w.last_valid_height = "sent", sig, last_valid
+            await session.commit()
+            # 4. broadcast; an unclear answer is "unknown", settled by the next request, never retried blindly
+            state = await x.broadcast_transfer(raw, sig, last_valid)
+            w.status = {"confirmed": "confirmed", "failed": "failed"}.get(state, "unknown")
+            details = {"to": to, "sol": amount / LAMPORTS, "sig": sig, "state": w.status}
+            if w.status == "failed":
+                await audit(session, f"user:{user.id}", "withdraw_failed", a.name, details, ip_of(request))
+                await session.commit()
+                await tell_admin(f"⚠️ Withdrawal by {user.email} [{a.name}] failed on-chain: "
+                                 f"{amount / LAMPORTS:.4f} SOL to {to}\nhttps://solscan.io/tx/{sig}")
+                raise HTTPException(502, "Withdrawal failed on-chain: nothing was sent")
+            await audit(session, f"user:{user.id}", "withdraw", a.name, details, ip_of(request))
             await session.commit()
             await tell_admin(f"💸 {user.email} [{a.name}] withdrew {amount / LAMPORTS:.4f} SOL to {to} "
-                             f"(IP {ip_of(request)})\nhttps://solscan.io/tx/{sig}")
-            return {"ok": True, "sol": amount / LAMPORTS, "signature": sig}
+                             f"({w.status}, IP {ip_of(request)})\nhttps://solscan.io/tx/{sig}")
+            return {"ok": True, "sol": amount / LAMPORTS, "signature": sig, "status": w.status,
+                    **({"message": "Sent, still confirming: check Solscan and do not send again"}
+                       if w.status == "unknown" else {})}
         finally:
             await x.close()
 
 
+async def _settle_withdrawals(session: AsyncSession, x: Any, account: str) -> None:
+    """Settle every in-flight withdrawal of `account` from the chain. Raises 409 while one may still land."""
+    rows = (await session.execute(select(Withdrawal).where(
+        Withdrawal.account == account, Withdrawal.status.in_(("pending", "sent", "unknown"))))).scalars().all()
+    for w in rows:
+        if w.signature is None:
+            # written but never signed (the process stopped in between): nothing can be on-chain
+            w.status, w.error = "failed", "stopped before signing"
+            continue
+        state = await x.tx_state(w.signature, w.last_valid_height)
+        if state == "pending":
+            await session.commit()
+            raise HTTPException(409, "Your last withdrawal is still being confirmed: check Solscan "
+                                     f"(https://solscan.io/tx/{w.signature}) and try again in a minute")
+        w.status = "confirmed" if state == "confirmed" else "failed"
+        if state == "expired":
+            w.error = "expired without landing"
+    await session.commit()
+
+
 # ---- forgot password ---------------------------------------------------------------
-class ForgotIn(BaseModel):
+class ForgotIn(StrictIn):
     email: str
 
 
@@ -500,9 +544,9 @@ async def forgot(body: ForgotIn, request: Request, session: Session) -> dict[str
 
     _enabled()
     ip = ip_of(request)
-    if too_many("fg:" + ip):
+    if await too_many("fg:" + ip):
         raise HTTPException(429, "Too many requests, try again later")
-    failed("fg:" + ip)
+    await failed("fg:" + ip)
     email = body.email.strip().lower()
     user = await user_by_email(session, email) if EMAIL_RE.fullmatch(email) else None
     if user is not None and user.status != "blocked":
@@ -521,7 +565,7 @@ async def forgot(body: ForgotIn, request: Request, session: Session) -> dict[str
     return {"ok": True, "message": "If this email is registered, a reset link is on its way."}
 
 
-class ResetIn(BaseModel):
+class ResetIn(StrictIn):
     token: str
     password: str
 
@@ -532,13 +576,13 @@ async def reset_password(body: ResetIn, request: Request, response: Response, se
 
     _enabled()
     ip = ip_of(request)
-    if too_many("rs:" + ip):
+    if await too_many("rs:" + ip):
         raise HTTPException(429, "Too many tries, try again later")
     if problem := password_problem(body.password):
         raise HTTPException(400, problem)
     user = await use_reset_token(session, body.token)
     if user is None or user.status == "blocked":
-        failed("rs:" + ip)
+        await failed("rs:" + ip)
         raise HTTPException(400, "This link is invalid, used or expired: ask for a new one")
     user.password_hash = hash_password(body.password)
     lock_withdrawals(user)
@@ -565,7 +609,7 @@ async def totp_setup(body: ConfirmIn, user: CurrentUser, request: Request, sessi
     from app.accounts import encrypt_key
     from app.users import qr_data_uri, totp_new_secret, totp_uri
 
-    _confirm(user, body.password, request)
+    await _confirm(user, body.password, request)
     if user.totp_enabled:
         raise HTTPException(409, "Two-step codes are already on")
     secret = totp_new_secret()
@@ -576,7 +620,7 @@ async def totp_setup(body: ConfirmIn, user: CurrentUser, request: Request, sessi
     return {"secret": secret, "uri": uri, "qr": qr_data_uri(uri)}
 
 
-class CodeIn(BaseModel):
+class CodeIn(StrictIn):
     code: str
 
 
@@ -589,9 +633,13 @@ async def totp_enable(body: CodeIn, user: CurrentUser, request: Request, session
         raise HTTPException(409, "Two-step codes are already on")
     if not user.totp_secret_enc:
         raise HTTPException(400, "Start the setup first")
+    if await too_many("totp:" + str(user.id)):
+        raise HTTPException(429, "Too many wrong codes, try again in 15 minutes")
     step = totp_check(decrypt_key(get_settings(), user.totp_secret_enc), body.code, None)
     if step is None:
+        await failed("totp:" + str(user.id), "ip:" + ip_of(request))
         raise HTTPException(401, "That code doesn't match: check the time on your phone and try the next code")
+    await cleared("totp:" + str(user.id))
     user.totp_enabled, user.totp_last_step = True, step
     await audit(session, f"user:{user.id}", "2fa_enabled", ip=ip_of(request))
     await session.commit()
@@ -599,7 +647,7 @@ async def totp_enable(body: CodeIn, user: CurrentUser, request: Request, session
     return {"ok": True}
 
 
-class DisableIn(BaseModel):
+class DisableIn(StrictIn):
     password: str
     code: str
 
@@ -608,8 +656,8 @@ class DisableIn(BaseModel):
 async def totp_disable(body: DisableIn, user: CurrentUser, request: Request, session: Session) -> dict[str, Any]:
     from app.users import lock_withdrawals
 
-    _confirm(user, body.password, request)
-    _check_code(user, body.code, request)
+    await _confirm(user, body.password, request)
+    await _check_code(session, user, body.code, request)
     user.totp_enabled, user.totp_secret_enc, user.totp_last_step = False, None, None
     lock_withdrawals(user)
     await audit(session, f"user:{user.id}", "2fa_disabled", ip=ip_of(request))
@@ -669,7 +717,7 @@ async def telegram_unlink(user: CurrentUser, request: Request, session: Session)
     return {"ok": True}
 
 
-class DailyIn(BaseModel):
+class DailyIn(StrictIn):
     daily: bool
 
 
@@ -680,7 +728,7 @@ async def telegram_daily(body: DailyIn, user: CurrentUser, session: Session) -> 
     return {"daily": body.daily}
 
 
-class LangIn(BaseModel):
+class LangIn(StrictIn):
     lang: str
 
 
@@ -693,7 +741,7 @@ async def set_lang(body: LangIn, user: CurrentUser, session: Session) -> dict[st
 
 
 # ---- passkeys ----------------------------------------------------------------------
-class PasskeyRegisterIn(BaseModel):
+class PasskeyRegisterIn(StrictIn):
     state: str
     credential: dict[str, Any]
     name: str = "Passkey"
@@ -708,7 +756,7 @@ async def passkey_register_options(body: ConfirmIn, user: CurrentUser, request: 
     from app.models import Passkey
     from app.passkeys import registration_options
 
-    _confirm(user, body.password, request)
+    await _confirm(user, body.password, request)
     have = (await session.execute(select(Passkey).where(Passkey.user_id == user.id))).scalars().all()
     if len(have) >= 10:
         raise HTTPException(400, "At most 10 passkeys: remove one first")
@@ -760,7 +808,7 @@ async def passkey_delete(passkey_id: int, body: ConfirmIn, user: CurrentUser, re
                          session: Session) -> dict[str, bool]:
     from app.models import Passkey
 
-    _confirm(user, body.password, request)
+    await _confirm(user, body.password, request)
     pk = await session.get(Passkey, passkey_id)
     if pk is None or pk.user_id != user.id:
         raise HTTPException(404, "No such passkey")
@@ -776,13 +824,13 @@ async def passkey_login_options(request: Request) -> dict[str, Any]:
     from app.passkeys import authentication_options
 
     _enabled()
-    if too_many("pk:" + ip_of(request)):
+    if await too_many("pk:" + ip_of(request)):
         raise HTTPException(429, "Too many tries, try again later")
     options, state = authentication_options()
     return {"options": options, "state": state}
 
 
-class PasskeyLoginIn(BaseModel):
+class PasskeyLoginIn(StrictIn):
     state: str
     credential: dict[str, Any]
 
@@ -797,7 +845,7 @@ async def passkey_login(body: PasskeyLoginIn, request: Request, response: Respon
 
     _enabled()
     ip = ip_of(request)
-    if too_many("pk:" + ip):
+    if await too_many("pk:" + ip):
         raise HTTPException(429, "Too many tries, try again later")
     got = take(body.state, "login")
     if got is None:
@@ -805,12 +853,12 @@ async def passkey_login(body: PasskeyLoginIn, request: Request, response: Respon
     cred_id = str(body.credential.get("id") or body.credential.get("rawId") or "")
     pk = (await session.execute(select(Passkey).where(Passkey.credential_id == cred_id))).scalars().first()
     if pk is None:
-        failed("pk:" + ip)
+        await failed("pk:" + ip)
         raise HTTPException(401, "This passkey is not registered here")
     try:
         v = verify_authentication(body.credential, got[0], base64url_to_bytes(pk.public_key), pk.sign_count)
     except Exception:
-        failed("pk:" + ip)
+        await failed("pk:" + ip)
         raise HTTPException(401, "The passkey could not be verified") from None
     user = await session.get(User, pk.user_id)
     if user is None or user.status == "blocked":
@@ -821,5 +869,5 @@ async def passkey_login(body: PasskeyLoginIn, request: Request, response: Respon
     await audit(session, f"user:{user.id}", "login_passkey", pk.name, ip=ip)
     await session.commit()
     set_cookie(response, token)
-    cleared("pk:" + ip)
+    await cleared("pk:" + ip)
     return {"ok": True, "status": user.status, "role": user.role}

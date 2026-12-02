@@ -15,7 +15,9 @@ from typing import Annotated, Any
 
 import httpx
 from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel  # noqa: F401
+
+from app.risk import StrictIn
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -27,31 +29,29 @@ from app.repository import utc
 router = APIRouter(prefix="/api/live", tags=["live"])
 Session = Annotated[AsyncSession, Depends(get_session)]
 
-FAIL_WINDOW = 15 * 60
-MAX_FAILS_PER_IP = 8
-_fails: dict[str, deque[float]] = defaultdict(deque)
+from app.users import _fails  # noqa: E402,F401  (one shared failure store; tests clear it)
 
 
 def _ip(request: Request) -> str:
-    # the API listens on 127.0.0.1 behind nginx, which sets X-Real-IP
-    return request.headers.get("x-real-ip") or (request.client.host if request.client else "unknown")
+    from app.users import ip_of
+
+    return ip_of(request)
 
 
-def _legacy_password_ok(request: Request, given: str | None) -> bool:
+async def _legacy_password_ok(request: Request, given: str | None) -> bool:
     """The old shared password (LIVE_DASHBOARD_PASSWORD), with the per-IP lockout. Raises on a wrong one."""
+    from app.users import cleared, failed, too_many
+
     expected = get_settings().live_dashboard_password
     if not expected:
         raise HTTPException(404, "Live dashboard is not configured")
-    ip, now = _ip(request), time.monotonic()
-    q = _fails[ip]
-    while q and now - q[0] > FAIL_WINDOW:
-        q.popleft()
-    if len(q) >= MAX_FAILS_PER_IP:
+    key = "adm:" + _ip(request)
+    if await too_many(key):
         raise HTTPException(429, "Too many wrong passwords, try again later")
     if not given or not hmac.compare_digest(given.encode(), expected.encode()):
-        q.append(now)
+        await failed(key)
         raise HTTPException(401, "Wrong password")
-    q.clear()
+    await cleared(key)
     return True
 
 
@@ -89,7 +89,7 @@ async def check_password(request: Request, session: Session,
         raise HTTPException(404, "Live dashboard is not configured")
     if not x_live_password:
         raise HTTPException(401, "Sign in first")
-    _legacy_password_ok(request, x_live_password)
+    await _legacy_password_ok(request, x_live_password)
 
 
 Auth = Annotated[None, Depends(check_password)]
@@ -109,7 +109,7 @@ async def admin_me(session: Session, _: Auth, alpha_session: Annotated[str | Non
             "totp_enabled": bool(user.totp_enabled) if user else False}
 
 
-class AdminSetupIn(BaseModel):
+class AdminSetupIn(StrictIn):
     current_password: str      # the old shared admin password (LIVE_DASHBOARD_PASSWORD)
     email: str
     password: str
@@ -125,7 +125,7 @@ async def admin_setup(body: AdminSetupIn, request: Request, response: Response, 
 
     if await _has_admin(session):
         raise HTTPException(409, "The admin login is already set up: sign in with it")
-    _legacy_password_ok(request, body.current_password)
+    await _legacy_password_ok(request, body.current_password)
     email = body.email.strip().lower()
     if not EMAIL_RE.fullmatch(email):
         raise HTTPException(400, "Enter a valid email")
@@ -384,7 +384,7 @@ async def holdings(request: Request, session: Session, _: Auth) -> dict[str, Any
     return {"mode": st["mode"], "accounts": out, "updated_at": datetime.now(timezone.utc).isoformat()}
 
 
-class HoldTargetIn(BaseModel):
+class HoldTargetIn(StrictIn):
     account: str
     mint: str
     share: float | None = 1.0
@@ -420,7 +420,7 @@ async def holdings_target(body: HoldTargetIn, request: Request, session: Session
     return {"ok": True, "message": note}
 
 
-class PeakIn(BaseModel):
+class PeakIn(StrictIn):
     mint: str
     since: int          # unix seconds: the high from then until now (when the position was opened)
 
@@ -498,7 +498,7 @@ async def paper_reset(strategy: str, session: Session, _: Auth) -> dict[str, Any
     return {"ok": True, "strategy": strategy, "reset_at": at.isoformat()}
 
 
-class PaperSwitchIn(BaseModel):
+class PaperSwitchIn(StrictIn):
     paused: bool | None = None          # no new paper trades (open ones are still managed)
     hidden: bool | None = None          # left off the /paper page
 
@@ -523,7 +523,7 @@ async def paper_switch(strategy: str, body: PaperSwitchIn, session: Session, _: 
 MAX_CUSTOM_CURVE = 12        # the owner's curve strategies switched on at once
 
 
-class CurveRuleIn(BaseModel):
+class CurveRuleIn(StrictIn):
     level: float                       # buy the first time the curve is this % sold
     exit_at: float | None = None       # sell all once the curve is this % sold
     tp_pct: float | None = None        # sell all once the price is up this %
@@ -598,7 +598,7 @@ async def curve_rule_create(body: CurveRuleIn, session: Session, _: Auth) -> dic
     return {"ok": True, "rule": _curve_rule_out(row)}
 
 
-class CurveRuleOnIn(BaseModel):
+class CurveRuleOnIn(StrictIn):
     enabled: bool
 
 
@@ -634,7 +634,7 @@ async def curve_rule_delete(rule_id: int, session: Session, _: Auth) -> dict[str
     return {"ok": True}
 
 
-class PauseIn(BaseModel):
+class PauseIn(StrictIn):
     paused: bool
 
 
@@ -647,7 +647,7 @@ async def pause(body: PauseIn, session: Session, _: Auth) -> dict[str, bool]:
     return {"paused": body.paused}
 
 
-class SellIn(BaseModel):
+class SellIn(StrictIn):
     share: float   # 0.25 | 0.5 | 1.0
 
 
@@ -662,7 +662,7 @@ async def sell(position_id: int, body: SellIn, session: Session, _: Auth) -> dic
     return {"queued": True, "message": note}
 
 
-class TargetIn(BaseModel):
+class TargetIn(StrictIn):
     target_pct: float | None = None   # sell `share` once the position is up this % (None = no target)
     share: float | None = 1.0         # 0.05 .. 1.0 of what is left
     stop_pct: float | None = None     # sell everything once it is down this % (negative or positive, read as down)
@@ -684,7 +684,7 @@ async def position_target(position_id: int, body: TargetIn, session: Session, _:
 
 
 # ---- price orders (/live, Orders tab): buy once a coin reaches a price ---------------------------------
-class OrderIn(BaseModel):
+class OrderIn(StrictIn):
     account: str
     mint: str
     condition: str                      # below (buy the dip) | above (buy the breakout)
@@ -724,6 +724,10 @@ async def place_order(body: OrderIn, request: Request, session: Session, _: Auth
         raise HTTPException(404, "No such account")
     http: httpx.AsyncClient = request.app.state.http
     mint = body.mint.strip()
+    from app.orders import MINT_RE
+
+    if not MINT_RE.match(mint):
+        raise HTTPException(400, "That is not a Solana coin address")     # before it goes into any provider URL
     meta = (await token_meta(http, [mint])).get(mint) or {} if mint else {}
     o, note = await create_order(
         session, body.account, mode, mint, meta.get("symbol"), body.condition, body.trigger_price,
@@ -789,7 +793,7 @@ async def overview(request: Request, session: Session, _: Auth) -> dict[str, Any
 
 
 # ---- accounts (/accounts page) ---------------------------------------------------
-class LeaderIn(BaseModel):
+class LeaderIn(StrictIn):
     wallet: str
     label: str = ""
     unconditional: bool = False
@@ -813,7 +817,7 @@ class LeaderIn(BaseModel):
     one_buy_day: bool | None = None      # one buy per coin a day; None = default (mirrored wallets)
 
 
-class AccountIn(BaseModel):
+class AccountIn(StrictIn):
     name: str
     size_usd: float
     max_open_usd: float
@@ -826,7 +830,7 @@ class AccountIn(BaseModel):
     private_key: str | None = None      # key_mode=import
 
 
-class AccountPatch(BaseModel):
+class AccountPatch(StrictIn):
     enabled: bool | None = None
     paused: bool | None = None
     size_usd: float | None = None
@@ -894,7 +898,7 @@ def _curve_choices() -> list[dict[str, str]]:
     return [{"name": k, "title": STRATEGIES[k].title if k in STRATEGIES else k} for k in live_rules()]
 
 
-class CurveBotIn(BaseModel):
+class CurveBotIn(StrictIn):
     enabled: bool
     size_usd: float | None = None       # entry per trade; None = the account's "Entry per trade"
     exit_at: float | None = None        # sell once the curve is this % sold; None = the rule's own exit level
@@ -1082,7 +1086,7 @@ async def edit_account(name: str, body: AccountPatch, request: Request, session:
     return {"account": public(row, counts.get(row.name, 0))}
 
 
-class LeaderToggleIn(BaseModel):
+class LeaderToggleIn(StrictIn):
     wallet: str
     enabled: bool
     close_positions: bool = False   # with enabled=false: also sell what this account holds from it
@@ -1143,7 +1147,7 @@ async def list_users(session: Session, _: Auth) -> dict[str, Any]:
     } for u in users]}
 
 
-class ApproveIn(BaseModel):
+class ApproveIn(StrictIn):
     leaders: list[LeaderIn] | None = None     # None = copy the smart wallets of account "main"
     size_usd: float | None = None
     max_open_usd: float | None = None
@@ -1200,7 +1204,7 @@ async def approve_user(user_id: int, body: ApproveIn, request: Request, session:
     return {"user_id": user.id, "status": user.status, "account": public(existing)}
 
 
-class BlockIn(BaseModel):
+class BlockIn(StrictIn):
     blocked: bool
 
 
@@ -1278,7 +1282,7 @@ async def audit_log(session: Session, _: Auth, limit: int = 100, q: str = "") ->
 
 
 # ---- billing (admin) -------------------------------------------------------------------
-class BillingConfigIn(BaseModel):
+class BillingConfigIn(StrictIn):
     enabled: bool | None = None
     fee_usd: float | None = None
     profit_pct: float | None = None
@@ -1311,7 +1315,7 @@ async def scout_list(session: Session, _: Auth) -> dict[str, Any]:
     return {"enabled": s.scout_enabled, "hour_utc": s.scout_hour_utc, "candidates": out}
 
 
-class ScoreIn(BaseModel):
+class ScoreIn(StrictIn):
     wallet: str
 
 
@@ -1363,7 +1367,7 @@ async def scorecard_run(body: ScoreIn, session: Session, _: Auth) -> dict[str, A
     return _score_out(row)
 
 
-class ScoutAddIn(BaseModel):
+class ScoutAddIn(StrictIn):
     account: str = "main"
 
 
@@ -1473,7 +1477,7 @@ async def billing_config(body: BillingConfigIn, request: Request, session: Sessi
     return {"config": cfg}
 
 
-class BillActionIn(BaseModel):
+class BillActionIn(StrictIn):
     action: str                 # waive | paid | due
     signature: str | None = None
 
@@ -1507,7 +1511,7 @@ async def bill_action(bill_id: int, body: BillActionIn, request: Request, sessio
 
 
 # ---- coupons (admin) --------------------------------------------------------------------
-class CouponCreate(BaseModel):
+class CouponCreate(StrictIn):
     code: str
     percent: float
     months: int | None = None         # billed months discounted; None = every month
@@ -1516,7 +1520,7 @@ class CouponCreate(BaseModel):
     note: str = ""
 
 
-class CouponPatch(BaseModel):
+class CouponPatch(StrictIn):
     active: bool | None = None
 
 

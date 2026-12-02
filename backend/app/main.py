@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, WebSocket
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from sqlalchemy import text
@@ -90,6 +91,32 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request, exc: RequestValidationError):
+    """422 without echoing the input back: a refused NaN / Infinity can't be written as JSON (it was a 500), and
+    a refused password or key should not be repeated in the answer either."""
+    from fastapi.responses import JSONResponse
+
+    errors = [{"type": e.get("type"), "loc": list(e.get("loc") or []), "msg": e.get("msg")} for e in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": errors})
+
+
+@app.middleware("http")
+async def security_headers(request, call_next):
+    """No caching of anything account-related (keys, balances, sessions); basic hardening headers everywhere."""
+    response = await call_next(request)
+    path = request.url.path
+    if path.startswith(("/api/me", "/api/live")):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    return response
+
+
 app.include_router(token_routes.router)
 app.include_router(ai_routes.router)
 app.include_router(live_routes.router)
