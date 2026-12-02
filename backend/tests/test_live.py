@@ -520,9 +520,11 @@ def test_dropped_buy_is_rebroadcast_then_retried_with_fresh_quote(monkeypatch):
     from app.live import SOL_MINT, JupiterExecutor
 
     kp = Keypair()
-    msg = MessageV0.try_compile(kp.pubkey(), [transfer(TransferParams(from_pubkey=kp.pubkey(), to_pubkey=kp.pubkey(),
-                                                                       lamports=1))], [], Hash.default())
-    unsigned = base64.b64encode(bytes(VersionedTransaction(msg, [kp]))).decode()
+    from tests.solana_fakes import jupiter_tx
+
+    # a well-formed Jupiter route for this wallet (the pre-signing check refuses anything else)
+    unsigned = jupiter_tx(kp.pubkey(), "So11111111111111111111111111111111111111112",
+                          "Mint111111111111111111111111111111111111111", 1)
 
     real_sleep = asyncio.sleep
     monkeypatch.setattr(live_mod.asyncio, "sleep", lambda s: real_sleep(0))
@@ -568,8 +570,9 @@ def test_dropped_buy_is_rebroadcast_then_retried_with_fresh_quote(monkeypatch):
             "swapTransaction": unsigned, "lastValidBlockHeight": 100}))
 
         async def go():
-            x = JupiterExecutor(Settings(jupiter_api_url="https://jup.test", live_rpc_url="https://rpc.test/"),
-                                live=True, private_key=str(kp))
+            # simulation has its own tests (test_tx_guard / test_security); these follow the send and retry
+            x = JupiterExecutor(Settings(jupiter_api_url="https://jup.test", live_rpc_url="https://rpc.test/",
+                                         live_tx_simulate_jupiter=False), live=True, private_key=str(kp))
             try:
                 return await x.buy(MINT, 20.0, max_price=1.0)
             finally:
@@ -647,9 +650,11 @@ def test_slippage_failure_retries_with_wider_slippage(monkeypatch):
     from app.live import SOL_MINT, JupiterExecutor
 
     kp = Keypair()
-    msg = MessageV0.try_compile(kp.pubkey(), [transfer(TransferParams(from_pubkey=kp.pubkey(), to_pubkey=kp.pubkey(),
-                                                                       lamports=1))], [], Hash.default())
-    unsigned = base64.b64encode(bytes(VersionedTransaction(msg, [kp]))).decode()
+    from tests.solana_fakes import jupiter_tx
+
+    # a well-formed Jupiter route for this wallet (the pre-signing check refuses anything else)
+    unsigned = jupiter_tx(kp.pubkey(), "So11111111111111111111111111111111111111112",
+                          "Mint111111111111111111111111111111111111111", 1)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(live_mod.asyncio, "sleep", lambda s: real_sleep(0))
     monkeypatch.setattr(live_mod, "JUPITER", live_mod.JupiterGate(interval=0))
@@ -687,8 +692,9 @@ def test_slippage_failure_retries_with_wider_slippage(monkeypatch):
             "swapTransaction": unsigned, "lastValidBlockHeight": 10**12}))
 
         async def go():
-            x = JupiterExecutor(Settings(jupiter_api_url="https://jup.test", live_rpc_url="https://rpc.test/"),
-                                live=True, private_key=str(kp))
+            # simulation has its own tests (test_tx_guard / test_security); these follow the send and retry
+            x = JupiterExecutor(Settings(jupiter_api_url="https://jup.test", live_rpc_url="https://rpc.test/",
+                                         live_tx_simulate_jupiter=False), live=True, private_key=str(kp))
             try:
                 return await x.buy(MINT, 20.0, slippage_bps=2500)
             finally:
@@ -1898,11 +1904,20 @@ def _direct_exec(sim=(0, 0, None), pp_status=200, **settings):
         return sims.pop(0) if sims else sim
 
     async def post(url, **kw):
-        calls["pp"] += 1
-        calls.setdefault("slips", []).append(kw.get("data", {}).get("slippage"))
-        return hx.Response(pp_status, content=unsigned, headers={"content-type": "application/octet-stream"})
+        from tests.solana_fakes import pumpswap_tx
 
-    async def send_tx(tx_bytes, last_valid=None, signed_b64=None):
+        calls["pp"] += 1
+        d = kw.get("data", {})
+        calls.setdefault("slips", []).append(d.get("slippage"))
+        if d.get("action") == "buy":          # a well-formed PumpSwap buy within the amount and slippage asked
+            lamports = int(round(float(d["amount"]) * 1e9))
+            tx = pumpswap_tx(kp.pubkey(), d["mint"], "buy", 1, lamports * (10_000 + int(round(float(d["slippage"]) * 100))) // 10_000)
+        else:
+            tx = pumpswap_tx(kp.pubkey(), d["mint"], "sell", int(round(float(d["amount"]) * 1e6)), 1)
+        return hx.Response(pp_status, content=tx if pp_status == 200 else unsigned,
+                           headers={"content-type": "application/octet-stream"})
+
+    async def send_tx(tx_bytes, last_valid=None, signed_b64=None, expect=None):
         calls["sent"] += 1
         last = sim[-1] if isinstance(sim, list) else sim
         state["tok"] += last[0]
@@ -2283,7 +2298,7 @@ def _best_exec(jup_tokens, quote_delay=0.0, **kw):
             await asyncio.sleep(quote_delay)
         return {"outAmount": str(jup_tokens), "inAmount": str(lamports)}
 
-    async def send_jup(q):
+    async def send_jup(q, expect=None, sim=None):
         calls["jup_sent"] = calls.get("jup_sent", 0) + 1
         x._test_state_tokens = int(q["outAmount"])
         return "SIGJ", True
@@ -2354,12 +2369,12 @@ def _sell_exec(pp_sol_out, jup_lamports_out):
         calls["quote"] += 1
         return {"outAmount": str(jup_lamports_out), "inAmount": str(amount)}
 
-    async def send_pp(tx_bytes, last_valid=None, signed_b64=None):
+    async def send_pp(tx_bytes, last_valid=None, signed_b64=None, expect=None):
         calls["sent"] += 1
         state["tok"], state["sol"] = 0, 2.0 + pp_sol_out
         return "SIGPP", True
 
-    async def send_jup(q):
+    async def send_jup(q, expect=None, sim=None):
         calls["jup_sent"] = calls.get("jup_sent", 0) + 1
         state["tok"], state["sol"] = 0, 2.0 + int(q["outAmount"]) / 1e9
         return "SIGJ", True
@@ -2654,17 +2669,16 @@ def test_a_tipped_transaction_goes_through_sender_and_the_rpc():
 
     import httpx
     import respx
-    from solders.hash import Hash
     from solders.keypair import Keypair
-    from solders.message import MessageV0
-    from solders.system_program import TransferParams, transfer
     from solders.transaction import VersionedTransaction
 
     from app.live import JupiterExecutor
 
+    from tests.solana_fakes import pumpswap_tx
+
     kp = Keypair()
-    msg = MessageV0.try_compile(kp.pubkey(), [transfer(TransferParams(from_pubkey=kp.pubkey(), to_pubkey=kp.pubkey(),
-                                                                      lamports=1))], [], Hash.default())
+    mint = "ByCUjGx4FkhK7ac8Vdqzb41yScUtvG78GBYSXKsMpump"
+    msg = VersionedTransaction.from_bytes(pumpswap_tx(kp.pubkey(), mint, "sell", 1_000, 1)).message
     signed = b64.b64encode(bytes(VersionedTransaction(msg, [kp]))).decode()
     sig = str(VersionedTransaction(msg, [kp]).signatures[0])
     hits = {"sender": 0, "rpc_send": 0}
@@ -2687,7 +2701,8 @@ def test_a_tipped_transaction_goes_through_sender_and_the_rpc():
         x = JupiterExecutor(Settings(live_rpc_url="https://rpc.test/?api-key=K"), live=True, private_key=str(kp))
         x._tipped.add(signed)
         try:
-            return await x._send_tx(bytes(VersionedTransaction(msg, [kp])), signed_b64=signed)
+            return await x._send_tx(bytes(VersionedTransaction(msg, [kp])), signed_b64=signed,
+                                    expect=x._expect("sell", mint, 1_000, "pumpportal"))
         finally:
             await x.close()
 

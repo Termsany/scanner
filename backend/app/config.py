@@ -226,6 +226,12 @@ class Settings(BaseSettings):
     live_order_max_over_pct: float = 5.0         # default: never pay more than the trigger + this %
     live_slippage_bps: int = 1_500               # 15%: memecoins move fast; the quote's minimum out still applies
     live_slippage_bps_unconditional: int = 2_500 # 25% first try for LIVE_UNCONDITIONAL_WALLETS (fresh launches)
+    # Pre-signing transaction check (app/tx_guard.py, audit R1): limits for what a built swap may contain
+    live_tx_max_priority_fee_sol: float = 0.01      # priority fee (CU price x limit) a swap may set
+    live_tx_max_ata_creates: int = 4                # token accounts (ours only) a swap may create
+    live_tx_extra_programs: list[str] = Field(default_factory=list)   # more top-level programs to allow
+    live_tx_simulate_jupiter: bool = True           # simulate Jupiter swaps and check the balance changes
+    pumpportal_fee_max_pct: float = 1.0             # PumpPortal's fee (0.5% today) may be at most this
     live_max_slippage_bps: int = 5_000           # retries after a slippage failure widen up to this (50%)
     live_priority_fee_lamports: int = 1_000_000  # cap on priority fee per swap (0.001 SOL)
     # Buy pump.fun / PumpSwap tokens through PumpPortal's transaction API instead of Jupiter (user's choice
@@ -360,6 +366,11 @@ class Settings(BaseSettings):
     # python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"). Keep a copy:
     # without it those wallets can't be used. Unset = new accounts can't be created from the page
     live_key_encryption_key: str | None = None
+    # Versioned keys (rotation, docs/security/SECURITY_ARCHITECTURE.md): LIVE_KEY_ENCRYPTION_KEY is key id "v1".
+    # More keys as JSON {"v2": "<fernet key>"}; LIVE_KEY_ENCRYPTION_KEY_ID picks the one new secrets are written
+    # with. Old secrets keep decrypting with their own key until `python -m app.admin_tools rotate-keys --apply`.
+    live_key_encryption_keys: dict[str, str] = Field(default_factory=dict)
+    live_key_encryption_key_id: str = "v1"
     live_accounts_reload_seconds: float = 30.0   # how often the worker picks up account edits
     live_dashboard_password: str | None = None
     # Registered users (/login, /me). Off = no sign-ups and no user logins
@@ -372,12 +383,18 @@ class Settings(BaseSettings):
     email_from: str = "Sirb <no-reply@da3m.io>"
     password_reset_minutes: int = 60
     withdraw_lock_hours: int = 24                 # after a password reset or a 2FA reset/removal
+    withdraw_address_cooldown_hours: int = 24     # a newly allowlisted address is usable after this long
+    withdraw_max_addresses: int = 20
     auth_cookie_secure: bool = True               # HTTPS only; set false for local http development
     # --- Security hardening (docs/security) ---------------------------------
     # Failed-attempt counters (passwords, two-step codes, coupons) live in Redis when REDIS_URL is set, so every
     # process shares them. If Redis is set but unreachable, sign-in and money endpoints answer 503 instead of
     # letting unlimited guesses through (fail closed).
     rate_limit_fail_closed: bool = True
+    # Admin pages and the admin API need an admin session signed in with a second factor (two-step code or passkey).
+    # An admin without two-step codes can still sign in and turn them on (account menu); recovery when the phone
+    # is lost: `python -m app.admin_tools reset-2fa <email>` from the server shell.
+    admin_require_2fa: bool = True
     # Proxies allowed to set X-Real-IP / X-Forwarded-For. Anyone else's header is ignored (spoofed IPs would
     # otherwise dodge the per-IP limits). Loopback and private ranges cover nginx on the host and Docker.
     trusted_proxies: list[str] = Field(default_factory=lambda: [
@@ -387,6 +404,8 @@ class Settings(BaseSettings):
     risk_max_trade_usd: float = 100_000.0
     risk_max_slippage_bps: int = 9_900
     risk_max_withdraw_sol: float = 100_000.0
+    risk_sol_usd_min: float = 5.0                 # a SOL price outside this range is a broken quote (billing)
+    risk_sol_usd_max: float = 10_000.0
     # Telegram: user ids allowed to sell / pause from TELEGRAM_CHAT_ID when that chat is a group or channel.
     # Empty: in a group, money commands are refused (any member could press the buttons).
     telegram_owner_user_ids: list[str] = Field(default_factory=list)

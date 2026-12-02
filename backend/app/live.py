@@ -961,7 +961,10 @@ class JupiterExecutor:
             out.append((sig, cache[sig]))
         return out
 
-    async def _send(self, q: dict[str, Any]) -> tuple[str, bool]:
+    async def _send(self, q: dict[str, Any], expect: Any = None,
+                    sim: tuple[int, float] | None = None) -> tuple[str, bool]:
+        """Build the swap through Jupiter, check it (tx_guard + simulation), sign and send it.
+        `expect`: what we asked for; `sim`: (token balance, SOL balance) before, for the simulation check."""
         from solders.transaction import VersionedTransaction
 
         t_build = time.monotonic()
@@ -976,7 +979,66 @@ class JupiterExecutor:
             raise SwapError(f"swap build failed ({r.status_code}): {r.text[:150]}")
         last_valid = body.get("lastValidBlockHeight")
         _took("swap_build", time.monotonic() - t_build)
-        return await self._send_tx(base64.b64decode(body["swapTransaction"]), last_valid)
+        tx_bytes = base64.b64decode(body["swapTransaction"])
+        try:
+            txo = VersionedTransaction.from_bytes(tx_bytes)
+        except Exception as exc:
+            raise SwapError(f"Jupiter sent no transaction: {exc}") from None
+        await self._guard(txo.message, expect)                    # R1: checked before it is signed
+        raw = base64.b64encode(bytes(VersionedTransaction(txo.message, [self.kp]))).decode()
+        if self.s.live_tx_simulate_jupiter and sim is not None:
+            await self._simulate_check(raw, expect, *sim)         # second, independent check
+        return await self._send_tx(tx_bytes, last_valid, signed_b64=raw, expect=expect)
+
+    def _expect(self, side: str, mint: str, max_in: int, source: str, **kw: Any) -> Any:
+        from app.tx_guard import TxExpect
+
+        return TxExpect(side=side, mint=mint, max_in=int(max_in), source=source,
+                        max_slippage_bps=int(self.s.live_max_slippage_bps), **kw)
+
+    async def _guard(self, message: Any, expect: Any) -> dict[str, Any]:
+        """Validate a transaction message against what we asked for (app/tx_guard.py). Raises SwapError (nothing
+        signed, nothing sent) when it does not match or can't be checked."""
+        from app.tx_guard import TxLimits, TxRejected, validate
+
+        if expect is None:
+            raise SwapError("transaction refused: nothing to check it against")
+        if getattr(message, "address_table_lookups", None):
+            await self._load_alts(type("T", (), {"message": message})())
+        try:
+            return validate(message, self.pubkey, expect, TxLimits.from_settings(self.s),
+                            lambda t: [str(a) for a in _ALTS[t]] if t in _ALTS else None)
+        except TxRejected as exc:
+            log.error("transaction from %s for %s refused before signing: %s", expect.source, expect.mint[:8], exc)
+            raise SwapError(f"transaction refused: {exc}") from None
+        except Exception as exc:          # anything the check could not read is refused too (fail closed)
+            log.error("transaction from %s for %s could not be checked: %r", expect.source, expect.mint[:8], exc)
+            raise SwapError("transaction refused: it could not be checked") from None
+
+    async def _simulate_check(self, raw_b64: str, expect: Any, tok0: int, sol0: float) -> None:
+        """Simulate the signed swap and check the wallet's balance changes: a buy may cost at most the amount we set
+        (plus fees and new token accounts) and must bring tokens; a sell may sell at most what we asked and must
+        bring SOL. Raises (fail closed) when the simulation can't be read."""
+        try:
+            tok_after, lam_after, err = await self._simulate_buy(raw_b64, expect.mint)
+        except Exception as exc:
+            raise SwapError(f"simulation unavailable: {str(exc)[:120]}") from None
+        if err:
+            if _is_slippage(err):
+                raise SlippageError("price moved past the slippage limit (simulation)")
+            raise SwapError(f"simulation error: {str(err)[:200]}")
+        sol_delta = lam_after - int(round(sol0 * LAMPORTS))
+        fees = int(self.s.live_tx_max_priority_fee_sol * LAMPORTS) + 4 * 2_100_000 + 50_000
+        if expect.side == "buy":
+            if tok_after - tok0 <= 0:
+                raise SwapError("simulation: the buy brings no tokens")
+            if -sol_delta > expect.max_in + fees:
+                raise SwapError(f"simulation: the buy costs {-sol_delta} lamports, more than {expect.max_in} + fees")
+        else:
+            if tok0 - tok_after > expect.max_in:
+                raise SwapError("simulation: sells more tokens than asked")
+            if sol_delta <= -fees:
+                raise SwapError("simulation: the sell brings no SOL")
 
     async def _local_tx(self, mint: str, action: str, amount: int, slip_bps: int) -> tuple[bytes, str] | None:
         """Our own pump.fun curve buy (`amount` lamports) or sell (`amount` raw tokens), signed, with the Sender tip
@@ -999,6 +1061,17 @@ class JupiterExecutor:
             return None
         except Exception as exc:
             log.info("local %s %s not built: %s", action, mint[:8], str(exc)[:160])
+            return None
+        from solders.transaction import VersionedTransaction
+
+        try:
+            exp = (self._expect("buy", mint, amount * (10_000 + slip_bps) // 10_000 + 1, "local",
+                                fee_ref_lamports=amount) if action == "buy"
+                   else self._expect("sell", mint, amount, "local"))
+            await self._guard(VersionedTransaction.from_bytes(raw).message, exp)
+        except SwapError as exc:
+            _LOCAL_BAD[mint] = time.monotonic()
+            log.error("local %s %s refused by the transaction check: %s", action, mint[:8], exc)
             return None
         if tip:
             self._tipped.add(b64)
@@ -1027,10 +1100,16 @@ class JupiterExecutor:
             except Exception as exc:
                 log.info("lookup table %s not read: %s", key[:8], str(exc)[:120])
 
-    async def _sign_direct(self, tx_bytes: bytes, txo: Any) -> str:
-        """Sign a PumpPortal transaction; with Helius Sender on, with its tip added (sent through Sender then)."""
+    async def _sign_direct(self, tx_bytes: bytes, txo: Any, expect: Any = None) -> str:
+        """Sign a PumpPortal transaction once it passed the transaction check; with Helius Sender on, with its tip
+        added (sent through Sender then). A transaction that fails the check is never signed (DirectUnavailable:
+        the caller uses another route)."""
         from solders.transaction import VersionedTransaction
 
+        try:
+            await self._guard(txo.message, expect)
+        except SwapError as exc:
+            raise DirectUnavailable(str(exc)) from None
         if self.sender_url:
             await self._load_alts(txo)
             raw = with_tip(tx_bytes, self.kp, int(self.s.live_sender_tip_sol * LAMPORTS))
@@ -1071,12 +1150,15 @@ class JupiterExecutor:
             return None
 
     async def _send_tx(self, tx_bytes: bytes, last_valid: int | None = None,
-                       signed_b64: str | None = None) -> tuple[str, bool]:
+                       signed_b64: str | None = None, expect: Any = None) -> tuple[str, bool]:
         """Sign an unsigned swap transaction and get it on-chain (see _send). `signed_b64`: already signed and
-        simulated by the caller, so the first send skips the preflight."""
+        simulated by the caller, so the first send skips the preflight. `expect`: what was asked for; the exact
+        transaction that goes out is checked against it once more (none given: refused)."""
         from solders.transaction import VersionedTransaction
 
         tx = VersionedTransaction.from_bytes(tx_bytes)
+        outgoing = VersionedTransaction.from_bytes(base64.b64decode(signed_b64)) if signed_b64 else tx
+        await self._guard(outgoing.message, expect)
         raw = signed_b64 or base64.b64encode(bytes(VersionedTransaction(tx.message, [self.kp]))).decode()
         # First send with preflight (a doomed swap fails here, not on-chain). Then re-broadcast the same signed
         # transaction every ~2 s until it confirms or its blockhash expires: under load, nodes drop transactions
@@ -1255,6 +1337,7 @@ class JupiterExecutor:
             if max_price:       # the price we may pay is checked on the simulation below; cap the slippage too
                 slip = max(min(bps, int(self.s.live_direct_slippage_cap_pct * 100)), 100)
             tok0 = sol0 = None
+            sent_expect: list[Any] = [None]
 
             async def simulate(raw_b64: str):
                 nonlocal tok0, sol0
@@ -1271,11 +1354,15 @@ class JupiterExecutor:
                 return res
 
             async def build_and_simulate(slip_bps: int, amount: int | None = None):
-                local = await self._local_tx(mint, "buy", amount or lamports, slip_bps)
+                want_in = amount or lamports
+                sent_expect[0] = None
+                local = await self._local_tx(mint, "buy", want_in, slip_bps)
                 if local is not None:
                     res = await simulate(local[1])
                     if not res[2] or _pump_slippage(res[2]):
                         _took("local", 1)
+                        sent_expect[0] = self._expect("buy", mint, want_in * (10_000 + slip_bps) // 10_000 + 1,
+                                                      "local", fee_ref_lamports=want_in)
                         return _Built(local[0]), local[1], res
                     self._local_refused(mint, "buy", local[1], res[2])
                 t1 = time.monotonic()
@@ -1296,7 +1383,10 @@ class JupiterExecutor:
                     txo = VersionedTransaction.from_bytes(resp.content)
                 except Exception as exc:
                     raise DirectUnavailable(f"PumpPortal sent no transaction: {exc}") from exc
-                raw_b64 = await self._sign_direct(resp.content, txo)
+                exp = self._expect("buy", mint, want_in * (10_000 + slip_bps) // 10_000 + 1, "pumpportal",
+                                   fee_ref_lamports=want_in)
+                raw_b64 = await self._sign_direct(resp.content, txo, exp)
+                sent_expect[0] = exp
                 return resp, raw_b64, await simulate(raw_b64)
 
             r, raw, (tok_after, lam_after, err) = await build_and_simulate(slip)
@@ -1349,7 +1439,7 @@ class JupiterExecutor:
         finally:
             if not before.done():
                 before.cancel()
-        sig, ok = await self._send_tx(r.content, signed_b64=raw)
+        sig, ok = await self._send_tx(r.content, signed_b64=raw, expect=sent_expect[0])
         t0 = time.monotonic()
         got = 0
         for _ in range(8):
@@ -1467,7 +1557,9 @@ class JupiterExecutor:
             for t in (before, dec):
                 if t is not None and not t.done():
                     t.cancel()
-        sig, ok = await self._send(q)
+        # the quote may come from the best-route race (its own SOL price): within 2% of our amount
+        sig, ok = await self._send(q, self._expect("buy", mint, int(lamports * 1.02) + 1, "jupiter"),
+                                   sim=(tok0, sol0))
         t0 = time.monotonic()
         got = 0
         for _ in range(8):            # the RPC shows the new balance a moment after confirmation
@@ -1498,7 +1590,7 @@ class JupiterExecutor:
         raise SwapError("unreachable")
 
     async def _sell_direct_offer(self, mint: str, amount: int, held: int, bps: int | None,
-                                 sol0: float) -> tuple[bytes, str, float]:
+                                 sol0: float) -> tuple[bytes, str, float, Any]:
         """Build a PumpPortal sell of `amount` raw tokens and simulate it: (unsigned tx, signed base64, SOL it
         would bring in, all fees included). Raises DirectUnavailable when it can't (nothing is sent)."""
         from solders.transaction import VersionedTransaction
@@ -1513,7 +1605,7 @@ class JupiterExecutor:
                 raise DirectUnavailable(f"simulation failed: {exc}") from exc
             if not err and held - tok_after >= amount * 0.99 and lam_after / LAMPORTS - sol0 > 0:
                 _took("local", 1)
-                return local[0], local[1], lam_after / LAMPORTS - sol0
+                return local[0], local[1], lam_after / LAMPORTS - sol0, self._expect("sell", mint, amount, "local")
             if err and _pump_slippage(err):
                 self._tipped.discard(local[1])
                 raise DirectUnavailable(f"simulation error: {err}")
@@ -1534,7 +1626,8 @@ class JupiterExecutor:
             txo = VersionedTransaction.from_bytes(resp.content)
         except Exception as exc:
             raise DirectUnavailable(f"PumpPortal sent no transaction: {exc}") from exc
-        raw = await self._sign_direct(resp.content, txo)
+        exp = self._expect("sell", mint, amount, "pumpportal")
+        raw = await self._sign_direct(resp.content, txo, exp)
         try:
             tok_after, lam_after, err = await self._simulate_buy(raw, mint)
         except Exception as exc:
@@ -1546,7 +1639,7 @@ class JupiterExecutor:
         sol_out = lam_after / LAMPORTS - sol0
         if sol_out <= 0:                              # e.g. paid out as wrapped SOL: let Jupiter do it
             raise DirectUnavailable("simulation brings no SOL")
-        return resp.content, raw, sol_out
+        return resp.content, raw, sol_out, exp
 
     async def _sell_once(self, mint: str, tokens_raw: int, bps: int | None = None) -> Fill:
         px = await self.sol_price()
@@ -1606,14 +1699,15 @@ class JupiterExecutor:
                          jup_sol, "PumpPortal" if use_pp else "Jupiter")
         if use_pp:
             try:
-                sig, ok = await self._send_tx(offer[0], signed_b64=offer[1])
+                sig, ok = await self._send_tx(offer[0], signed_b64=offer[1], expect=offer[3])
             except SwapError as exc:
                 # pump.fun / PumpSwap slippage codes (6002-6004): nothing was sold, retry with a fresh price
                 if not isinstance(exc, Dropped) and any(c in str(exc) for c in ("6002", "6003", "6004")):
                     raise SlippageError(f"PumpPortal sell: {exc}") from exc
                 raise
         else:
-            sig, ok = await self._send(q)
+            sig, ok = await self._send(q, self._expect("sell", mint, amount, "jupiter", in_amount=amount),
+                                       sim=(held, sol0))
         await asyncio.sleep(1)
         sold, sol1 = held - await self.token_balance(mint), await self.sol_balance()
         if sold <= 0:
