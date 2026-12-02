@@ -507,6 +507,9 @@ export const api = {
     request<SmTokenRows>("/api/research/sm/tokens", { ...adm(password), signal }),
   smValidation: (password: string, horizon: string, signal?: AbortSignal) =>
     request<SmValidation>(`/api/research/sm/validation${qs({ horizon })}`, { ...adm(password), signal }),
+  // Early Discovery / Anti-Manipulation research (admin + second factor; read-only)
+  early: <T,>(password: string, path: string, params: Record<string, string | number | undefined> = {}, signal?: AbortSignal) =>
+    request<T>(`/api/research/early/${path}${qs(params)}`, { ...adm(password), signal }),
   researchRunBacktest: (password: string, body: Record<string, unknown>) =>
     request<BacktestRunOut>("/api/research/backtests", { method: "POST", body: JSON.stringify(body), ...adm(password) }),
 };

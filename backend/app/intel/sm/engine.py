@@ -352,7 +352,7 @@ class SmartMoneyEngine:
                 ticks = [x for x in all_ticks if t0 - timedelta(minutes=1) <= x.ts <= t0 + timedelta(hours=2)]
                 ce = CopyEntry(t0, None, None, float(e.size_usd or 100), e.token_address)
                 res = {}
-                for d in REFERENCE_DELAYS:
+                for d in sorted(set(REFERENCE_DELAYS) | {1, 5, 20}):     # 1-20 s: measurable with stream ticks
                     st, r = copy_return(ce, ticks, d, CopyCosts())
                     res[str(d)] = {"status": st, "net_pct": None if r is None else round(r, 4)}
                 ref = next((res[str(d)]["net_pct"] for d in REFERENCE_DELAYS if res[str(d)]["status"] == "ok"), None)

@@ -9,6 +9,8 @@ import struct
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
+import pytest
+
 from sqlalchemy import func, select
 
 from app import discovery_tap
@@ -476,8 +478,9 @@ def test_observed_high_severity_blocks_a_signal():
 
 
 # ---- engine, budgets --------------------------------------------------------------------------------------------
-def test_engine_pass_writes_shadow_rows_only():
-    async def body(sf):
+async def engine_pass(sf):
+    """One engine pass over a synthetic launch (shared with the PostgreSQL test)."""
+    if True:
         from app.intel.early.engine import EarlyEngine
         from app.intel.early.models import EdLaunch, EdLifecycleEvent, EdTick, EdTokenScore
         from app.intel.models import SignalEvent
@@ -504,7 +507,10 @@ def test_engine_pass_writes_shadow_rows_only():
             sigs = (await s.execute(select(SignalEvent))).scalars().all()
             v1 = (await s.execute(select(func.count()).select_from(Signal))).scalar()
         return out, scores, lc, ticks, launch, sigs, v1
-    out, scores, lc, ticks, launch, sigs, v1 = run_db(body)
+
+
+def check_engine_pass(res):
+    out, scores, lc, ticks, launch, sigs, v1 = res
     assert not [k for k, v in out.items() if isinstance(v, dict) and "error" in v], out
     assert out["evaluate"]["scores"] == 1 and out["ingest"]["items"] == 121
     assert ticks == 120 and launch.deployer == DEV and launch.outcome == "open"
@@ -513,6 +519,10 @@ def test_engine_pass_writes_shadow_rows_only():
     assert lc and lc[0].to_state in LC.STATES
     assert v1 == 0                                            # never a production signal
     assert all(s.mode == "shadow" and s.strategy_id == "shadow:early_discovery_shadow" for s in sigs)
+
+
+def test_engine_pass_writes_shadow_rows_only():
+    check_engine_pass(run_db(engine_pass))
 
 
 def test_block_time_lookups_respect_the_budget_and_breaker():
@@ -564,3 +574,60 @@ def test_sol_price_points_are_stored_once():
             await s.commit()
             return (await s.execute(select(func.count()).select_from(PriceObservation))).scalar()
     assert run_db(body) == 1
+
+
+# ---- validation -------------------------------------------------------------------------------------------------
+def _vrow(i, decision, score, ret, *, risk_ok=True):
+    return {"id": i, "chain": "solana", "token": f"t{i}", "time": T0 + timedelta(hours=i),
+            "outcomes": {"24h": {"status": "COMPLETE", "net_return_pct": ret, "mfe_pct": abs(ret) + 5, "mae_pct": -5,
+                                 "sellable": True, "first_hit": {}}},
+            "early_score": score, "early": {"components": {k: score for k in SC.WEIGHTS}}, "risk_score": 10,
+            "risk": {"summary": {"volume": {"available": True, "gross_lamports": 100 + i,
+                                            "organic_estimate_lamports": 50 + i}}},
+            "decision": decision, "reasons": [] if decision == "signal" else ["risk_above_60"], "sm_v2": score / 2,
+            "deployer": None, "first_buyers": {"independent": {"wallets": 10, "entities": 5}}, "lifecycle": "FIRST_TRADES",
+            "features": None, "regime": None}
+
+
+def test_validation_reports_insufficient_instead_of_inventing_results():
+    from app.intel.early.validate import ablate, evaluate
+
+    few = [_vrow(i, "signal", 70, 10.0) for i in range(5)]
+    r = evaluate(few)
+    assert r["enough_data"] is False and r["signals"]["insufficient"] is True
+    assert r["false_positive_rate"] is None and r["ablation"]["full"]["insufficient"] is True
+    assert r["manipulation_filter"]["verdict"] == "insufficient data"
+    many = [_vrow(i, "signal" if i % 2 else "rejected", 50 + i, (i - 30) * 1.0) for i in range(80)]
+    r = evaluate(many, min_score=0)
+    assert r["enough_data"] is True and r["ablation"]["full"]["auc_net_positive"] is not None
+    assert r["missed_opportunities_ge_50pct"] == 0 and 0 <= r["false_positive_rate"] <= 1
+    assert ablate(many[0], "freshness") == pytest.approx(50.0)
+
+
+def test_validation_loads_shadow_events_with_their_outcomes():
+    async def body(sf):
+        from app.intel.early.models import EdTokenScore
+        from app.intel.early.validate import discovery_leads, load
+        from app.intel.models import IntelSignalOutcome, SignalEvent
+        from app.intel.store import insert_ignore
+
+        async with sf() as s:
+            await insert_ignore(s, EdTokenScore, [{
+                "score_key": "k1", "chain": "solana", "token_address": MINT, "as_of": T0, "available_at": T0,
+                "version": "es", "early_score": 70.0, "decision": "signal", "reasons": []}], ["score_key"])
+            ev = SignalEvent(event_key="e1", strategy_id="shadow:early_discovery_shadow", strategy_version="1.0.0",
+                             mode="shadow", decision="signalled", state="TRACKING", state_history=[], chain="solana",
+                             token_address=MINT, signal_time=T0)
+            s.add(ev)
+            await s.flush()
+            s.add(IntelSignalOutcome(signal_event_id=ev.id, horizon="24h", horizon_seconds=86400, status="COMPLETE",
+                                     outcome_version="o", net_return_pct=12.5))
+            ing = Ingestor(settings(), clock=lambda: T0)
+            await ing.write(s, [N.Ev("TOKEN_CREATED", "solana", MINT, "pumpportal", T0, tx="c"),
+                                N.Ev("POOL_CREATED", "solana", MINT, "dexscreener", T0 + timedelta(seconds=95),
+                                     dedupe="first_seen")], [])
+            await s.commit()
+            return await load(s), await discovery_leads(s, T0 - timedelta(days=1))
+    rows, leads = run_db(body)
+    assert len(rows) == 1 and rows[0]["outcomes"]["24h"]["net_return_pct"] == 12.5
+    assert leads == [95.0]

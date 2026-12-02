@@ -23,7 +23,10 @@ PW = {"X-Live-Password": "research-pass-1"}
 PATHS = ("/api/research/health", "/api/research/coverage", "/api/research/baseline", "/api/research/events",
          "/api/research/strategies", "/api/research/backtests", "/api/research/features",
          "/api/research/sm/overview", "/api/research/sm/wallets", "/api/research/sm/clusters",
-         "/api/research/sm/copy-latency", "/api/research/sm/tokens", "/api/research/sm/validation")
+         "/api/research/sm/copy-latency", "/api/research/sm/tokens", "/api/research/sm/validation",
+         "/api/research/early/overview", "/api/research/early/tokens", "/api/research/early/manipulation",
+         "/api/research/early/deployers", "/api/research/early/latency", "/api/research/early/ticks",
+         "/api/research/early/validation", "/api/research/early/db")
 
 
 def _env(monkeypatch):
@@ -88,6 +91,12 @@ def test_research_endpoints_need_an_admin_with_a_second_factor(monkeypatch):
             assert ov["experimental"] is True and ov["calibrated"] is False
             assert ov["flags"]["intel_sm_enabled"] is False
             assert c.get("/api/research/sm/validation").json()["enough_data"] is False     # never invented
+            ev = c.get("/api/research/early/overview").json()
+            assert ev["experimental"] is True and ev["flags"]["intel_early_enabled"] is False
+            assert c.get("/api/research/early/validation").json()["enough_data"] is False
+            assert c.get("/api/research/early/tokens?page_size=100000").status_code == 422
+            assert c.get("/api/research/early/tokens/solana/not-an-address!").status_code in (404, 422)
+            assert c.get("/api/research/early/latency?hours=0").status_code == 422
             assert c.get("/api/research/sm/wallets?page_size=100000").status_code == 422
             assert c.get("/api/research/sm/wallets/solana/not-an-address!").status_code in (404, 422)
             base = c.get("/api/research/baseline").json()

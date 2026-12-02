@@ -1,16 +1,17 @@
 "use client";
 
-import { Activity, Brain, FlaskConical, Gauge, Microscope, Play } from "lucide-react";
+import { Activity, Brain, FlaskConical, Gauge, Microscope, Play, Radar } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
 import { adminCredential } from "@/components/AdminAuth";
 import { AppNav } from "@/components/AppNav";
+import { EarlyDiscoveryResearch } from "@/components/EarlyDiscoveryResearch";
 import { SmartMoneyResearch } from "@/components/SmartMoneyResearch";
 import { Badge, button, Empty, PageHeader, pageMain, Panel, SectionTabs, Segmented, StatTile } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
 import type { BacktestDetail, BacktestRunOut, ResearchBaseline, ResearchGroup, ResearchHealth } from "@/lib/types";
 
-type Tab = "baseline" | "backtests" | "smart" | "health";
+type Tab = "baseline" | "backtests" | "smart" | "early" | "health";
 const HORIZONS = ["1h", "6h", "24h", "72h", "7d"] as const;
 
 function pct(v: number | null | undefined, digits = 1) {
@@ -257,10 +258,12 @@ export function ResearchView() {
           { key: "baseline", label: "V1 baseline", icon: <Gauge /> },
           { key: "backtests", label: "Backtests", icon: <FlaskConical /> },
           { key: "smart", label: "Smart Money (experimental)", icon: <Brain /> },
+          { key: "early", label: "Early discovery (experimental)", icon: <Radar /> },
           { key: "health", label: "Pipeline health", icon: <Activity /> },
         ]} />
         {cred === null ? <Empty>Loading…</Empty> : tab === "baseline" ? <Baseline cred={cred} />
           : tab === "backtests" ? <Backtests cred={cred} /> : tab === "smart" ? <SmartMoneyResearch cred={cred} />
+          : tab === "early" ? <EarlyDiscoveryResearch cred={cred} />
           : <Health cred={cred} />}
       </main>
     </>

@@ -1,4 +1,4 @@
-"""PostgreSQL and Redis integration tests for the intel tables (Phase 1-4).
+"""PostgreSQL and Redis integration tests for the intel tables (Phase 1-6).
 
 They run only when a real server is given (CI starts PostgreSQL 16 and Redis 7 service containers):
   TEST_PG_URL     postgresql+asyncpg://user:pass@host:5432/db   (the database is wiped: use a throw-away one)
@@ -419,3 +419,47 @@ def test_pg_research_batches_commit_so_scanner_writes_never_wait_for_a_whole_ste
     r, worst = run_pg(body)
     assert not [k for k, v in r.items() if isinstance(v, dict) and "error" in v], r
     assert worst < 1.0, worst
+
+
+@pg
+def test_pg_early_discovery_engine_and_exact_tick_units():
+    """Phase 5/6 on PostgreSQL: the engine pass (JSON, RETURNING, the lease) and exact u64 amounts in NUMERIC."""
+    from tests.test_early_discovery import check_engine_pass, engine_pass
+
+    async def body(eng, sf):
+        res = await engine_pass(sf)
+        from app.intel.early.models import EdTick
+        from app.intel.early.normalize import Tk
+        from app.intel.store import insert_ignore
+
+        big = 2 ** 64 - 1
+        async with sf() as s:
+            t = Tk("solana", "MintBig", "swap", T0, "receipt", "pumpportal", Decimal("0.000000123456789012345678"),
+                   side=1, wallet="w", tx="tbig", token_raw=big, quote_raw=big - 1, liquidity_native_raw=big)
+            await insert_ignore(s, EdTick, [t.row(Decimal("187.123456789"))], ["tick_key"])
+            await s.commit()
+            row = (await s.execute(select(EdTick).where(EdTick.tx == "tbig"))).scalar_one()
+        return res, row
+    res, row = run_pg(body)
+    check_engine_pass(res)
+    assert int(row.token_raw) == 2 ** 64 - 1 and int(row.quote_raw) == 2 ** 64 - 2
+    assert row.price_native == Decimal("0.000000123456789012345678")
+
+
+@rd
+def test_redis_early_block_time_lookups_share_the_research_budget():
+    from app.cache import Cache
+    from app.config import get_settings
+    from app.intel.early.engine import EarlyEngine
+
+    async def go():
+        c = Cache(REDIS)
+        await c._redis.flushdb()
+        st = get_settings().model_copy(update={"intel_sm_rpc_per_minute": 5, "intel_sm_rpc_scanner_reserve": 2})
+        e1, e2 = EarlyEngine(st, None, cache=c), EarlyEngine(st, None, cache=c)
+        e1.budget_clock = e2.budget_clock = lambda: 8_000_000.0 + (os.getpid() % 1000) * 60   # a window of our own
+        got = [await e1._take(), await e2._take(), await e1._take(), await e2._take()]
+        await c.close()
+        return got
+    # research may take 5 - 2 = 3 slots per minute, across engines; the scanner keeps the reserve
+    assert asyncio.run(go()) == [True, True, True, False]

@@ -47,6 +47,7 @@ class EarlyEngine:
         self.cache = cache
         self.breaker = CircuitBreaker()
         self._local_budget: tuple[int, int] = (0, 0)
+        self.budget_clock: Callable[[], float] = time.time
         self.owner = f"{os.getpid()}-{uuid.uuid4().hex[:12]}"
         self.last: dict[str, Any] = {}
 
@@ -76,8 +77,9 @@ class EarlyEngine:
             from app.intel.sm.providers import SharedBudget
 
             return await SharedBudget(self.cache, "solana_rpc", int(self.s.intel_sm_rpc_per_minute),
-                                      int(self.s.intel_sm_rpc_scanner_reserve)).try_take("research")
-        m = int(time.time() // 60)
+                                      int(self.s.intel_sm_rpc_scanner_reserve), clock=self.budget_clock
+                                      ).try_take("research")
+        m = int(self.budget_clock() // 60)
         mm, n = self._local_budget
         if mm != m:
             mm, n = m, 0
