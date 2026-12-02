@@ -510,6 +510,9 @@ export const api = {
   // Early Discovery / Anti-Manipulation research (admin + second factor; read-only)
   early: <T,>(password: string, path: string, params: Record<string, string | number | undefined> = {}, signal?: AbortSignal) =>
     request<T>(`/api/research/early/${path}${qs(params)}`, { ...adm(password), signal }),
+  // Entry Timing / Alpha Scoring V2 research (admin + second factor; read-only, experimental, simulated)
+  alpha: <T,>(password: string, path: string, params: Record<string, string | number | undefined> = {}, signal?: AbortSignal) =>
+    request<T>(`/api/research/alpha/${path}${qs(params)}`, { ...adm(password), signal }),
   researchRunBacktest: (password: string, body: Record<string, unknown>) =>
     request<BacktestRunOut>("/api/research/backtests", { method: "POST", body: JSON.stringify(body), ...adm(password) }),
 };

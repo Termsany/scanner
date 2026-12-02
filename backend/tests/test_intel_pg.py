@@ -1,4 +1,4 @@
-"""PostgreSQL and Redis integration tests for the intel tables (Phase 1-6).
+"""PostgreSQL and Redis integration tests for the intel tables (Phase 1-8).
 
 They run only when a real server is given (CI starts PostgreSQL 16 and Redis 7 service containers):
   TEST_PG_URL     postgresql+asyncpg://user:pass@host:5432/db   (the database is wiped: use a throw-away one)
@@ -578,6 +578,8 @@ def test_pg_research_role_is_least_privilege():
                 await c.execute(text("SELECT pubkey FROM trading_accounts"))
                 await c.execute(text("SELECT count(*) FROM tokens"))
                 await c.execute(text("SELECT count(*) FROM wallet_trades"))
+                await c.execute(text("SELECT count(*) FROM intel_av2_evaluations"))
+                await c.execute(text("UPDATE intel_av2_signals SET status = status WHERE false"))
                 await c.execute(text("INSERT INTO intel_data_quality_events (kind, count, observed_at) "
                                      "VALUES ('role_test', 1, now())"))
                 await c.execute(text("DELETE FROM intel_data_quality_events WHERE kind = 'role_test'"))
@@ -588,3 +590,96 @@ def test_pg_research_role_is_least_privilege():
     denied, allowed, tmo = run_pg(body)
     assert allowed == [], allowed
     assert len(denied) == 8 and tmo == "15s"
+
+
+# ---- Phase 8: Alpha V2 on PostgreSQL 16 / Redis 7 -----------------------------------------------------------------
+@pg
+def test_pg_alpha_v2_schema_and_numeric_precision():
+    async def body(eng, sf):
+        from app.intel.alpha.models import Av2Evaluation
+
+        async with eng.connect() as c:
+            tables = set(await c.run_sync(lambda sc: inspect(sc).get_table_names()))
+            cols = {x["name"]: x for x in await c.run_sync(
+                lambda sc: inspect(sc).get_columns("intel_av2_evaluations"))}
+        tiny = Decimal("0.0000000123456789012345678901")
+        async with sf() as s:
+            s.add(Av2Evaluation(eval_key="k1", chain="solana", token_address="T", as_of=T0, available_at=T0,
+                                config_id="c", config_hash="h", versions={}, decision="WATCH", phase="UNKNOWN",
+                                price_usd=tiny, liquidity_usd=Decimal("123456.12345678"), inputs={},
+                                inputs_hash="x", features={}, components={}, gates={}, ablations={},
+                                reason_codes=[], explanation={}))
+            await s.commit()
+            got = (await s.execute(select(Av2Evaluation.price_usd, Av2Evaluation.liquidity_usd))).one()
+        return tables, cols, got, tiny
+    tables, cols, got, tiny = run_pg(body)
+    assert {"intel_av2_configs", "intel_av2_evaluations", "intel_av2_signals", "intel_av2_transitions",
+            "intel_av2_phase_transitions", "intel_av2_regimes"} <= tables
+    assert "NUMERIC(60, 40)" in str(cols["price_usd"]["type"]).upper()
+    assert got[0] == tiny and got[1] == Decimal("123456.12345678")
+
+
+@pg
+def test_pg_alpha_v2_engine_idempotent_concurrent_and_reproducible():
+    from app.intel.alpha import engine as AE
+    from app.intel.alpha.models import Av2Config, Av2Evaluation, Av2Regime
+    from app.intel.models import SignalEvent
+    from tests.test_alpha_v2_engine import TOK, seed, settings
+
+    async def body(eng, sf):
+        await seed(sf)
+        st = settings()
+        a, b = AE.AlphaEngine(st, sf), AE.AlphaEngine(st, sf)
+        await asyncio.gather(a.run_once(now=T0), b.run_once(now=T0))          # one lease, no duplicates
+        await AE.AlphaEngine(st, sf).run_once(now=T0 + timedelta(seconds=60))  # restarted worker, same bucket
+        from app.intel.alpha import evaluate as EV
+
+        async with sf() as s:
+            n = (await s.execute(select(func.count()).select_from(Av2Evaluation))).scalar()
+            n_rg = (await s.execute(select(func.count()).select_from(Av2Regime))).scalar()
+            n_ev = (await s.execute(select(func.count()).select_from(SignalEvent).where(
+                SignalEvent.strategy_id == "shadow:alpha_v2"))).scalar()
+            rows = (await s.execute(select(Av2Evaluation))).scalars().all()
+            same = []
+            for r in rows:
+                cfg = (await s.execute(select(Av2Config).where(Av2Config.config_hash == r.config_hash))).scalar_one()
+                ctx, cnt = AE.restore_ctx(r.inputs)
+                ev = EV.evaluate(ctx, {"id": cfg.config_id, "hash": cfg.config_hash, "body": cfg.body},
+                                 ctx_counts=cnt)
+                same.append(ev["decision"] == r.decision and ev["reason_codes"] == r.reason_codes)
+            good = next(r for r in rows if r.token_address == TOK)
+        return n, n_rg, n_ev, same, good
+    n, n_rg, n_ev, same, good = run_pg(body)
+    assert n == 2 and n_rg == 1 and n_ev == 2 and all(same)
+    # discovery sources came from the JSON column without an aggregate over JSON (PostgreSQL has no max(json))
+    assert good.inputs["ctx"]["discovery_sources"] == ["dex_boost_latest"]
+    assert isinstance(good.price_usd, Decimal)
+
+
+@pg
+@rd
+def test_pg_redis_alpha_v2_job_in_the_worker_pauses_and_resumes():
+    from app.intel.alpha import engine as AE
+    from app.intel.alpha.models import Av2Evaluation
+    from app.intel.bus import RedisBus
+    from app.intel.worker import Job, ResearchWorker
+    from tests.test_alpha_v2_engine import seed, settings
+
+    async def body(eng, sf):
+        bus = RedisBus(REDIS)
+        pre = f"a{os.getpid()}"
+        st = settings(intel_bus_prefix=pre, redis_url=REDIS)
+        e = AE.from_settings(st, sf)
+        w = ResearchWorker(st, bus, sf, consumer="a1", jobs=[Job("alpha_v2", lambda: True, 300.0,
+                                                                  lambda: e.run_once(now=T0))])
+        await seed(sf)
+        await bus.set(f"{pre}:control", b"paused", ttl_s=60)
+        paused = await w.run_jobs_once(now=10**9)
+        await bus.delete(f"{pre}:control")
+        ran = await w.run_jobs_once(now=10**9)
+        async with sf() as s:
+            n = (await s.execute(select(func.count()).select_from(Av2Evaluation))).scalar()
+        await bus.close()
+        return paused, ran, n
+    paused, ran, n = run_pg(body)
+    assert paused == [] and ran == ["alpha_v2"] and n == 2
