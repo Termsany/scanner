@@ -15,7 +15,7 @@ owner's OK (see DEPLOYMENT_CHECKLIST.md).
 | SEC-07 | High | ETH aggregator answer trusted | Fixed | test_eth_trader | Confirm KyberSwap router address before ETH live |
 | SEC-08 | High | ETH buy sized from bad price | Fixed | test_eth_trader | — |
 | SEC-09 | High | Telegram group members as owner | Fixed | test_sec09 | Set `TELEGRAM_OWNER_USER_IDS` if the owner chat is a group |
-| SEC-15 | Medium | Unknown honeypot = safe (ETH) | Fixed (behavior change) | test_eth_trader | Accept, or set `ETH_REQUIRE_KNOWN_SECURITY=false` |
+| SEC-15 | Medium | Unknown honeypot = safe (ETH) | Fixed (behavior change accepted by the owner, 2026-12-02) | test_eth_trader | — (keep `ETH_REQUIRE_KNOWN_SECURITY=true`) |
 | SEC-13 | Medium | Provider URLs → XSS | Fixed | test_sec13 | — |
 | SEC-11 | Medium | Cacheable account responses | Fixed | test_sec11 | — |
 | SEC-12 | Medium | WebSocket limits | Fixed | test_sec12 | — |

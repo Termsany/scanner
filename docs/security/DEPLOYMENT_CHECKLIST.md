@@ -6,7 +6,7 @@ money: deploy outside busy market hours and watch the first minutes.
 ## Before merging
 - [ ] Review PR `development-v2` → `main` (diff, SECURITY_AUDIT.md, TEST_REPORT.md).
 - [ ] CI green (backend tests, pip-audit, bandit, npm audit, frontend build).
-- [ ] Decide on the behavior change SEC-15 (`ETH_REQUIRE_KNOWN_SECURITY`, default true).
+- [x] Behavior change SEC-15 accepted by the owner (2026-12-02): keep `ETH_REQUIRE_KNOWN_SECURITY=true`.
 
 ## Configuration (`backend/.env` on the server; never commit it)
 - [ ] `REDIS_URL` points at the compose Redis (compose sets `redis://redis:6379/0` for api and worker). With it set,
