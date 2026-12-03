@@ -142,15 +142,25 @@ def ip_of(request: Request) -> str:
 
 
 def _redis():
-    url = get_settings().redis_url
-    if not url:
+    """The limiter's Redis client. Raises (-> 503 through _limiter_down) when the ACL credentials are configured
+    but unusable: the limiter never falls back to per-process memory because of a credentials problem."""
+    s = get_settings()
+    if not s.redis_url:
         return None
     if not _redis_client:
         import redis.asyncio as aioredis
 
-        _redis_client.append(aioredis.from_url(url, decode_responses=True, socket_timeout=2,
+        _redis_client.append(aioredis.from_url(s.redis_dsn(), decode_responses=True, socket_timeout=2,
                                                socket_connect_timeout=2))
     return _redis_client[0]
+
+
+def _limiter_client():
+    try:
+        return _redis()
+    except Exception as exc:  # e.g. RedisCredentialsError: unusable credentials count as "Redis down"
+        _limiter_down(exc)
+        return None
 
 
 def _limiter_down(exc: Exception) -> None:
@@ -160,7 +170,7 @@ def _limiter_down(exc: Exception) -> None:
 
 
 async def too_many(*keys: str) -> bool:
-    r = _redis()
+    r = _limiter_client()
     if r is not None:
         try:
             vals = await r.mget(["rl:" + k for k in keys]) if keys else []
@@ -180,7 +190,7 @@ async def too_many(*keys: str) -> bool:
 
 
 async def failed(*keys: str) -> None:
-    r = _redis()
+    r = _limiter_client()
     if r is not None:
         try:
             async with r.pipeline(transaction=True) as p:
@@ -196,7 +206,7 @@ async def failed(*keys: str) -> None:
 
 
 async def cleared(*keys: str) -> None:
-    r = _redis()
+    r = _limiter_client()
     if r is not None:
         try:
             await r.delete(*["rl:" + k for k in keys])

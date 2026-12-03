@@ -208,9 +208,10 @@ class SignalHub:
         import redis.asyncio as aioredis
 
         while True:
-            client = aioredis.from_url(self.settings.redis_url, decode_responses=True)
-            pubsub = client.pubsub()
+            client = pubsub = None
             try:
+                client = aioredis.from_url(self.settings.redis_dsn(), decode_responses=True)
+                pubsub = client.pubsub()
                 await pubsub.subscribe(self.settings.redis_signal_channel)
                 async for item in pubsub.listen():
                     if item.get("type") != "message":
@@ -228,8 +229,10 @@ class SignalHub:
                 await asyncio.sleep(3)
             finally:
                 with contextlib.suppress(Exception):
-                    await pubsub.aclose()
-                    await client.aclose()
+                    if pubsub is not None:
+                        await pubsub.aclose()
+                    if client is not None:
+                        await client.aclose()
 
     async def _poll_runs_loop(self) -> None:
         while True:

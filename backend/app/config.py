@@ -23,6 +23,11 @@ class Settings(BaseSettings):
     # --- Persistence -------------------------------------------------------
     database_url: str = f"sqlite+aiosqlite:///{(BACKEND_DIR / 'alpha_scanner.db').as_posix()}"
     redis_url: str | None = None  # e.g. redis://localhost:6379/0 ; None -> in-memory fallback
+    # Redis ACL sign-in (docs/security/REDIS_ACL.md): this process's Redis user and a file holding its password (a
+    # compose secret under /run/secrets). The password is never put in the environment or in REDIS_URL; it is added
+    # to the connection by redis_dsn(). Both unset = REDIS_URL as given (local development, CI).
+    redis_username: str | None = None
+    redis_password_file: str | None = None
 
     # --- Scanner loop ------------------------------------------------------
     scan_interval_seconds: int = 60
@@ -539,6 +544,38 @@ class Settings(BaseSettings):
 
     def blocked_mints(self) -> set[str]:
         return {m.strip() for m in (self.live_blocked_mints or "").split(",") if m.strip()}
+
+    def redis_dsn(self) -> str | None:
+        """REDIS_URL with this process's ACL user and the password read from REDIS_PASSWORD_FILE (see redis_dsn)."""
+        return redis_dsn(self.redis_url, self.redis_username, self.redis_password_file)
+
+
+class RedisCredentialsError(RuntimeError):
+    """REDIS_PASSWORD_FILE is configured but cannot be used: never connect to Redis without the credentials."""
+
+
+def redis_dsn(url: str | None, username: str | None, password_file: str | None) -> str | None:
+    """The Redis URL to connect with. With a password file: the ACL user and the file's password are put into the
+    URL's credentials (percent-encoded), whatever REDIS_URL carried. Raises RedisCredentialsError when the file is
+    set but missing, unreadable or empty, so a caller fails closed instead of signing in as nobody."""
+    if not url or not password_file:
+        return url
+    from urllib.parse import quote, urlsplit, urlunsplit
+
+    try:
+        password = Path(password_file).read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RedisCredentialsError(f"Redis password file unreadable ({type(exc).__name__})") from None
+    if not password:
+        raise RedisCredentialsError("Redis password file is empty")
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host:                                   # IPv6 literal
+        host = f"[{host}]"
+    netloc = f"{quote(username or '', safe='')}:{quote(password, safe='')}@{host}"
+    if parts.port:
+        netloc += f":{parts.port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
 @lru_cache
