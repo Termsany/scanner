@@ -233,6 +233,23 @@ class Settings(BaseSettings):
     live_tx_max_ata_creates: int = 4                # token accounts (ours only) a swap may create
     live_tx_extra_programs: list[str] = Field(default_factory=list)   # more top-level programs to allow
     live_tx_simulate_jupiter: bool = True           # simulate Jupiter swaps and check the balance changes
+    # Independent quote check (app/quote_check.py, follow-up to H1): a Jupiter quote is compared with prices that do
+    # not come from Jupiter (the coin's own curve / pool reserves read over our RPC, DexScreener, GeckoTerminal)
+    # before the swap is built. off | shadow (log only, the default until the owner reviews its verdicts) | enforce
+    live_quote_check: str = "shadow"
+    live_quote_check_buy_max_dev_bps: int = 1_500      # entry: quote at most 15 % below the references' estimate
+    live_quote_check_sell_max_dev_bps: int = 2_500     # exit: 25 % (being stuck in a falling coin also costs)
+    live_quote_check_max_over_bps: int = 5_000         # quote 50 % ABOVE every reference: a reference or quote is off
+    live_quote_check_ref_disagree_bps: int = 2_000     # references more than 20 % apart: refuse (stale / manipulated)
+    live_quote_check_max_ref_age_s: float = 30.0
+    live_quote_check_min_liquidity_sol: float = 5.0    # an index (chart) price on less than this is not evidence
+    live_quote_check_max_liquidity_share: float = 0.2  # a trade above 20 % of the quote-side liquidity is refused
+    live_quote_check_budget_per_minute: int = 30       # per reference provider (DexScreener, RPC); Gecko: shared budget
+    live_quote_check_timeout_s: float = 3.0
+    # enforce, exits only: a sell that could not be VERIFIED (too few references, a provider down, over budget, the
+    # check not running) still goes, with a warning; a sell quote SHOWN to be too low is always refused. Being stuck
+    # in a falling coin costs more than an unverified exit, and the quote's on-chain minimum (H1) still binds.
+    live_quote_check_exit_fail_open: bool = True
     pumpportal_fee_max_pct: float = 1.0             # PumpPortal's fee (0.5% today) may be at most this
     live_max_slippage_bps: int = 5_000           # retries after a slippage failure widen up to this (50%)
     live_priority_fee_lamports: int = 1_000_000  # cap on priority fee per swap (0.001 SOL)
