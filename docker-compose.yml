@@ -12,6 +12,26 @@ x-hardening: &hardening
 x-backend-env: &backend-env
   DATABASE_URL: postgresql+asyncpg://alpha:${POSTGRES_PASSWORD:-alpha}@postgres:5432/alpha
   REDIS_URL: redis://redis:6379/0
+  # the Redis password is a compose secret file, never an environment value (app.config.redis_dsn)
+  REDIS_PASSWORD_FILE: /run/secrets/redis_password
+
+# Networks (docs/security/REDIS_ACL.md):
+#   data: internal (no route out). PostgreSQL and Redis live only here, with the two services that use them.
+#   edge: the default bridge. Published ports and internet access for api, worker and the dashboard.
+# The dashboard is on edge only: it cannot reach Redis or PostgreSQL. Redis and PostgreSQL cannot reach the internet.
+networks:
+  data:
+    internal: true
+  edge: {}
+
+# One Redis ACL password per client: create them with `bash deploy/redis/make_secrets.sh` (never committed).
+secrets:
+  redis_api:
+    file: ./secrets/redis_api.pw
+  redis_worker:
+    file: ./secrets/redis_worker.pw
+  redis_health:
+    file: ./secrets/redis_health.pw
 
 services:
   postgres:
@@ -23,6 +43,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-alpha}
       POSTGRES_DB: alpha
     volumes: [pgdata:/var/lib/postgresql/data]
+    networks: [data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U alpha"]
       interval: 5s
@@ -31,14 +52,17 @@ services:
 
   redis:
     image: redis:7-alpine
-    # no ports: reachable only on the compose network. The API's sign-in limits live here (fail closed if down).
-    # protected-mode stays OFF: with it on and no password, Redis 7 refuses every non-loopback client, so api and
-    # worker (other containers) could not connect, and sign-in would answer 503. CI's compose-smoke job proved it.
-    # The isolation is the unpublished port on the compose network; a password (requirepass) is a follow-up.
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--protected-mode", "no"]
+    # Private: the internal `data` network only (no published port, no route to the internet). Every client signs in
+    # as its own ACL user with least-privilege key and command rules; the default user is off. deploy/redis/start.sh
+    # builds the users from the secret files and gives redis-server only SHA-256 hashes, then drops to the `redis`
+    # user. Fail closed: a client without valid credentials gets NOAUTH / WRONGPASS (sign-in then answers 503).
+    entrypoint: ["/bin/sh", "/opt/redis/start.sh"]
+    volumes: ["./deploy/redis/start.sh:/opt/redis/start.sh:ro"]
+    secrets: [redis_api, redis_worker, redis_health]
+    networks: [data]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_health)\" redis-cli --no-auth-warning --user health ping | grep -q PONG"]
       interval: 5s
       retries: 10
     restart: unless-stopped
@@ -49,7 +73,10 @@ services:
     env_file: [./backend/.env]
     environment:
       <<: *backend-env
+      REDIS_USERNAME: api
       RUN_SCANNER_IN_API: "false"
+    secrets: [{source: redis_api, target: redis_password}]
+    networks: [data, edge]
     volumes: ["./backend/data:/srv/data:ro"]   # smart_wallets.json; edit on the host, no rebuild
     ports: ["${API_BIND:-127.0.0.1:8000}:8000"]
     depends_on:
@@ -68,7 +95,11 @@ services:
     build: ./backend
     command: ["python", "-m", "app.scanner_worker"]
     env_file: [./backend/.env]
-    environment: *backend-env
+    environment:
+      <<: *backend-env
+      REDIS_USERNAME: worker
+    secrets: [{source: redis_worker, target: redis_password}]
+    networks: [data, edge]
     volumes: ["./backend/data:/srv/data:ro"]
     depends_on:
       # The API creates the tables on startup; waiting for it avoids a create_all race on a fresh database.
@@ -83,6 +114,7 @@ services:
         # URL the *browser* uses for the API. Empty = same origin (nginx proxies /api and /ws).
         NEXT_PUBLIC_API_URL: ${PUBLIC_API_URL-http://localhost:8000}
     ports: ["${DASHBOARD_BIND:-127.0.0.1:3000}:3000"]
+    networks: [edge]
     depends_on: [api]
     restart: unless-stopped
 
