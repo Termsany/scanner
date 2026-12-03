@@ -559,7 +559,7 @@ def test_dropped_buy_is_rebroadcast_then_retried_with_fresh_quote(monkeypatch):
     def quote(req):
         state["quotes"] += 1
         state["attempt"] += 1
-        return httpx.Response(200, json={"outAmount": "5000", "inAmount": "1"})
+        return httpx.Response(200, json={"outAmount": "5000", "inAmount": "1", "otherAmountThreshold": "1"})
 
     with respx.mock:
         respx.post("https://rpc.test/").mock(side_effect=rpc)
@@ -681,7 +681,7 @@ def test_slippage_failure_retries_with_wider_slippage(monkeypatch):
 
     def quote(req):
         st["bps"].append(int(parse_qs(urlparse(str(req.url)).query)["slippageBps"][0]))
-        return httpx.Response(200, json={"outAmount": "7000"})
+        return httpx.Response(200, json={"outAmount": "7000", "otherAmountThreshold": "1"})
 
     with respx.mock:
         respx.post("https://rpc.test/").mock(side_effect=rpc)

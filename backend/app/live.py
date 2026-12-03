@@ -34,6 +34,7 @@ from app.models import Chain, LivePosition, TrackerCursor, WalletTrade
 from app.repository import utc
 
 log = logging.getLogger("live")
+_BACKGROUND: set[asyncio.Task] = set()     # shadow checks in flight (kept referenced until done)
 
 SOL_MINT = "So11111111111111111111111111111111111111112"
 LAMPORTS = 1_000_000_000
@@ -967,6 +968,10 @@ class JupiterExecutor:
         `expect`: what we asked for; `sim`: (token balance, SOL balance) before, for the simulation check."""
         from solders.transaction import VersionedTransaction
 
+        if expect is not None and not q.get("otherAmountThreshold"):
+            # H1 follow-up: without the quote's own minimum there is nothing to bind the built route to
+            raise SwapError("transaction refused: the quote has no minimum output (otherAmountThreshold)")
+        await self._quote_check(q, expect)                         # independent prices, before building
         t_build = time.monotonic()
         r = await JUPITER.request(self.http, "POST", f"{self.s.jupiter_api_url}/swap/v1/swap", low=self.mode == "dry", json={
             "quoteResponse": q, "userPublicKey": self.pubkey, "wrapAndUnwrapSol": True,
@@ -992,6 +997,49 @@ class JupiterExecutor:
         if self.s.live_tx_simulate_jupiter and sim is not None:
             await self._simulate_check(raw, expect, *sim)         # second, independent check
         return await self._send_tx(tx_bytes, last_valid, signed_b64=raw, expect=expect)
+
+    async def _quote_check(self, q: dict[str, Any], expect: Any) -> None:
+        """Compare the Jupiter quote with prices that don't come from Jupiter (app/quote_check.py). shadow: the
+        verdict is logged in the background and never delays or blocks the trade; enforce: a refusal, or a check
+        that cannot run, stops the trade (fail closed)."""
+        from app import quote_check
+
+        mode = str(self.s.live_quote_check or "off").lower()
+        if expect is None or mode == "off":
+            return
+        enforce = mode != "shadow"                       # anything but off / shadow enforces (a typo never relaxes)
+        chk = quote_check.CHECKER
+        if chk is None:
+            if enforce:
+                raise SwapError("quote check refused: the independent price check is not running")
+            return
+
+        async def run() -> tuple[bool, str]:
+            try:
+                dec = await self.decimals(expect.mint)
+                ain, aout = int(q["inAmount"]), int(q["outAmount"])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("quote check %s %s %s: quote unreadable (%s)", mode, expect.side, expect.mint[:8],
+                            type(exc).__name__)
+                return False, f"quote unreadable ({type(exc).__name__})"
+            if expect.side == "buy":
+                amount_in, out = ain / LAMPORTS, aout / 10 ** dec
+            else:
+                amount_in, out = ain / 10 ** dec, aout / LAMPORTS
+            v = await chk.check(expect.side, expect.mint, amount_in, out)
+            if not v.ok:
+                log.warning("quote check %s %s %s: %s (used %s, missing %s)", mode, expect.side, expect.mint[:8],
+                            v.text(), v.used, v.dropped)
+            return v.ok, v.text()
+
+        if not enforce:
+            t = asyncio.create_task(run())
+            _BACKGROUND.add(t)
+            t.add_done_callback(_BACKGROUND.discard)
+            return
+        ok, why = await run()
+        if not ok:
+            raise SwapError(f"quote check refused: {why}")
 
     def _expect(self, side: str, mint: str, max_in: int, source: str, **kw: Any) -> Any:
         from app.tx_guard import TxExpect
@@ -3504,6 +3552,12 @@ class LiveTrader:
             pump_prices.PUMP = pump_prices.PumpPrices(self.s)
             self._pump_task = asyncio.create_task(pump_prices.PUMP.run_forever())
             log.info("PumpPortal prices on (max %d coins at once)", self.s.live_pump_prices_max_coins)
+        if str(self.s.live_quote_check or "off").lower() != "off":
+            from app import quote_check
+
+            quote_check.CHECKER = quote_check.QuoteChecker(self.s, httpx.AsyncClient(
+                timeout=httpx.Timeout(10.0), headers={"User-Agent": "alpha-scanner/0.1"}))
+            log.info("Independent quote check: %s", self.s.live_quote_check)
         if self.s.live_pool_prices and self.s.live_rpc_url:
             from app import pool_prices
 
