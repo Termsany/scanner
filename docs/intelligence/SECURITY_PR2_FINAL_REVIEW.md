@@ -1,9 +1,22 @@
-# PR #2 (`development-v2` @ 373dc0d) — final security review (Phase 10, read-only)
+# PR #2 (`development-v2` @ 373dc0d) — final security review (Phase 10)
 
 Not merged, not modified. Evidence: code read on a `git archive` copy, plus a probe run against the recorded
 fixtures in `tests/test_tx_guard.py` (the probe was not committed).
 
-## Verdict: NO-GO for merge until finding H1 is fixed
+## Verdict: H1 fixed on `development-v2` in b662b73 (PR #2 updated, not merged)
+
+The merge still needs the owner's separate approval. M1–M3 and L1–L3 remain open; none of them is critical or high.
+
+**H1 fix (b662b73):**
+- **Jupiter:** the route's on-chain minimum (`quoted_out × (1 − slippage)`) must reach the quote's `otherAmountThreshold`.
+- **pump.fun:** the trade must use the coin's own bonding curve.
+- **PumpSwap:** the trade must use the coin's canonical pool (a PDA). This was checked against all 10 recorded fixtures.
+- **Provider-built sells:** a sell without an expected minimum is refused before signing. PumpPortal sells: our own estimate × (1 − slippage) × 0.9.
+- **Simulation:** the buy (tokens) and sell (lamports) minimums are checked.
+- **Tests:** `test_tx_guard_h1.py` (19). Full local suite: 507 passed.
+- **Residual:** a quote API that returns a bad quote together with a matching transaction still passes. Catching that needs an independent price check (follow-up).
+
+### Original verdict: NO-GO for merge until finding H1 is fixed
 
 ### H1 — HIGH: the minimum output is not bound to the quote (guard and simulation both accept ~0 output)
 - `app/tx_guard.py` `_check_jupiter`: checks only that `quoted_out > 0` and `slip <= max_slippage_bps`.
