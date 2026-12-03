@@ -231,6 +231,11 @@ class Settings(BaseSettings):
     live_tx_max_ata_creates: int = 4                # token accounts (ours only) a swap may create
     live_tx_extra_programs: list[str] = Field(default_factory=list)   # more top-level programs to allow
     live_tx_simulate_jupiter: bool = True           # simulate Jupiter swaps and check the balance changes
+    # Dry runs rehearse the Jupiter path (docs/security/JUPITER_DRY_REHEARSAL.md): a dry account with a wallet
+    # address has its quote checked, the swap built by Jupiter, the H1 minimum bound and the transaction validated
+    # exactly as in live mode, then stops: nothing is signed, nothing is sent (sendTransaction is refused outright
+    # outside live mode). A refusal fails the dry trade as it would fail the live one.
+    live_dry_rehearse_jupiter: bool = True
     # Independent quote check (app/quote_check.py, follow-up to H1): a Jupiter quote is compared with prices that do
     # not come from Jupiter (the coin's own curve / pool reserves read over our RPC, DexScreener, GeckoTerminal)
     # before the swap is built. off | shadow (log only, the default until the owner reviews its verdicts) | enforce
