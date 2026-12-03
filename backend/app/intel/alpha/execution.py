@@ -55,14 +55,25 @@ def feasibility(f: dict[str, Any], cfg: dict[str, Any], *, chain: str, curve: di
     on_curve = bool(curve) or f.get("curve_status") == "bonding"     # app.intel.features.curve_status values
     basis, impact, venue = None, None, None
     q_age = None
+    q_lead = None
+    max_lead = float(xc.get("quote_max_lead_s", 0))
     if quote and num(quote.get("at")) is not None:
         q_age = as_of_ts - float(quote["at"])
-        if q_age < 0:                      # a quote from after as_of is not visible at as_of
+        if q_age < 0 and -q_age <= max_lead:
+            # fetched during this live pass, after the floored as_of: used for impact / route / fees only
+            q_lead, q_age = round(-q_age, 1), 0.0
+            reasons.append(f"quote fetched {q_lead:.0f}s after as_of (live pass; impact and route only)")
+        elif q_age < 0:                    # a quote from (well) after as_of is not visible at as_of
             reasons.append("quote time after as_of (ignored)")
             q_age = None
+    q_state = (quote or {}).get("state", "OK" if quote else None)
+    q_fresh = bool(quote) and q_age is not None and q_age <= float(xc["quote_max_age_s"])
     q_impact = num((quote or {}).get("price_impact_pct"))
-    if quote and q_age is not None and q_age <= float(xc["quote_max_age_s"]) and q_impact is not None \
-            and q_impact >= 0:
+    q_exit_impact = num((quote or {}).get("exit_price_impact_pct"))
+    no_route = q_fresh and (q_state == "NO_ROUTE" or (quote or {}).get("route_available") is False)
+    no_exit = q_fresh and q_state == "OK" and bool(xc.get("require_exit_route")) and \
+        (quote or {}).get("exit_route_available") is False
+    if q_fresh and q_state == "OK" and q_impact is not None and q_impact >= 0:
         basis, impact = "quote", q_impact
         venue = "solana_curve" if on_curve else ("solana_amm" if is_sol else "evm_amm")
     elif curve and num(curve.get("real_sol_lamports")) is not None and float(curve["real_sol_lamports"]) >= 0 \
@@ -111,12 +122,21 @@ def feasibility(f: dict[str, Any], cfg: dict[str, Any], *, chain: str, curve: di
     sec_known = security.get("known", False)
 
     rt = None
-    if impact is not None and fee_pct is not None and net_fee_pct is not None and tax_pct is not None:
-        rt = 2 * impact + 2 * fee_pct + 2 * net_fee_pct + tax_pct + (delay_slip or 0.0)
+    q_rt = num((quote or {}).get("round_trip_pct")) if basis == "quote" else None
+    if basis == "quote" and q_rt is not None and net_fee_pct is not None and tax_pct is not None:
+        # the quoted entry + exit already contain both impacts and the pools' fees
+        rt = q_rt + 2 * net_fee_pct + tax_pct + (delay_slip or 0.0)
+    elif impact is not None and fee_pct is not None and net_fee_pct is not None and tax_pct is not None:
+        exit_impact = q_exit_impact if basis == "quote" and q_exit_impact is not None else impact
+        rt = impact + exit_impact + 2 * fee_pct + 2 * net_fee_pct + tax_pct + (delay_slip or 0.0)
     breakeven = None if rt is None or rt >= 100 else rt / (100 - rt) * 100
     lch = num(f.get("liq_change_15m_pct"))
     deteriorating = lch is not None and lch <= -20
 
+    if no_route:
+        exit_blocked.append("no executable route (quote)")
+    if no_exit:
+        exit_blocked.append("no exit route (quote)")
     if exit_blocked:
         status = "INFEASIBLE"
         reasons += [f"exit blocked: {x}" for x in exit_blocked]
@@ -155,7 +175,9 @@ def feasibility(f: dict[str, Any], cfg: dict[str, Any], *, chain: str, curve: di
             "tax_pct_round_trip": _r(tax_pct), "taxes_known": taxes_known, "entry_delay_s": delay,
             "delay_slippage_pct": _r(delay_slip), "round_trip_cost_pct": _r(rt), "break_even_move_pct": _r(breakeven),
             "exit_feasible": not exit_blocked if sec_known or exit_blocked else None,
-            "market_deteriorating": deteriorating, "quote_age_s": _r(q_age, 1), "confidence": _r(conf),
+            "market_deteriorating": deteriorating, "quote_age_s": _r(q_age, 1), "quote_lead_s": q_lead,
+            "quote_state": q_state, "exit_price_impact_pct": _r(q_exit_impact) if basis == "quote" else None,
+            "quote_round_trip_pct": _r(q_rt), "confidence": _r(conf),
             "score": _r(score, 1), "missing": missing, "reasons": reasons, "version": EXECUTION_VERSION,
             "assumptions": {"fees_pct": xc["fees_pct"], "network_fee": xc["network_fee"],
                             "curve_virtual_sol": xc["curve_virtual_sol"]}}

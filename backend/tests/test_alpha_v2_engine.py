@@ -321,3 +321,34 @@ def test_flag_warnings_name_missing_inputs_and_switch_nothing():
     assert any("CAPTURE" in x for x in w) and any("OUTCOMES" in x for x in w) and any("Smart Money" in x for x in w)
     assert s.intel_alpha_v2_enabled is True  # validation reports, it does not switch flags
     assert flag_warnings(settings(intel_alpha_v2_enabled=False, intel_early_enabled=False)) == []
+
+
+def test_quote_evidence_is_stored_with_the_inputs_and_reproduces():
+    class FakeQuotes:
+        def __init__(self):
+            self.asked = []
+
+        async def quote(self, chain, token, size_sol, sizes=()):
+            self.asked.append(token)
+            return {"state": "OK", "at": T0.timestamp() + 10, "price_impact_pct": 0.8, "exit_price_impact_pct": 1.1,
+                    "round_trip_pct": 4.0, "route_available": True, "exit_route_available": True}
+
+    async def body(sf):
+        await seed(sf)
+        e = AE.AlphaEngine(settings(intel_alpha_v2_config="av2-prior-2", intel_quotes_per_pass=1), sf)
+        e.quotes = FakeQuotes()
+        await e.run_once(now=T0)
+        assert len(e.quotes.asked) == 1                       # bounded per pass
+        from app.intel.alpha import evaluate as EV
+
+        async with sf() as s:
+            rows = (await s.execute(select(Av2Evaluation))).scalars().all()
+            quoted = [r for r in rows if (r.inputs["ctx"].get("quote") or {}).get("state") == "OK"]
+            assert len(quoted) == 1
+            row = quoted[0]
+            ctx, cnt = AE.restore_ctx(row.inputs)
+            cfg = (await s.execute(select(Av2Config).where(Av2Config.config_hash == row.config_hash))).scalar_one()
+            ev = EV.evaluate(ctx, {"id": cfg.config_id, "hash": cfg.config_hash, "body": cfg.body}, ctx_counts=cnt)
+            assert ev["decision"] == row.decision and ev["execution"]["basis"] == "quote"
+            assert ev["execution"]["quote_lead_s"] == 10.0
+    _run(body)

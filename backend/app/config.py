@@ -619,13 +619,16 @@ class Settings(BaseSettings):
     intel_alpha_v2_lookback_minutes: int = 120   # candidates seen by V1 capture / early discovery this recently
     intel_alpha_v2_position_sol: float = 0.5     # research position size for execution feasibility
     intel_alpha_v2_position_usd: float = 100.0   # same, for EVM chains
-    intel_alpha_v2_config: str = "av2-prior-1"   # experimental prior config id (app/intel/alpha/config.py)
+    intel_alpha_v2_config: str = "av2-prior-2"   # experimental prior config id (app/intel/alpha/config.py)
     intel_alpha_v2_sample_rate: float = 0.25     # share of non-candidate decisions tracked as shadow outcome events
     intel_alpha_v2_retention_days: int = 30      # evaluations not linked to a signal or an outcome event
-    # Reserved (not wired in Phase 8): the only quote client lives in the live trader, which the research worker
-    # must not import. Execution feasibility uses curve reserves / reported liquidity instead (estimates).
+    # Read-only research quotes (Phase 9, app/intel/quotes.py): a keyless GET of Jupiter's quote endpoint from the
+    # research worker for Alpha V2 execution feasibility; no key, no signer, never /swap. Off by default.
     intel_quotes_enabled: bool = False
-    intel_quotes_per_minute: int = 10
+    intel_quotes_per_minute: int = 6             # shared Redis budget "jupiter_quote"; the live trader shares the host
+    intel_quotes_per_pass: int = 5               # Alpha V2 tokens quoted per pass (entry + exit = 2 requests each)
+    intel_quotes_url: str = "https://lite-api.jup.ag"   # keyless, read-only; app/intel/quotes.py
+    intel_quotes_timeout_s: float = 4.0
 
     log_level: str = "INFO"
 

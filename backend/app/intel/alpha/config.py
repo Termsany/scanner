@@ -69,9 +69,17 @@ _BASE: dict[str, Any] = {
     },
 }
 
+# av2-prior-2 (Phase 9): av2-prior-1 plus read-only quote evidence. A quote fetched during a live pass is stamped
+# after the pass's as_of (as_of is floored to the interval for idempotency); it may be used up to quote_max_lead_s
+# later, and only its impact / route / fees, never its price. The lead is recorded with the decision.
+_PRIOR2 = copy.deepcopy(_BASE)
+_PRIOR2["execution"].update({"quote_max_lead_s": 120, "require_exit_route": True})
+
 PRIORS: dict[str, dict[str, Any]] = {
     "av2-prior-1": {"id": "av2-prior-1", "version": "1.0.0", "label": LABEL,
                     "effective_from": "2026-12-02T00:00:00+00:00", "body": _BASE},
+    "av2-prior-2": {"id": "av2-prior-2", "version": "2.0.0", "label": LABEL,
+                    "effective_from": "2026-12-03T00:00:00+00:00", "body": _PRIOR2},
 }
 
 

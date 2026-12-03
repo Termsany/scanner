@@ -155,6 +155,7 @@ class AlphaEngine:
         self.cache = cache
         self.owner = f"av2-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         self.last: dict[str, Any] | None = None
+        self.quotes: Any = None            # app.intel.quotes.QuoteClient when INTEL_QUOTES_ENABLED (worker only)
 
     def config(self) -> dict[str, Any]:
         return C.get(str(self.s.intel_alpha_v2_config), position_sol=float(self.s.intel_alpha_v2_position_sol),
@@ -246,6 +247,20 @@ class AlphaEngine:
         existing = set((await session.execute(select(Av2Evaluation.eval_key).where(
             Av2Evaluation.eval_key.in_(list(keys.values()))))).scalars().all())
         rows, evs = [], {}
+        if self.quotes is not None and chain == "solana":
+            # read-only quotes for the first tokens of the pass (bounded; each entry + exit takes budget slots).
+            # The quote is part of the stored input snapshot, so the evaluation stays reproducible.
+            todo = [t for t in tokens if keys[t] not in existing][:max(0, int(self.s.intel_quotes_per_pass))]
+            out["quotes"] = 0
+            for tok in todo:
+                try:
+                    q = await self.quotes.quote(chain, tok, float(config["body"]["execution"]["position_sol"]))
+                except Exception:          # a quote failure is an UNAVAILABLE quote, never a failed pass
+                    log.debug("quote failed for %s", tok, exc_info=True)
+                    q = {"state": "UNAVAILABLE", "at": None}
+                if q.get("at") is not None:
+                    ctxs[tok].quote = q
+                out["quotes"] += 1
         for tok in tokens:
             if keys[tok] in existing:
                 out["duplicates"] += 1
@@ -434,5 +449,13 @@ class AlphaEngine:
 
 
 def from_settings(settings: Any, session_factory: Any, cache: Any = None) -> AlphaEngine:
-    """The worker's engine. No network access: it reads only what the other research engines stored."""
-    return AlphaEngine(settings, session_factory, cache)
+    """The worker's engine. It reads what the other research engines stored; its only network access is the
+    optional read-only quote client (INTEL_QUOTES_ENABLED)."""
+    e = AlphaEngine(settings, session_factory, cache)
+    if getattr(settings, "intel_quotes_enabled", False):
+        import httpx
+
+        from app.intel.quotes import from_settings as quote_client
+
+        e.quotes = quote_client(settings, cache, httpx.AsyncClient(headers={"User-Agent": "sirb-research/1"}))
+    return e

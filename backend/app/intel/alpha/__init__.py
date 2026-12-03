@@ -6,7 +6,7 @@ trading code reads. See docs/intelligence/ALPHA_SCORING_V2.md."""
 FEATURE_VERSION = "av2f-1.1.0"   # 1.1: ticks filtered on available_at (Phase 9)
 PHASE_VERSION = "mp-1.0.0-exp"
 TIMING_VERSION = "et-1.0.0-exp"
-EXECUTION_VERSION = "ex-1.0.0-exp"
+EXECUTION_VERSION = "ex-1.1.0-exp"   # 1.1: quote round trip, exit route, quote lead (Phase 9)
 OPPORTUNITY_VERSION = "op-1.0.0-exp"
 RISK_VERSION = "rk-1.0.0-exp"
 CONFIDENCE_VERSION = "dc-1.0.0"
