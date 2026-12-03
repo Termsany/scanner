@@ -52,7 +52,7 @@ async def lsn(eng) -> str:
 
 async def wal_since(eng, a: str) -> int:
     async with eng.connect() as c:
-        return int((await c.execute(text("SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), CAST(:a AS pg_lsn))"),
+        return int((await c.execute(text("SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), CAST(CAST(:a AS text) AS pg_lsn))"),
                                     {"a": a})).scalar())
 
 
