@@ -29,6 +29,9 @@ SECRET_RE = re.compile(r"(PRIVATE_KEY|MNEMONIC|SEED_PHRASE|ENCRYPTION_KEY)", re.
 # provider keys are allowed but shared with production (same quota): warn so the owner decides
 SHARED_QUOTA = ("JUPITER_API_KEY", "PUMPPORTAL_API_KEY", "BIRDEYE_API_KEY", "ANTHROPIC_API_KEY", "LLM_API_KEY",
                 "GOPLUS_ACCESS_TOKEN", "RUGCHECK_API_KEY")
+# Redis ACL users (deploy/redis/start.sh): each client service signs in as its own user with its own secret
+REDIS_USERS = {"api": "api", "worker": "worker", "intel-worker": "intel"}
+STAGING_SECRETS_DIR = "secrets-staging"
 # host ports already bound on the production host (the compose defaults and the ports the inspection found)
 PRODUCTION_PORTS = {8000, 3000, 5432, 6379, 80, 443, 22, 8300, 3300, 3100, 3200, 4430, 8069, 8100, 8180, 34400}
 
@@ -129,6 +132,8 @@ def check(c: dict, stage: str) -> tuple[list[str], list[str]]:
     if not iw.get("read_only"):
         fail.append("intel-worker: filesystem not read-only")
 
+    fail += _redis_acl_checks(c)
+
     for vname, v in (c.get("volumes") or {}).items():
         real = (v or {}).get("name", vname)
         if (v or {}).get("external"):
@@ -139,6 +144,49 @@ def check(c: dict, stage: str) -> tuple[list[str], list[str]]:
         if (n or {}).get("external"):
             fail.append(f"network {nname}: external (could join production's)")
     return fail, warn
+
+
+def _nets(svc: dict) -> set[str]:
+    n = svc.get("networks") or {}
+    return set(n) if isinstance(n, (dict, list)) else set()
+
+
+def _redis_acl_checks(c: dict) -> list[str]:
+    """Redis isolation and ACL sign-in, as in production, with staging's own passwords."""
+    fail: list[str] = []
+    s = c.get("services") or {}
+    redis = s.get("redis") or {}
+    if "/opt/redis/start.sh" not in " ".join(map(str, redis.get("entrypoint") or [])):
+        fail.append("redis: not started by deploy/redis/start.sh (no ACL users)")
+    if redis.get("ports"):
+        fail.append("redis: publishes a port")
+    if _nets(redis) != {"data"}:
+        fail.append(f"redis: networks {sorted(_nets(redis))}, must be only the internal data network")
+    if not ((c.get("networks") or {}).get("data") or {}).get("internal"):
+        fail.append("network data: not internal (Redis and PostgreSQL would have a route out)")
+    if "data" in _nets(s.get("dashboard") or {}):
+        fail.append("dashboard: on the data network (must not reach Redis or PostgreSQL)")
+    if _nets(s.get("intel-worker") or {}) != {"data", "edge"}:
+        fail.append(f"intel-worker: networks {sorted(_nets(s.get('intel-worker') or {}))}, expected data and edge")
+    for name, user in REDIS_USERS.items():
+        svc = s.get(name) or {}
+        env = _env(svc)
+        if env.get("REDIS_USERNAME") != user:
+            fail.append(f"{name}: REDIS_USERNAME={env.get('REDIS_USERNAME')!r}, expected {user!r}")
+        if env.get("REDIS_PASSWORD_FILE") != "/run/secrets/redis_password":
+            fail.append(f"{name}: REDIS_PASSWORD_FILE is not /run/secrets/redis_password")
+        if env.get("REDIS_PASSWORD"):
+            fail.append(f"{name}: REDIS_PASSWORD is set (passwords only as secret files)")
+        if urlparse(env.get("REDIS_URL", "")).password:
+            fail.append(f"{name}: REDIS_URL carries a password")
+        sec = [(x.get("source"), x.get("target")) if isinstance(x, dict) else (x, x) for x in svc.get("secrets") or []]
+        if sec != [(f"redis_{user}", "redis_password")]:
+            fail.append(f"{name}: secrets {sec}, expected only redis_{user} as redis_password")
+    for sname, sec in (c.get("secrets") or {}).items():
+        path = str((sec or {}).get("file", "")).replace("\\", "/")
+        if sname.startswith("redis_") and f"/{STAGING_SECRETS_DIR}/" not in f"/{path}":
+            fail.append(f"secret {sname}: file {path} is not under ./{STAGING_SECRETS_DIR} (production's passwords?)")
+    return fail
 
 
 def main() -> int:

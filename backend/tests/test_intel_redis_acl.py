@@ -86,7 +86,8 @@ def test_make_secrets_creates_and_protects_the_intel_password():
     assert "redis_intel" in text.split("for name in", 1)[1].split(";", 1)[0]
     chown = next(x for x in text.splitlines() if x.startswith("chown 10001"))
     chmod = next(x for x in text.splitlines() if x.startswith("chmod 0400"))
-    assert "secrets/redis_intel.pw" in chown and "secrets/redis_intel.pw" in chmod
+    assert '"$D/redis_intel.pw"' in chown and '"$D/redis_intel.pw"' in chmod
+    assert "secrets|secrets-staging)" in text          # only the production or the staging directory
 
 
 def test_worker_env_allows_the_redis_credential_names():

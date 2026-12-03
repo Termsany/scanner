@@ -16,28 +16,43 @@ FLAGS = {k: "false" for k in ("INTEL_CAPTURE_ENABLED", "INTEL_OUTCOMES_ENABLED",
                                "INTEL_SM_ENABLED", "INTEL_DISCOVERY_ENABLED", "INTEL_EARLY_ENABLED",
                                "INTEL_ALPHA_V2_ENABLED", "INTEL_QUOTES_ENABLED")}
 DB = "postgresql+asyncpg://alpha:pw@postgres:5432/alpha"
+
+
+def _redis(user):      # the Redis ACL sign-in of one client service (docs/security/REDIS_ACL.md)
+    return {"REDIS_USERNAME": user, "REDIS_PASSWORD_FILE": "/run/secrets/redis_password"}
+
+
+def _secret(user):
+    return [{"source": f"redis_{user}", "target": "redis_password"}]
 GOOD = {
     "name": "alpha-staging",
     "services": {
         "postgres": {"image": "postgres:16-alpine", "volumes": [{"type": "volume", "source": "pgdata",
                                                                  "target": "/var/lib/postgresql/data"}]},
-        "redis": {"image": "redis:7-alpine"},
+        "redis": {"image": "redis:7-alpine", "entrypoint": ["/bin/sh", "/opt/redis/start.sh"],
+                  "networks": {"data": None}},
         "api": {"environment": {"DATABASE_URL": DB, "REDIS_URL": "redis://redis:6379/0", "LIVE_MODE": "off",
                                 "ETH_TRADER_MODE": "off", "LIVE_PRIVATE_KEY": "", "ETH_PRIVATE_KEY": "",
-                                "TELEGRAM_BOT_TOKEN": "", **FLAGS},
+                                "TELEGRAM_BOT_TOKEN": "", **FLAGS, **_redis("api")},
+                "secrets": _secret("api"), "networks": {"data": None, "edge": None},
                 "ports": [{"mode": "ingress", "host_ip": "127.0.0.1", "target": 8000, "published": "18000"}],
                 "volumes": [{"type": "bind", "source": "/home/x/scanner/backend/data", "target": "/srv/data",
                              "read_only": True}]},
         "worker": {"environment": {"DATABASE_URL": DB, "REDIS_URL": "redis://redis:6379/0", "LIVE_MODE": "off",
-                                   "ETH_TRADER_MODE": "off", "LIVE_PRIVATE_KEY": "", **FLAGS}},
+                                   "ETH_TRADER_MODE": "off", "LIVE_PRIVATE_KEY": "", **FLAGS, **_redis("worker")},
+                   "secrets": _secret("worker"), "networks": {"data": None, "edge": None}},
         "intel-worker": {"environment": {"DATABASE_URL": DB, "REDIS_URL": "redis://redis:6379/0",
                                          "INTEL_WORKER_PROFILE": "balanced", "INTEL_HEALTH_GATES_ENABLED": "true",
-                                         **FLAGS},
+                                         **FLAGS, **_redis("intel")},
+                         "secrets": _secret("intel"), "networks": {"data": None, "edge": None},
                          "cpus": 0.5, "mem_limit": "805306368", "read_only": True},
-        "dashboard": {"ports": [{"host_ip": "127.0.0.1", "target": 3000, "published": "13000"}]},
+        "dashboard": {"ports": [{"host_ip": "127.0.0.1", "target": 3000, "published": "13000"}],
+                      "networks": {"edge": None}},
     },
     "volumes": {"pgdata": {"name": "alpha-staging_pgdata"}},
-    "networks": {"default": {"name": "alpha-staging_default"}},
+    "networks": {"data": {"name": "alpha-staging_data", "internal": True}, "edge": {"name": "alpha-staging_edge"}},
+    "secrets": {f"redis_{u}": {"file": f"/home/x/scanner/secrets-staging/redis_{u}.pw"}
+                for u in ("api", "worker", "intel", "health")},
 }
 
 
@@ -137,3 +152,26 @@ def test_no_secret_value_is_ever_printed(capsys, tmp_path):
         sys.argv = argv
     out = capsys.readouterr().out
     assert "LIVE_PRIVATE_KEY" in out and "5xVERYSECRETVALUE" not in out
+
+
+@pytest.mark.parametrize("path,value,needle", [
+    (("services", "redis", "entrypoint"), KeyError, "no ACL users"),
+    (("services", "redis", "ports"), [{"host_ip": "127.0.0.1", "target": 6379, "published": "16379"}],
+     "publishes a port"),
+    (("services", "redis", "networks"), {"data": None, "edge": None}, "only the internal data network"),
+    (("networks", "data", "internal"), False, "not internal"),
+    (("services", "dashboard", "networks"), {"edge": None, "data": None}, "dashboard: on the data network"),
+    (("services", "intel-worker", "networks"), {"edge": None}, "expected data and edge"),
+    (("services", "intel-worker", "environment", "REDIS_USERNAME"), "worker", "expected 'intel'"),
+    (("services", "intel-worker", "environment", "REDIS_USERNAME"), KeyError, "expected 'intel'"),
+    (("services", "api", "environment", "REDIS_PASSWORD_FILE"), KeyError, "REDIS_PASSWORD_FILE"),
+    (("services", "worker", "environment", "REDIS_PASSWORD"), "pw", "REDIS_PASSWORD is set"),
+    (("services", "api", "environment", "REDIS_URL"), "redis://api:pw@redis:6379/0", "carries a password"),
+    (("services", "intel-worker", "secrets"), [{"source": "redis_worker", "target": "redis_password"}],
+     "expected only redis_intel"),
+    (("services", "api", "secrets"), KeyError, "expected only redis_api"),
+    (("secrets", "redis_intel", "file"), "/home/x/scanner/secrets/redis_intel.pw", "production's passwords"),
+])
+def test_redis_acl_violations_fail(path, value, needle):
+    fail, _ = run(mutate(path, value))
+    assert any(needle in f for f in fail), fail

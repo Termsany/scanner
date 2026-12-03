@@ -132,6 +132,8 @@ jobs:
       - name: Staging compose file resolves (no containers are started)
         run: |
           docker compose version
+          # staging's own Redis ACL passwords (throwaway, this runner only), never production's ./secrets
+          sudo SECRETS_DIR=secrets-staging bash deploy/redis/make_secrets.sh
           cp backend/.env.example backend/.env
           cp backend/.env.example backend/.env.staging
           docker compose -p alpha-staging -f docker-compose.yml -f docker-compose.staging.yml \
@@ -154,7 +156,7 @@ jobs:
           print("staging config OK")
           PY
           # Stage A invariants (deploy/staging/stage_a_preflight.py): no key, no live, every research flag off,
-          # staging-only database / Redis / volumes / ports
+          # staging-only database / Redis / volumes / ports, Redis ACL users with staging's own secrets
           python3 -m pip install --quiet pyyaml
           python3 deploy/staging/stage_a_preflight.py staged.yml --stage A
 

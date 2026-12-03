@@ -10,26 +10,39 @@ On the staging host, in a checkout of the reviewed branch (Docker Compose v2.24+
 ```sh
 cp .env.staging.example .env.staging                 # set POSTGRES_PASSWORD; keep STAGING_LIVE_MODE=off
 cp backend/.env.example backend/.env.staging         # app settings; leave every key empty
-docker compose -p alpha-staging -f docker-compose.yml -f docker-compose.staging.yml --env-file .env.staging config --quiet
+sudo SECRETS_DIR=secrets-staging bash deploy/redis/make_secrets.sh   # staging's own Redis ACL passwords (never ./secrets)
+docker compose -p alpha-staging -f docker-compose.yml -f docker-compose.staging.yml --env-file .env.staging config > /tmp/staged.yml
+python3 deploy/staging/stage_a_preflight.py /tmp/staged.yml --stage A   # includes the Redis ACL / network checks
 docker compose -p alpha-staging -f docker-compose.yml -f docker-compose.staging.yml --env-file .env.staging up -d --build
 docker compose -p alpha-staging exec -T postgres psql -U alpha -d alpha -f - < deploy/postgres/intel_role.sql
 docker compose -p alpha-staging logs -f intel-worker   # "resources" line: profile, quota, nice, affinity status
+# Redis ACLs and the research bus, live (both use only staging's project and its own credentials):
+P=alpha-staging bash deploy/redis/intel_bus_smoke.sh
+P=alpha-staging SECRETS_DIR=secrets-staging FAIL_CLOSED=0 bash deploy/redis/acl_smoke.sh
 ```
 
-Benchmark on the staging host itself. The benchmarks **drop and recreate their schema**, so they get their own
-scratch database and Redis db 14, never the staging data (the image has no `bench/`; the source is mounted
-read-only into a one-off container with the worker's limits):
+`FAIL_CLOSED=0` skips the checks that break a password on purpose (they run in CI compose-smoke on a throwaway
+project). The checks need the dashboard running and `sudo` only for those skipped steps.
+
+Benchmark on the staging host itself. The benchmarks **drop and recreate their schema** and use their own
+stream prefixes (`bench<pid>`, `rec<pid>`), so they get a scratch database and a **scratch Redis**, never the
+staging data. Staging's Redis enforces the ACLs (no user may touch `bench*` keys), so the bench gets a throwaway
+`redis:7-alpine` on staging's internal network, removed right after; staging's own Redis and its ACLs are not
+changed. The image has no `bench/`: the source is mounted read-only into a one-off container with the worker's
+limits.
 
 ```sh
 set -a; . ./.env.staging; set +a
 docker compose -p alpha-staging exec -T postgres createdb -U alpha bench_scratch
+docker run -d --rm --name alpha-staging-bench-redis --network alpha-staging_data redis:7-alpine --save "" --appendonly no
 docker compose -p alpha-staging -f docker-compose.yml -f docker-compose.staging.yml --env-file .env.staging \
   run --rm --no-deps -v "$PWD/backend:/src:ro" -w /src --entrypoint sh intel-worker -c "
   B=postgresql+asyncpg://alpha:$POSTGRES_PASSWORD@postgres:5432/bench_scratch
-  for i in 1 2 3 4 5; do python -m bench.isolation_bench --db \$B --redis redis://redis:6379/14 \
+  for i in 1 2 3 4 5; do python -m bench.isolation_bench --db \$B --redis redis://alpha-staging-bench-redis:6379/0 \
     --profiles full,balanced,lean --out /tmp/iso_\$i.json > /dev/null; done
   python bench/compare_isolation.py /tmp/iso_*.json --enforce
   python -m bench.storage_bench --db \$B"
+docker stop alpha-staging-bench-redis
 docker compose -p alpha-staging exec -T postgres dropdb -U alpha bench_scratch
 ```
 
@@ -37,7 +50,8 @@ Run it once with production-like load stopped and once with the staging scanner 
 
 Rollback of anything research does: set its flag to `false` in `.env.staging`, then
 `docker compose -p alpha-staging ... up -d intel-worker`. Remove staging entirely:
-`docker compose -p alpha-staging down` (add `-v` only to delete staging's own volumes).
+`docker compose -p alpha-staging down` (add `-v` only to delete staging's own volumes), then
+`sudo rm -r secrets-staging` (staging's Redis passwords; production's `./secrets` is never touched).
 
 ## 0. Preconditions
 

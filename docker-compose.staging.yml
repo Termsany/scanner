@@ -9,9 +9,22 @@
 #     and no key variable is passed; the research worker refuses keys anyway (app.intel.worker_env);
 #   * the research worker runs the "balanced" profile with a container quota of 0.5 CPU (RESOURCE_PROFILES.md);
 #   * ports bind to loopback only on other ports, so staging and production can share a host for a test;
-#   * the app reads backend/.env.staging, never backend/.env.
+#   * the app reads backend/.env.staging, never backend/.env;
+#   * Redis ACLs as in production (docs/security/REDIS_ACL.md: users api, worker, intel, health; the internal data
+#     network), with staging's OWN passwords in ./secrets-staging (SECRETS_DIR=secrets-staging bash
+#     deploy/redis/make_secrets.sh), never production's ./secrets. deploy/staging/stage_a_preflight.py checks it.
 # Needs Docker Compose v2.24+ (`!override`).
 name: alpha-staging
+
+secrets:
+  redis_api:
+    file: ./secrets-staging/redis_api.pw
+  redis_worker:
+    file: ./secrets-staging/redis_worker.pw
+  redis_intel:
+    file: ./secrets-staging/redis_intel.pw
+  redis_health:
+    file: ./secrets-staging/redis_health.pw
 
 services:
   api:

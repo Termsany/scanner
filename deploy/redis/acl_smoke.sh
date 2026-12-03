@@ -3,9 +3,12 @@
 #   P=smoke bash deploy/redis/acl_smoke.sh
 # Needs postgres, redis, api, worker, intel-worker and dashboard up. Exits non-zero at the first broken guarantee.
 # Never prints a password. The last checks (fail closed) break the api's and the intel-worker's Redis passwords on
-# purpose: run it on a throwaway project.
+# purpose: run it on a throwaway project. FAIL_CLOSED=0 skips them (staging: P=alpha-staging FAIL_CLOSED=0).
+# SECRETS_DIR: where make_secrets.sh wrote the passwords (secrets, or secrets-staging for staging).
 set -euo pipefail
 P=${P:-smoke}
+SECRETS_DIR=${SECRETS_DIR:-secrets}
+FAIL_CLOSED=${FAIL_CLOSED:-1}
 DC="docker compose -p $P"
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; exit 1; }
@@ -112,8 +115,10 @@ pass "redis has no route to the internet"
 n=$($DC logs api worker intel-worker 2>&1 | grep -c "NOPERM" || true)
 [ "$n" = 0 ] && pass "no NOPERM in the api / worker / intel-worker logs" || { $DC logs api worker intel-worker 2>&1 | grep NOPERM | head -5; fail "$n NOPERM lines"; }
 
+if [ "$FAIL_CLOSED" != 1 ]; then echo "all Redis isolation / ACL checks passed (fail-closed checks skipped)"; exit 0; fi
+
 # 6. fail closed: with a wrong password the sign-in limiter answers 503 instead of running without limits
-sudo sh -c 'printf wrong-password > secrets/redis_api.pw'
+sudo sh -c "printf wrong-password > $SECRETS_DIR/redis_api.pw"
 $DC up -d --no-deps --force-recreate api >/dev/null 2>&1
 sleep 8
 res=$($DC exec -T api python - <<'PY' 2>&1 | tail -1
@@ -156,7 +161,7 @@ asyncio.run(main())
 PY
 )
 case "$res" in DENIED*) pass "intel user with a wrong password refused ($res)";; *) fail "wrong intel password: $res";; esac
-sudo sh -c ': > secrets/redis_intel.pw'
+sudo sh -c ": > $SECRETS_DIR/redis_intel.pw"
 $DC up -d --no-deps --force-recreate intel-worker >/dev/null 2>&1
 sleep 10
 code=$(docker inspect -f '{{.State.ExitCode}}' "${P}-intel-worker-1")
