@@ -1913,7 +1913,8 @@ def _direct_exec(sim=(0, 0, None), pp_status=200, **settings):
             lamports = int(round(float(d["amount"]) * 1e9))
             tx = pumpswap_tx(kp.pubkey(), d["mint"], "buy", 1, lamports * (10_000 + int(round(float(d["slippage"]) * 100))) // 10_000)
         else:
-            tx = pumpswap_tx(kp.pubkey(), d["mint"], "sell", int(round(float(d["amount"]) * 1e6)), 1)
+            # minimum SOL out 5 SOL: above the floor any simulated sell here gives (H1 refuses a minimum of ~0)
+            tx = pumpswap_tx(kp.pubkey(), d["mint"], "sell", int(round(float(d["amount"]) * 1e6)), 5 * 10**9)
         return hx.Response(pp_status, content=tx if pp_status == 200 else unsigned,
                            headers={"content-type": "application/octet-stream"})
 
@@ -2678,7 +2679,7 @@ def test_a_tipped_transaction_goes_through_sender_and_the_rpc():
 
     kp = Keypair()
     mint = "ByCUjGx4FkhK7ac8Vdqzb41yScUtvG78GBYSXKsMpump"
-    msg = VersionedTransaction.from_bytes(pumpswap_tx(kp.pubkey(), mint, "sell", 1_000, 1)).message
+    msg = VersionedTransaction.from_bytes(pumpswap_tx(kp.pubkey(), mint, "sell", 1_000, 50_000_000)).message
     signed = b64.b64encode(bytes(VersionedTransaction(msg, [kp]))).decode()
     sig = str(VersionedTransaction(msg, [kp]).signatures[0])
     hits = {"sender": 0, "rpc_send": 0}
@@ -2701,8 +2702,9 @@ def test_a_tipped_transaction_goes_through_sender_and_the_rpc():
         x = JupiterExecutor(Settings(live_rpc_url="https://rpc.test/?api-key=K"), live=True, private_key=str(kp))
         x._tipped.add(signed)
         try:
-            return await x._send_tx(bytes(VersionedTransaction(msg, [kp])), signed_b64=signed,
-                                    expect=x._expect("sell", mint, 1_000, "pumpportal"))
+            exp = x._expect("sell", mint, 1_000, "pumpportal")
+            exp.min_out = 40_000_000                 # set from the simulation by _sell_direct_offer (H1)
+            return await x._send_tx(bytes(VersionedTransaction(msg, [kp])), signed_b64=signed, expect=exp)
         finally:
             await x.close()
 
