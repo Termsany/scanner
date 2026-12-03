@@ -22,6 +22,14 @@ Rules (`assess`, pure, every refusal carries its reason):
 5. The quote must not be more than `max_dev_bps` below the median size-aware estimate (entry and exit have their
    own limits), nor more than `max_over_bps` above it (a stale reference, or a quote that is wrong upwards).
 
+Exits (sells) differ, because being stuck in a falling coin also costs money:
+
+* when the coin's on-chain reserves are readable they alone price the exit. Index prices lag a fast fall, so they
+  are neither averaged in nor allowed to refuse the exit by disagreeing or by their depth;
+* a sell quote ABOVE the estimate is not refused (we would only get more; the on-chain minimum still binds);
+* `Verdict.code` says why a check failed, so the caller can tell "shown to be too low" (`below`) from "could not be
+  verified" (UNVERIFIED), which `LIVE_QUOTE_CHECK_EXIT_FAIL_OPEN` lets through on exits.
+
 Providers are called under a per-provider budget (`ProviderBudget`). Over budget, the provider is simply missing,
 and rule 2 decides. Modes: off, shadow (log the verdict, never block; the default), enforce (a refusal stops the
 trade). Nothing here signs or sends anything.
@@ -45,6 +53,8 @@ SOL_MINT = "So11111111111111111111111111111111111111112"
 SAME_ORIGIN = frozenset({"jupiter"})             # the quote's own vendor: never evidence against it
 PUMP_FEE = 0.0125                                # pump.fun curve fee (~1.25 % incl. creator fee), conservative
 AMM_FEE = 0.0030                                 # PumpSwap / generic AMM pool fee used for estimates
+# failures that mean "could not be verified", as opposed to "shown to be wrong" (below / above / bad_quote)
+UNVERIFIED = frozenset({"insufficient", "disagree", "size", "no_price"})
 
 
 @dataclass(frozen=True)
@@ -108,6 +118,7 @@ class Limits:
 class Verdict:
     ok: bool
     reasons: list[str] = field(default_factory=list)
+    code: str = ""                 # "ok", "below", "above", "bad_quote", or one of UNVERIFIED
     expected_out: float | None = None
     used: list[str] = field(default_factory=list)
     dropped: dict[str, str] = field(default_factory=dict)
@@ -127,9 +138,11 @@ def assess(side: str, amount_in: float, quoted_out: float, refs: list[Reference]
     v = Verdict(ok=False)
     if side not in ("buy", "sell"):
         v.reasons.append(f"unknown side {side!r}")
+        v.code = "bad_quote"
         return v
     if not _finite_pos(amount_in, quoted_out) or amount_in <= 0 or quoted_out <= 0:
         v.reasons.append("quote has no usable amounts")
+        v.code = "bad_quote"
         return v
 
     usable: list[Reference] = []
@@ -154,7 +167,14 @@ def assess(side: str, amount_in: float, quoted_out: float, refs: list[Reference]
     if not reserves and len(index_sources) < 2:
         v.reasons.append("not enough independent price evidence (need the coin's on-chain reserves, or two "
                          f"independent index prices; have {sorted({r.source for r in usable}) or 'none'})")
+        v.code = "insufficient"
         return v
+    if side == "sell" and reserves:
+        # exit: fresh on-chain reserves price it; a lagging chart must not keep us in a falling coin
+        for r in usable:
+            if r.kind == "index":
+                v.dropped[r.source] = "not used for an exit (the on-chain reserves price it)"
+        usable = reserves
     v.used = [r.source for r in usable]
 
     spots = [r.spot() for r in usable]
@@ -163,6 +183,7 @@ def assess(side: str, amount_in: float, quoted_out: float, refs: list[Reference]
     if spread > lim.ref_disagree_bps:
         v.reasons.append(f"reference prices disagree by {spread:.0f} bps (> {lim.ref_disagree_bps}): "
                          "one is stale or manipulated")
+        v.code = "disagree"
         return v
 
     sol_size = amount_in if side == "buy" else amount_in * mid
@@ -172,11 +193,13 @@ def assess(side: str, amount_in: float, quoted_out: float, refs: list[Reference]
             if sol_size > lim.max_liquidity_share * depth:
                 v.reasons.append(f"trade of {sol_size:.3f} SOL is too large for {r.source}'s depth "
                                  f"({depth:.2f} SOL a side)")
+                v.code = "size"
                 return v
 
     outs = [o for r in usable if (o := r.expected_out(side, amount_in)) is not None and o > 0]
     if not outs:
         v.reasons.append("no reference could price this size")
+        v.code = "no_price"
         return v
     exp = statistics.median(outs)
     v.expected_out = exp
@@ -185,11 +208,15 @@ def assess(side: str, amount_in: float, quoted_out: float, refs: list[Reference]
     if quoted_out < floor:
         v.reasons.append(f"quote {quoted_out:.6g} is {(1 - quoted_out / exp) * 100:.1f} % below the independent "
                          f"estimate {exp:.6g} (limit {lim.max_dev_bps / 100:.1f} %)")
+        v.code = "below"
     elif quoted_out > ceiling:
         v.reasons.append(f"quote {quoted_out:.6g} is {(quoted_out / exp - 1) * 100:.1f} % above the independent "
-                         f"estimate {exp:.6g}: a reference is stale or the quote is wrong")
+                         f"estimate {exp:.6g}: a reference is stale or the quote is wrong"
+                         + (" (not blocking an exit: the on-chain minimum still binds)" if side == "sell" else ""))
+        v.code = "above"
+        v.ok = side == "sell"
     else:
-        v.ok = True
+        v.ok, v.code = True, "ok"
     return v
 
 

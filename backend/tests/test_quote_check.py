@@ -262,8 +262,14 @@ def _quote():
 
 
 class _Refuse:
+    code = "below"
+
     async def check(self, side, mint, amount_in, out):
-        return qc.Verdict(ok=False, reasons=["quote 1 is 99.0 % below the independent estimate 100"])
+        return qc.Verdict(ok=False, reasons=[f"quote 1 is 99.0 % below the independent estimate 100"], code=self.code)
+
+
+class _Unverified(_Refuse):
+    code = "insufficient"
 
 
 def test_enforce_refuses_before_the_swap_is_even_built(monkeypatch):
@@ -356,3 +362,185 @@ def test_off_mode_skips_the_check(monkeypatch):
     with mock:
         asyncio.run(go())
 
+
+
+# ---- exits: availability (a stuck exit in a falling coin costs money too) ---------------------------------------
+def test_an_exit_is_priced_by_the_on_chain_reserves_not_a_lagging_chart():
+    # the coin fell 40 %: the reserves already show it, DexScreener still shows the old price
+    fallen = SPOT * 0.6
+    out = reserves(spot=fallen).expected_out("sell", SELL_IN)
+    refs = [reserves(spot=fallen), index("dexscreener", spot=SPOT), index("geckoterminal", spot=SPOT)]
+    v = assess("sell", SELL_IN, out, refs, SELL_LIM, now=NOW)
+    assert v.ok and v.code == "ok", v.reasons
+    assert v.used == ["rpc_reserves"] and "not used for an exit" in v.dropped["dexscreener"]
+    # the same disagreement on an ENTRY is still refused
+    v = assess("buy", BUY_IN, BUY_OUT, refs, BUY_LIM, now=NOW)
+    assert not v.ok and v.code == "disagree"
+
+
+def test_an_exit_is_not_refused_for_a_thin_chart_when_the_reserves_price_it():
+    refs = [reserves(), index("dexscreener", liq=6.0), index("geckoterminal", liq=6.0)]
+    big = 5_000_000.0                                              # ~6.6 SOL of tokens, above 20 % of 3 SOL
+    out = reserves().expected_out("sell", big)
+    assert assess("sell", big, out, refs, SELL_LIM, now=NOW).ok
+    assert assess("sell", big, out, refs[1:], SELL_LIM, now=NOW).code == "size"     # chart only: unverified
+
+
+def test_an_exit_quote_that_is_too_low_is_still_refused_against_the_reserves():
+    v = assess("sell", SELL_IN, SELL_OUT * 0.5, [reserves(), index("dexscreener", spot=SPOT * 3)], SELL_LIM, now=NOW)
+    assert not v.ok and v.code == "below"
+
+
+def test_an_exit_quote_above_the_estimate_is_logged_but_not_refused():
+    v = assess("sell", SELL_IN, SELL_OUT * 2, [reserves()], SELL_LIM, now=NOW)
+    assert v.ok and v.code == "above" and "not blocking an exit" in v.text()
+
+
+@pytest.mark.parametrize("refs,code", [([], "insufficient"), ([index("dexscreener")], "insufficient"),
+                                       ([index("dexscreener"), index("geckoterminal", spot=SPOT * 2)], "disagree")])
+def test_codes_separate_unverified_from_shown_wrong(refs, code):
+    v = assess("sell", SELL_IN, SELL_OUT, refs, SELL_LIM, now=NOW)
+    assert not v.ok and v.code == code and code in qc.UNVERIFIED
+
+
+def _qc_sell(x, mint):
+    return x._quote_check({"inAmount": "1000000000", "outAmount": "1300000", "otherAmountThreshold": "1"},
+                          x._expect("sell", mint, 1_000_000_000, "jupiter", in_amount=1_000_000_000))
+
+
+@pytest.mark.parametrize("checker,fail_open,refused", [
+    (_Unverified(), True, False),     # could not be verified: the exit still goes (with a warning)
+    (None, True, False),              # the check is not running: the exit still goes
+    (_Refuse(), True, True),          # shown too low: refused even with fail-open
+    (_Unverified(), False, True),     # fail-open turned off: strict fail closed on exits too
+    (None, False, True),
+])
+def test_enforce_on_exits(monkeypatch, caplog, checker, fail_open, refused):
+    import logging
+
+    from app.live import QuoteRefused
+
+    sends = []
+    x, mock, mint = _exec("enforce", sends)
+    x.s.live_quote_check_exit_fail_open = fail_open
+    monkeypatch.setattr(qc, "CHECKER", checker)
+
+    async def go():
+        try:
+            await _qc_sell(x, mint)
+        finally:
+            await x.close()
+
+    with caplog.at_level(logging.WARNING, logger="live"), mock:
+        if refused:
+            with pytest.raises(QuoteRefused):
+                asyncio.run(go())
+        else:
+            asyncio.run(go())
+            assert any("exit sent unverified" in r.getMessage() for r in caplog.records)
+
+
+def test_entries_never_fail_open(monkeypatch):
+    from app.live import QuoteRefused
+
+    sends = []
+    x, mock, mint = _exec("enforce", sends)
+    x.s.live_quote_check_exit_fail_open = True
+    monkeypatch.setattr(qc, "CHECKER", _Unverified())
+
+    async def go():
+        try:
+            await x._quote_check(_quote(), x._expect("buy", mint, 1_000, "jupiter"))
+        finally:
+            await x.close()
+
+    with mock, pytest.raises(QuoteRefused, match="quote check refused"):
+        asyncio.run(go())
+
+
+def test_a_refused_jupiter_exit_sells_through_pumpportal_instead(monkeypatch):
+    """The Jupiter sell quote is shown too low: the exit is not stuck, it goes through PumpPortal, whose price
+    comes from simulating its own transaction (not from Jupiter)."""
+    import app.live as live_mod
+    from app.live import QuoteRefused
+
+    sends = []
+    x, mock, _ = _exec("enforce", sends)
+    mint = "Gma2G6pump"
+    x.s.live_best_route_sells = False
+    bal = {"tok": 1_000}
+    sent = []
+
+    async def const(v):
+        return v
+
+    async def quote(*a, **k):
+        return {"inAmount": "1000", "outAmount": "1", "otherAmountThreshold": "1"}
+
+    async def send(q, expect, sim=None):
+        raise QuoteRefused("quote check refused: quote 1 is 99.0 % below the independent estimate 100")
+
+    async def offer(*a, **k):
+        return b"tx", "signed", 0.5, object()
+
+    async def send_tx(tx, signed_b64=None, expect=None):
+        sent.append(signed_b64)
+        bal["tok"] = 0
+        return "PPSIG", True
+
+    async def token_balance(m):
+        return bal["tok"]
+
+    async def no_sleep(_):
+        return None
+
+    x.sol_price = lambda: const(150.0)
+    x.sol_balance = lambda: const(1.0)
+    x.token_balance = token_balance
+    x.quote = quote
+    x._send = send
+    x._sell_direct_offer = offer
+    x._send_tx = send_tx
+    monkeypatch.setattr(live_mod.asyncio, "sleep", no_sleep)
+
+    async def go():
+        try:
+            return await x._sell_once(mint, 1_000)
+        finally:
+            await x.close()
+
+    with mock:
+        fill = asyncio.run(go())
+    assert sent == ["signed"] and fill.route == "pumpportal" and fill.signature == "PPSIG"
+
+
+def test_a_refused_jupiter_exit_without_a_pumpportal_route_is_reported():
+    from app.live import QuoteRefused
+
+    sends = []
+    x, mock, _ = _exec("enforce", sends)
+    x.s.live_best_route_sells = False
+
+    async def const(v):
+        return v
+
+    async def quote(*a, **k):
+        return {"inAmount": "1000", "outAmount": "1", "otherAmountThreshold": "1"}
+
+    async def send(q, expect, sim=None):
+        raise QuoteRefused("quote check refused: shown too low")
+
+    x.sol_price = lambda: const(150.0)
+    x.sol_balance = lambda: const(1.0)
+    x.token_balance = lambda m: const(1_000)
+    x.quote = quote
+    x._send = send
+
+    async def go():
+        try:
+            return await x._sell_once("NotAPumpCoin111", 1_000)
+        finally:
+            await x.close()
+
+    with mock, pytest.raises(QuoteRefused):
+        asyncio.run(go())

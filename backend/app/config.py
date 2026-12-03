@@ -244,6 +244,10 @@ class Settings(BaseSettings):
     live_quote_check_max_liquidity_share: float = 0.2  # a trade above 20 % of the quote-side liquidity is refused
     live_quote_check_budget_per_minute: int = 30       # per reference provider (DexScreener, RPC); Gecko: shared budget
     live_quote_check_timeout_s: float = 3.0
+    # enforce, exits only: a sell that could not be VERIFIED (too few references, a provider down, over budget, the
+    # check not running) still goes, with a warning; a sell quote SHOWN to be too low is always refused. Being stuck
+    # in a falling coin costs more than an unverified exit, and the quote's on-chain minimum (H1) still binds.
+    live_quote_check_exit_fail_open: bool = True
     pumpportal_fee_max_pct: float = 1.0             # PumpPortal's fee (0.5% today) may be at most this
     live_max_slippage_bps: int = 5_000           # retries after a slippage failure widen up to this (50%)
     live_priority_fee_lamports: int = 1_000_000  # cap on priority fee per swap (0.001 SOL)

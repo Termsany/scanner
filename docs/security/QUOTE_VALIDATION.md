@@ -41,6 +41,34 @@ Rules (`assess`, pure). Each refusal carries its reason.
    plus a timeout of `LIVE_QUOTE_CHECK_TIMEOUT_S` (3 s). Over budget, timed out or failing, a provider is simply
    missing evidence, and rule 3 decides.
 
+### Exits (sells): availability
+
+A refused exit can leave us in a falling coin, which also costs money. So exits differ:
+
+- **On-chain reserves price the exit.** When the coin's curve or canonical pool is readable, it alone is the
+  estimate. Index prices lag a fast fall, so they are not averaged in, and cannot refuse the exit by disagreeing or
+  by their depth.
+- **A sell quote above the estimate is logged, not refused.** We would only get more, and the on-chain minimum
+  still binds.
+- **Unverified exits go through by default** (`LIVE_QUOTE_CHECK_EXIT_FAIL_OPEN=true`, enforce only). An exit counts
+  as unverified when:
+  - there are too few references;
+  - the providers are down or over budget;
+  - only charts that disagree are available;
+  - the quote is unreadable;
+  - the checker is not running.
+
+  Such an exit is sent with a warning, `quote check enforce sell …: exit sent unverified`. That is the
+  pre-SEC-30 behaviour, still bound by H1.
+- **A sell quote shown too low is always refused** (`Verdict.code == "below"`), against the reserves or two
+  agreeing charts.
+- **PumpPortal fallback.** When Jupiter's sell is refused, the sell goes through PumpPortal instead, where the coin
+  has that route (`pump` coins). PumpPortal's price comes from simulating its own transaction against the chain,
+  not from Jupiter, and it carries its own H1 minimum.
+- **Entries never fail open.** A buy that cannot be verified is refused, and costs only a missed entry.
+
+Setting `LIVE_QUOTE_CHECK_EXIT_FAIL_OPEN=false` makes exits strictly fail closed too.
+
 Also fixed on this branch: a quote **without `otherAmountThreshold`** is now refused before the swap is built.
 Before, the H1 binding was silently skipped in that case.
 
@@ -66,12 +94,17 @@ change and needs approval.
   enforces, so the risk is paying the spend limit for a small output. That limit is bounded by our slippage. A
   reserves check before `_buy_direct` would close the gap.
 - **Dry mode** returns before `_send` (M1), so the check is not exercised by the dry-run canary.
+- **Index freshness is our fetch time.** DexScreener and GeckoTerminal give no per-price timestamp, so a lagging
+  chart looks fresh. This is why one chart is never enough, why exits use the reserves, and why a buy priced only
+  by charts may be refused in a fast move. That is the safe direction.
+- **Fake pools:** an index reference is the deepest SOL pair of the mint. A fake pool deeper than the real one
+  needs real SOL on both sides.
 - **Manipulated reserves:** an attacker who moves the pool's real reserves in the same block (a sandwich)
   moves the reference with it. The on-chain minimum output (H1) and the slippage cap are the bound for that case.
 
 ## Tests
 
-`backend/tests/test_quote_check.py` (42 tests) runs the recorded Jupiter quotes (`jup_buy_Gma2G6`,
+`backend/tests/test_quote_check.py` (57 tests, including exit availability and the PumpPortal fallback) runs the recorded Jupiter quotes (`jup_buy_Gma2G6`,
 `jup_sell_Gma2G6`) against mocked providers. The provider answers are SYNTHETIC: they have the shape of the
 public APIs, and their values are set to match the recorded quotes. They are not recorded from the live APIs.
 Nothing touches the network, and nothing is signed or sent.

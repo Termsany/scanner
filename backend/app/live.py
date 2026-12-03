@@ -154,6 +154,10 @@ class RpcBusy(SwapError):
     """The RPC kept saying 429 / 503 (rate limit) after the quick retries in JupiterExecutor._rpc."""
 
 
+class QuoteRefused(SwapError):
+    """The independent quote check (app/quote_check.py) refused a Jupiter quote: nothing was built or sent."""
+
+
 class Dropped(SwapError):
     """The transaction's blockhash expired without it landing: nothing happened on-chain, safe to retry."""
 
@@ -1008,38 +1012,46 @@ class JupiterExecutor:
         if expect is None or mode == "off":
             return
         enforce = mode != "shadow"                       # anything but off / shadow enforces (a typo never relaxes)
+        # an exit that could not be VERIFIED still goes (LIVE_QUOTE_CHECK_EXIT_FAIL_OPEN); one shown too low never
+        exit_open = expect.side == "sell" and bool(getattr(self.s, "live_quote_check_exit_fail_open", True))
+        tag = f"{mode} {expect.side} {expect.mint[:8]}"
         chk = quote_check.CHECKER
         if chk is None:
+            if enforce and not exit_open:
+                raise QuoteRefused("quote check refused: the independent price check is not running")
             if enforce:
-                raise SwapError("quote check refused: the independent price check is not running")
+                log.warning("quote check %s: the check is not running; exit sent unverified", tag)
             return
 
-        async def run() -> tuple[bool, str]:
+        async def run() -> tuple[bool, str, str]:
             try:
                 dec = await self.decimals(expect.mint)
                 ain, aout = int(q["inAmount"]), int(q["outAmount"])
             except Exception as exc:  # noqa: BLE001
-                log.warning("quote check %s %s %s: quote unreadable (%s)", mode, expect.side, expect.mint[:8],
-                            type(exc).__name__)
-                return False, f"quote unreadable ({type(exc).__name__})"
+                log.warning("quote check %s: quote unreadable (%s)", tag, type(exc).__name__)
+                return False, "unreadable", f"quote unreadable ({type(exc).__name__})"
             if expect.side == "buy":
                 amount_in, out = ain / LAMPORTS, aout / 10 ** dec
             else:
                 amount_in, out = ain / 10 ** dec, aout / LAMPORTS
             v = await chk.check(expect.side, expect.mint, amount_in, out)
-            if not v.ok:
-                log.warning("quote check %s %s %s: %s (used %s, missing %s)", mode, expect.side, expect.mint[:8],
-                            v.text(), v.used, v.dropped)
-            return v.ok, v.text()
+            if not v.ok or v.reasons:
+                log.warning("quote check %s: %s [%s] (used %s, missing %s)", tag, v.text(), v.code, v.used,
+                            v.dropped)
+            return v.ok, v.code, v.text()
 
         if not enforce:
             t = asyncio.create_task(run())
             _BACKGROUND.add(t)
             t.add_done_callback(_BACKGROUND.discard)
             return
-        ok, why = await run()
-        if not ok:
-            raise SwapError(f"quote check refused: {why}")
+        ok, code, why = await run()
+        if ok:
+            return
+        if exit_open and (code in quote_check.UNVERIFIED or code == "unreadable"):
+            log.warning("quote check %s: exit sent unverified (%s)", tag, why)
+            return
+        raise QuoteRefused(f"quote check refused: {why}")
 
     def _expect(self, side: str, mint: str, max_in: int, source: str, **kw: Any) -> Any:
         from app.tx_guard import TxExpect
@@ -1763,17 +1775,34 @@ class JupiterExecutor:
                 use_pp = edge * 100 < -self.s.live_best_route_margin_pct
                 log.info("sell %s: PumpPortal %.5f SOL vs Jupiter %.5f SOL after fees -> %s", mint[:8], offer[2],
                          jup_sol, "PumpPortal" if use_pp else "Jupiter")
-        if use_pp:
+        async def send_pp(o: Any) -> tuple[str, bool]:
             try:
-                sig, ok = await self._send_tx(offer[0], signed_b64=offer[1], expect=offer[3])
+                return await self._send_tx(o[0], signed_b64=o[1], expect=o[3])
             except SwapError as exc:
                 # pump.fun / PumpSwap slippage codes (6002-6004): nothing was sold, retry with a fresh price
                 if not isinstance(exc, Dropped) and any(c in str(exc) for c in ("6002", "6003", "6004")):
                     raise SlippageError(f"PumpPortal sell: {exc}") from exc
                 raise
+
+        if use_pp:
+            sig, ok = await send_pp(offer)
         else:
-            sig, ok = await self._send(q, self._expect("sell", mint, amount, "jupiter", in_amount=amount),
-                                       sim=(held, sol0))
+            try:
+                sig, ok = await self._send(q, self._expect("sell", mint, amount, "jupiter", in_amount=amount),
+                                           sim=(held, sol0))
+            except QuoteRefused as exc:
+                # the Jupiter quote looked wrong: exit through PumpPortal instead, whose price comes from simulating
+                # its own transaction on-chain (not from Jupiter), with its own H1 minimum
+                if offer is None and direct_ok:
+                    try:
+                        offer = await self._sell_direct_offer(mint, amount, held, bps, sol0)
+                    except Exception as exc2:  # noqa: BLE001
+                        log.info("sell %s: PumpPortal not available either (%s)", mint[:8], str(exc2)[:120])
+                if offer is None:
+                    raise
+                log.warning("sell %s: %s; selling through PumpPortal instead", mint[:8], exc)
+                use_pp = True
+                sig, ok = await send_pp(offer)
         await asyncio.sleep(1)
         sold, sol1 = held - await self.token_balance(mint), await self.sol_balance()
         if sold <= 0:
