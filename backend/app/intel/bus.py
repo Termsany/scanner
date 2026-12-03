@@ -123,6 +123,7 @@ class MemoryBus:
 
     def __init__(self) -> None:
         self.streams: dict[str, OrderedDict[str, dict]] = {}
+        self._trimmed: dict[str, list[str]] = {}
         self.groups: dict[tuple[str, str], dict[str, Any]] = {}
         self.kv: dict[str, tuple[bytes, float | None]] = {}
         self._n = 0
@@ -171,12 +172,18 @@ class MemoryBus:
         s = self.streams.get(stream, {})
         out = []
         for mid, p in list(g["pel"].items()):
-            if p[0] == consumer and mid in s:
+            if p[0] == consumer and mid not in s:          # trimmed while pending (Redis returns nil fields)
+                del g["pel"][mid]
+                self._trimmed.setdefault(stream, []).append(mid)
+            elif p[0] == consumer:
                 p[1], p[2] = self._now_ms(), p[2] + 1
                 out.append((mid, s[mid]))
                 if len(out) >= count:
                     break
         return out
+
+    def pop_trimmed(self, stream: str) -> list[str]:
+        return self._trimmed.pop(stream, [])
 
     async def claim(self, stream: str, group: str, consumer: str, min_idle_ms: int, count: int
                     ) -> list[tuple[str, dict]]:
@@ -187,6 +194,7 @@ class MemoryBus:
         for mid, p in list(g["pel"].items()):
             if mid not in s:              # trimmed while pending: XAUTOCLAIM drops it from the PEL too
                 del g["pel"][mid]
+                self._trimmed.setdefault(stream, []).append(mid)
                 continue
             if now - p[1] >= min_idle_ms:
                 g["pel"][mid] = [consumer, now, p[2] + 1]
@@ -247,6 +255,7 @@ class RedisBus:
                                        socket_connect_timeout=5, health_check_interval=30)
         else:
             self.r = url_or_client
+        self._trimmed: dict[str, list[str]] = {}
 
     async def add(self, stream: str, fields: dict[str, bytes], maxlen: int | None = None) -> str:
         mid = await self.r.xadd(stream, fields, maxlen=maxlen, approximate=False)
@@ -278,13 +287,27 @@ class RedisBus:
                                                      block=block_ms or None))
 
     async def read_pending(self, stream: str, group: str, consumer: str, count: int) -> list[tuple[str, dict]]:
-        return self._entries(await self.r.xreadgroup(group, consumer, {stream: "0"}, count=count))
+        resp = await self.r.xreadgroup(group, consumer, {stream: "0"}, count=count)
+        gone = [_b(mid).decode() for _s, entries in resp or [] for mid, f in entries if f is None]
+        if gone:        # pending, but trimmed from the stream: acknowledge (nothing to process) and report
+            self._trimmed.setdefault(stream, []).extend(gone)
+            await self.r.xack(stream, group, *gone)
+        return self._entries(resp)
+
+    def pop_trimmed(self, stream: str) -> list[str]:
+        return self._trimmed.pop(stream, [])
 
     async def claim(self, stream: str, group: str, consumer: str, min_idle_ms: int, count: int
                     ) -> list[tuple[str, dict]]:
         resp = await self.r.xautoclaim(stream, group, consumer, min_idle_time=min_idle_ms, start_id="0-0",
                                        count=count)
         entries = resp[1] if resp and len(resp) > 1 else []
+        # Redis 7 returns the ids of pending entries that were trimmed (deleted) as a third element, and removes
+        # them from the PEL: they are lost, and they must be reported, not skipped silently
+        deleted = list(resp[2]) if resp and len(resp) > 2 and resp[2] else []
+        deleted += [m for m, f in entries if f is None]
+        if deleted:
+            self._trimmed.setdefault(stream, []).extend(_b(m).decode() for m in deleted)
         return [(_b(m).decode(), f) for m, f in entries if f is not None]
 
     async def deliveries(self, stream: str, group: str, ids: list[str]) -> dict[str, int]:
@@ -486,6 +509,9 @@ class Consumer:
         self.handler = handler
         self.consumer = consumer
         self.max_retries = max(1, int(getattr(settings, "intel_bus_max_retries", 5)))
+        self.transient: dict[str, int] = {}
+        self.outage_until = 0.0
+        self.outage_backoff_s = 0.5
         self.claim_idle_ms = int(getattr(settings, "intel_bus_claim_idle_ms", 60_000))
         self.dlq_max = int(getattr(settings, "intel_bus_dlq_max", 1000))
         self.on_gap = on_gap
@@ -493,7 +519,8 @@ class Consumer:
         self.save_cp = save_cp
         self.cp: Checkpoint | None = None
         self.stats: dict[str, int] = {"processed": 0, "failed": 0, "dead_lettered": 0, "recovered": 0,
-                                      "claimed": 0, "gaps": 0, "lost_messages": 0, "producer_dropped": 0}
+                                      "claimed": 0, "gaps": 0, "lost_messages": 0, "producer_dropped": 0,
+                                      "transient_failures": 0}
         self._last_claim = 0.0
         self._recovered = False
 
@@ -538,7 +565,29 @@ class Consumer:
                                                     "since": cp.produced_at, "until": m.produced_at,
                                                     "new_producer": True})
 
+    async def _transient_count(self, mid: str) -> int:
+        if mid in self.transient:
+            return self.transient[mid]
+        try:
+            v = await self.bus.get(f"{self.stream}:transient:{mid}")
+        except Exception:
+            v = None
+        self.transient[mid] = int(v) if v else 0
+        return self.transient[mid]
+
+    async def _note_transient(self, mid: str) -> None:
+        self.transient[mid] = self.transient.get(mid, 0) + 1
+        try:      # kept in Redis too, so a restart during an outage does not turn deliveries into dead letters
+            await self.bus.set(f"{self.stream}:transient:{mid}", str(self.transient[mid]).encode(), ttl_s=7 * 86400)
+        except Exception:
+            pass
+        self.outage_backoff_s = min(30.0, max(1.0, self.outage_backoff_s * 2))
+        self.outage_until = time.monotonic() + self.outage_backoff_s
+        self.stats["transient_failures"] = self.stats.get("transient_failures", 0) + 1
+
     async def _one(self, mid: str, fields: dict, deliveries: int) -> bool:
+        # deliveries that failed because the database / network was down do not count against the message
+        deliveries = max(1, deliveries - await self._transient_count(mid))
         if deliveries > self.max_retries:
             await self._dead_letter(mid, fields, f"retry limit: delivered {deliveries} times")
             return False
@@ -556,6 +605,12 @@ class Consumer:
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            if is_transient(e):
+                # infrastructure, not the message: keep it pending, back off, never dead-letter it for this
+                await self._note_transient(mid)
+                log.warning("research %s message %s: transient failure (%s); backing off %.0fs", self.kind, mid,
+                            type(e).__name__, self.outage_backoff_s)
+                return False
             self.stats["failed"] += 1
             log.warning("research %s message %s failed (delivery %d): %s", self.kind, mid, deliveries,
                         type(e).__name__)
@@ -564,6 +619,12 @@ class Consumer:
             return False                 # stays pending; redelivered on recovery / claim
         await self.bus.ack(self.stream, GROUP, [mid])
         self.stats["processed"] += 1
+        self.outage_backoff_s = 0.5
+        if self.transient.pop(mid, 0):
+            try:
+                await self.bus.delete(f"{self.stream}:transient:{mid}")
+            except Exception:
+                pass
         if fresh:
             self.cp = Checkpoint(epoch=m.epoch, seq=m.seq, produced_at=m.produced_at, last_id=mid)
             if self.save_cp:
@@ -571,7 +632,10 @@ class Consumer:
         return True
 
     async def poll(self, count: int = 10, block_ms: int = 1000) -> int:
-        """One round: own pending (once after start), reclaimed entries (periodically), then new entries."""
+        """One round: own pending (once after start), reclaimed entries (periodically), then new entries. After a
+        transient (database / network) failure the consumer reads nothing until its back-off has passed."""
+        if time.monotonic() < self.outage_until:
+            return 0
         await self.start()
         n = 0
         if not self._recovered:
@@ -593,7 +657,42 @@ class Consumer:
         new = await self.bus.read_new(self.stream, GROUP, self.consumer, count=count, block_ms=block_ms)
         for mid, f in new:
             n += await self._one(mid, f, 1)
+        await self._report_trimmed()
         return n
+
+    async def _report_trimmed(self) -> None:
+        """Entries deleted from the stream (MAXLEN trim) while still pending: lost, and reported as such."""
+        pop = getattr(self.bus, "pop_trimmed", None)
+        gone = pop(self.stream) if pop else []
+        if not gone:
+            return
+        self.stats["lost_messages"] += len(gone)
+        self.stats["gaps"] += 1
+        if self.on_gap:
+            await self.on_gap("transport_gap", {"stream": self.kind, "messages": len(gone),
+                                                "trimmed_while_pending": gone[:20]})
 
     async def backlog(self) -> int:
         return await self.bus.xlen(self.stream)
+
+
+def is_transient(e: BaseException) -> bool:
+    """An infrastructure failure (database or network down, timeout), as opposed to a bad message."""
+    if isinstance(e, (ConnectionError, TimeoutError, OSError)):
+        return True
+    try:
+        from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+        from sqlalchemy.exc import TimeoutError as PoolTimeout
+    except Exception:  # pragma: no cover
+        return False
+    if isinstance(e, (InterfaceError, PoolTimeout)):
+        return True
+    if isinstance(e, DBAPIError) and getattr(e, "connection_invalidated", False):
+        return True
+    if isinstance(e, OperationalError):
+        # connection / availability problems only: "no such table" or a bad statement is not transient
+        msg = str(getattr(e, "orig", e)).lower()
+        return any(w in msg for w in ("connect", "connection", "terminat", "shutdown", "timeout", "timed out",
+                                      "database is locked", "server closed", "could not", "unavailable"))
+    return type(e).__name__ in ("ConnectionDoesNotExistError", "CannotConnectNowError", "ConnectionFailureError",
+                                "TooManyConnectionsError", "AdminShutdownError")

@@ -683,3 +683,51 @@ def test_pg_redis_alpha_v2_job_in_the_worker_pauses_and_resumes():
         return paused, ran, n
     paused, ran, n = run_pg(body)
     assert paused == [] and ran == ["alpha_v2"] and n == 2
+
+
+@rd
+def test_redis_entry_trimmed_while_pending_is_reported_and_a_db_outage_is_not_dead_lettered():
+    """Real Redis 7: XAUTOCLAIM reports pending entries that MAXLEN deleted; the consumer counts them as lost.
+    A transient handler failure is not a delivery that counts toward the dead-letter limit."""
+    import asyncio
+
+    from app.config import Settings
+    from app.intel.bus import GROUP, Consumer, Message, RedisBus
+
+    async def go():
+        bus = RedisBus(REDIS)
+        st = f"trim{os.getpid()}:capture"
+        await bus.delete(st, f"{st}:transient:x")
+        s = Settings(_env_file=None).model_copy(update={"intel_bus_max_retries": 2, "intel_bus_claim_idle_ms": 0})
+        for i in (1, 2):
+            await bus.add(st, Message("capture", f"k{i}", {"n": i}, epoch="e", seq=i).fields())
+        await bus.ensure_group(st, GROUP)
+        await bus.read_new(st, GROUP, "dead", 10)            # both delivered to a consumer that died
+        await bus.r.xtrim(st, maxlen=1, approximate=False)   # the older one is trimmed while pending
+        calls = {"n": 0}
+
+        async def handler(m):
+            calls["n"] += 1
+            if calls["n"] <= 4:
+                raise ConnectionRefusedError("database down")
+
+        gaps = []
+
+        async def on_gap(kind, detail):
+            gaps.append(detail)
+
+        c = Consumer(bus, s, "capture", handler, consumer="alive", on_gap=on_gap)
+        c.stream = st
+        for _ in range(6):
+            c.outage_until = 0
+            c._last_claim = -1e9
+            await c.poll(block_ms=0)
+        try:
+            assert c.stats["lost_messages"] == 1 and any(g.get("trimmed_while_pending") for g in gaps)
+            assert c.stats["dead_lettered"] == 0 and c.stats["transient_failures"] == 4
+            assert c.stats["processed"] == 1 and await bus.pending_count(st, GROUP) == 0
+        finally:
+            await bus.delete(st)
+            await bus.close()
+
+    asyncio.run(go())
