@@ -65,6 +65,8 @@ def check(c: dict, stage: str) -> tuple[list[str], list[str]]:
     for name, svc in s.items():
         env = _env(svc)
         for k, v in env.items():
+            if v.lstrip().startswith("#"):
+                fail.append(f"{name}: {k} holds a comment as its value (no comment after an empty KEY= in env files)")
             if v and (k in FORBIDDEN or SECRET_RE.search(k)):
                 fail.append(f"{name}: {k} is set (must be empty in staging)")
             if v and k in SHARED_QUOTA:
@@ -94,7 +96,9 @@ def check(c: dict, stage: str) -> tuple[list[str], list[str]]:
         for key, host in (("DATABASE_URL", "postgres"), ("INTEL_DATABASE_URL", "postgres"), ("REDIS_URL", "redis")):
             if env.get(key):
                 h = urlparse(env[key].replace("+asyncpg", "")).hostname
-                if h != host:
+                if h is None:
+                    fail.append(f"{name}: {key} is not a URL (an env-file comment read as the value?)")
+                elif h != host:
                     fail.append(f"{name}: {key} points at {h!r}, not the staging {host!r} service")
         if name in ("api", "worker"):
             mode = env.get("LIVE_MODE", "")
