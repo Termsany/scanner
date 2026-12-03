@@ -153,3 +153,7 @@ jobs:
           assert c["name"] == "alpha-staging"
           print("staging config OK")
           PY
+          # Stage A invariants (deploy/staging/stage_a_preflight.py): no key, no live, every research flag off,
+          # staging-only database / Redis / volumes / ports
+          python3 -m pip install --quiet pyyaml
+          python3 deploy/staging/stage_a_preflight.py staged.yml --stage A
