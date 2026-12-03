@@ -694,8 +694,12 @@ class JupiterExecutor:
         return _DECIMALS[mint]
 
     async def sol_price(self) -> float:
-        if time.monotonic() - _sol_px[0] < SOL_PRICE_TTL:
-            return _sol_px[1]
+        """USD per SOL, cached for SOL_PRICE_TTL. Only a real (positive) price is ever served from the cache: the
+        unset (0.0, 0.0) once looked fresh whenever time.monotonic() itself was below the TTL (a host or runner
+        booted less than a minute ago), and a buy then divided by zero."""
+        at, px = _sol_px
+        if px > 0 and time.monotonic() - at < SOL_PRICE_TTL:
+            return px
         await self._prices([SOL_MINT])
         if _sol_px[1] <= 0:
             raise SwapError("no SOL price")
