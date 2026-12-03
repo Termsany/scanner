@@ -617,6 +617,9 @@ class Settings(BaseSettings):
     intel_bus_tap_batch: int = 500               # discovery-tap items per message
     intel_bus_tap_seconds: float = 1.0           # scanner side: forward the tap this often
     intel_worker_heartbeat_s: float = 10.0
+    # the scanner's research publisher writes its own metrics (hand-over p50/p95/p99, queue depth and age, drops,
+    # publish failures) to Redis this often; the worker stores them with its heartbeat and alerts on them
+    intel_publisher_metrics_s: float = 15.0
     # heartbeat file for the container healthcheck; written atomically (never through a planted symlink)
     intel_worker_health_file: str = Field(
         default_factory=lambda: os.path.join(tempfile.gettempdir(), "sirb-intel-worker.hb"))
@@ -629,6 +632,7 @@ class Settings(BaseSettings):
     intel_worker_throttle_backlog: int = 500     # above this backlog the worker skips engine passes (recorded)
     intel_health_gates_enabled: bool = True      # research-only gates (app.intel.health); never touch trading
     intel_health_gates_interval_s: float = 60.0
+    intel_pipeline_alert_repeat_s: float = 600.0  # a FAILing research pipeline check is recorded again after this
     intel_worker_throttle_db_ms: float = 250.0   # research DB ping slower than this: engine passes skipped (recorded)
     intel_database_url: str | None = None        # least-privilege research role (deploy/postgres/intel_role.sql)
     # Phase 8: Entry Timing + Alpha Scoring V2 (research, shadow only; never reaches live execution)

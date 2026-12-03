@@ -1115,6 +1115,7 @@ async def _main(once: bool) -> None:
                 pub = scanner.intel_publisher
                 if pub is not None:
                     research_loops.append(pub.run_forever())
+                    research_loops.append(pub.report_forever())      # metrics outside the benchmark (Stage B)
                     if tap is not None:
                         research_loops.append(TapForwarder(tap, pub, scanner.settings).run_forever())
             else:

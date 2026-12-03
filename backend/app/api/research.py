@@ -42,6 +42,15 @@ async def research_health(session: Session) -> dict[str, Any]:
     return await health(session, get_settings())
 
 
+@router.get("/pipeline")
+async def research_pipeline(session: Session) -> dict[str, Any]:
+    """The research hand-over as it runs (not a benchmark): the scanner publisher's own metrics, the worker's
+    heartbeat, stream depth and age, gaps, drops, throttling, and the alerts of the last 24 h."""
+    from app.intel.monitoring import pipeline
+
+    return await pipeline(session, get_settings())
+
+
 @router.get("/coverage")
 async def research_coverage(session: Session) -> dict[str, Any]:
     from app.intel.backfill import coverage_report

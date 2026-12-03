@@ -40,6 +40,13 @@ class Thresholds:
     db_size_gb: tuple[float, float] = (20.0, 40.0)
     worker_rss_mb: tuple[float, float] = (512.0, 700.0)
     worker_cpu_share: tuple[float, float] = (0.8, 0.95)           # of its quota (or one core)
+    # the scanner's research publisher, from its own metrics (app.intel.bus.Publisher.metrics), not a benchmark
+    publisher_metrics_age_s: tuple[float, float] = (60.0, 180.0)  # stopped reporting
+    publisher_handover_p99_us: tuple[float, float] = (500.0, 5_000.0)   # the scanner's side of the hand-over
+    publisher_queue_oldest_ms: tuple[float, float] = (2_000.0, 15_000.0)
+    publisher_drop_share: tuple[float, float] = (0.01, 0.05)     # dropped / submitted over the last minute
+    stream_gaps_1h: tuple[float, float] = (1.0, 5.0)             # sequence gaps seen by the worker
+    research_throttled_1h: tuple[float, float] = (10.0, 40.0)     # throttle notes (at most one a minute)
 
 
 # What a FAIL does (research only). A WARN never acts; it is shown.
@@ -48,7 +55,11 @@ ACTIONS = {"scanner_cycle_p95_s": "pause", "scanner_error_rate": "throttle", "wo
            "provider_errors_15m": "throttle", "rate_limited_15m": "throttle", "capture_gaps_1h": "none",
            "tick_coverage": "none", "missing_security_share": "none", "quote_unavailable_share": "none",
            "outcome_backlog": "none", "db_size_gb": "pause", "worker_rss_mb": "throttle",
-           "worker_cpu_share": "none"}
+           "worker_cpu_share": "none",
+           # alerts only: a publisher problem is the scanner's side; research never throttles the scanner
+           "publisher_metrics_age_s": "none", "publisher_handover_p99_us": "none",
+           "publisher_queue_oldest_ms": "none", "publisher_drop_share": "none", "stream_gaps_1h": "none",
+           "research_throttled_1h": "none"}
 LOWER_IS_WORSE = {"tick_coverage"}
 
 
@@ -126,6 +137,8 @@ async def collect(session: Any, *, now: datetime | None = None, worker_status: d
         m["rate_limited_15m"] = float(r15.get("rate_limited", 0))
         m["capture_gaps_1h"] = float(sum(rows.get(k, 0) for k in ("coverage_gap", "transport_gap", "capture_dropped",
                                                                   "producer_dropped")))
+        m["stream_gaps_1h"] = float(rows.get("transport_gap", 0))
+        m["research_throttled_1h"] = float(rows.get("research_throttled", 0))
     await safe(dq())
 
     async def db():
@@ -182,4 +195,13 @@ async def collect(session: Any, *, now: datetime | None = None, worker_status: d
     m["quote_unavailable_share"] = round(sum(qs.get(k, 0) for k in ("unavailable", "breaker_open")) / asked, 3) \
         if asked else None
     m["worker_cpu_share"] = q.get("cpu_share")
+    pub = q.get("publisher")
+    if pub is not None:
+        if pub.get("missing"):
+            m["publisher_metrics_age_s"] = 1e9            # expected but absent: the producer is not reporting
+        else:
+            m["publisher_metrics_age_s"] = pub.get("age_s")
+            m["publisher_handover_p99_us"] = (pub.get("handover_us") or {}).get("p99")
+            m["publisher_queue_oldest_ms"] = (pub.get("queue") or {}).get("oldest_age_ms")
+            m["publisher_drop_share"] = (pub.get("window") or {}).get("drop_share")
     return m

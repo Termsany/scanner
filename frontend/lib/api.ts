@@ -46,6 +46,7 @@ import type {
   SmWalletDetail,
   SmWalletList,
   ResearchHealth,
+  ResearchPipeline,
   BacktestRunOut,
   BacktestDetail,
 } from "./types";
@@ -486,6 +487,8 @@ export const api = {
   // ---- research (admin + second factor; simulated results are labelled as such) ----
   researchHealth: (password: string, signal?: AbortSignal) =>
     request<ResearchHealth>("/api/research/health", { ...adm(password), signal }),
+  researchPipeline: (password: string, signal?: AbortSignal) =>
+    request<ResearchPipeline>("/api/research/pipeline", { ...adm(password), signal }),
   researchBaseline: (password: string, horizon: string, signal?: AbortSignal) =>
     request<ResearchBaseline>(`/api/research/baseline${qs({ horizon })}`, { ...adm(password), signal }),
   researchBacktests: (password: string, signal?: AbortSignal) =>

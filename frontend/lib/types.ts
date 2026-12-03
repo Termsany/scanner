@@ -1057,6 +1057,32 @@ export interface ResearchBaseline {
   breakdowns: Record<string, Record<string, ResearchGroup>>;
 }
 
+export interface Pctl { n: number; p50: number | null; p95: number | null; p99: number | null; max: number | null }
+
+/** /api/research/pipeline: the research hand-over measured on real traffic (not a benchmark). */
+export interface ResearchPipeline {
+  status: "OK" | "WARN" | "FAIL" | "UNKNOWN" | "OFF";
+  research_enabled: boolean;
+  publisher: {
+    heartbeat_age_s: number | null; metrics_age_s: number | null; epoch: string | null;
+    handover_us: Pctl | null; publish_ms: Pctl | null;
+    queue: { depth: number; max: number; oldest_age_ms: number } | null;
+    drops: { local_queue_overflow: number; stream_backlog_overflow: number; publish_failures: number;
+      build_errors: number; total: number } | null;
+    window: { seconds: number; submitted: number; dropped: number; drop_share: number } | null;
+    counters: Record<string, number> | null; bus_down: boolean | null;
+  } | null;
+  worker: {
+    heartbeat_age_s: number | null; consumer: string | null; paused: boolean | null; throttled: string | null;
+    backlog: Record<string, number> | null; oldest_age_s: number | null; db_ping_ms: number | null;
+    rss_mb: number | null; gates_status: string | null;
+  } | null;
+  streams: Record<string, Record<string, number | boolean | null>>;
+  last_24h: Record<string, number>;
+  alerts: { check: string; severity: "WARN" | "FAIL"; text: string; value?: number | null }[];
+  alert_log: { check: string; at: string | null; value: number | null; fail: number | null }[];
+}
+
 export interface ResearchHealth {
   flags: Record<string, boolean | number>;
   throughput: { observations_1h: number; observations_24h: number; events_24h_by_mode: Record<string, number> };

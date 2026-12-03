@@ -36,6 +36,7 @@ import signal
 import socket
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
@@ -69,6 +70,7 @@ class Health:
     db_ping_ms: float | None = None
     backlog: dict[str, int] = field(default_factory=dict)
     oldest_age_s: float | None = None          # oldest unprocessed stream entry (None = not measured)
+    publisher: dict[str, Any] | None = None    # the scanner's publisher metrics as last read ({"missing": True}: none)
 
 
 def _rss_mb() -> float | None:
@@ -101,6 +103,8 @@ class ResearchWorker:
         self.jobs: list[Job] = jobs if jobs is not None else []
         self._tap_ingestor = tap_ingestor
         self._last_throttle_note = 0.0
+        self._pub_hist: deque[tuple[str, float, int, int]] = deque(maxlen=8)   # (epoch, at, submitted, dropped)
+        self._alert_at: dict[str, float] = {}
         self.gates: dict[str, Any] | None = None       # last app.intel.health.evaluate result
         self._gates_at = -1e9
         self.consumers = {
@@ -270,7 +274,7 @@ class ResearchWorker:
             # CPU share is not measured (UNKNOWN, reported as such); the quota is enforced by resources.CpuBudget
             queue = {"depth": dict(self.health.backlog), "oldest_age_s": self.health.oldest_age_s,
                      "quotes": self.quote_snapshot(),
-                     "cpu_share": None}
+                     "cpu_share": None, "publisher": self.health.publisher}
             try:
                 async with self.sf() as session:
                     m = await health.collect(session, now=now, worker_status={"at": time.time(), "rss_mb": _rss_mb()},
@@ -279,10 +283,65 @@ class ResearchWorker:
             except Exception:
                 log.debug("health gates failed", exc_info=True)
                 self.gates = {"status": "UNKNOWN", "research_action": "none", "reasons": [], "error": True}
+            await self.record_alerts(self.gates)
         g = self.gates or {}
         if g.get("research_action") in ("throttle", "pause"):
             return f"health gate {g['research_action']}: " + "; ".join(g.get("reasons") or [])
         return None
+
+    async def read_publisher(self) -> dict[str, Any] | None:
+        """The scanner publisher's metrics (app.intel.bus.Publisher.report_once), with their age and the drop share
+        over the last minute or so. {"missing": True} when the key is absent (the producer stopped reporting, or
+        research hand-over is off), None when Redis could not be read."""
+        try:
+            raw = await self.bus.get(f"{self.prefix}:publisher:metrics")
+        except Exception:
+            self.health.publisher = None
+            return None
+        if not raw:
+            self.health.publisher = {"missing": True} if self.wants("capture") or self.wants("tap") else None
+            return self.health.publisher
+        try:
+            m = json.loads(raw)
+            m["age_s"] = round(time.time() - float(m["at"]), 1)
+            sub, drops = int(m["counters"]["submitted"]), int(m["drops"]["total"])
+        except Exception:
+            self.health.publisher = {"missing": True, "unreadable": True}
+            return self.health.publisher
+        self._pub_hist.append((str(m.get("epoch")), float(m["at"]), sub, drops))
+        base = next((h for h in self._pub_hist if h[0] == m.get("epoch")), None)
+        if base is not None and sub > base[2]:
+            m["window"] = {"seconds": round(float(m["at"]) - base[1], 1), "submitted": sub - base[2],
+                           "dropped": drops - base[3], "drop_share": round((drops - base[3]) / (sub - base[2]), 4)}
+        else:
+            m["window"] = {"seconds": 0.0, "submitted": 0, "dropped": 0, "drop_share": 0.0}
+        self.health.publisher = m
+        return m
+
+    async def record_alerts(self, gates: dict[str, Any] | None) -> list[str]:
+        """Every FAILing check becomes a `pipeline_alert` data-quality row (dashboard, watchdog) and a warning in the
+        log, at most once per check per INTEL_PIPELINE_ALERT_REPEAT_S. Research only: nothing is paused here."""
+        fails = [(k, c) for k, c in ((gates or {}).get("checks") or {}).items() if c.get("status") == "FAIL"]
+        repeat = float(getattr(self.s, "intel_pipeline_alert_repeat_s", 600.0))
+        now = time.monotonic()
+        due = [(k, c) for k, c in fails if now - self._alert_at.get(k, -1e9) >= repeat]
+        if not due:
+            return []
+        from app.intel.store import dq
+
+        try:
+            async with self.sf() as session:
+                for k, c in due:
+                    dq(session, "pipeline_alert", provider=k[:32],
+                       detail={"check": k, "value": c.get("value"), "fail": c.get("fail"), "action": c.get("action")})
+                await session.commit()
+        except Exception:
+            log.debug("could not record pipeline alerts", exc_info=True)
+            return []
+        for k, c in due:
+            self._alert_at[k] = now
+            log.warning("research pipeline alert: %s = %s (fail above %s)", k, c.get("value"), c.get("fail"))
+        return [k for k, _ in due]
 
     async def note_throttle(self, reason: str, skipped: list[str]) -> None:
         if time.monotonic() - self._last_throttle_note < 60:
@@ -310,12 +369,14 @@ class ResearchWorker:
                               "last_s": j.last_s, "interval_s": j.interval_s} for j in self.jobs},
             "flag_warnings": flag_warnings(self.s),
             "health_gates": self.gates,
+            "publisher": self.health.publisher,
             "resources": {**(getattr(self, "resources", None) or {}),
                           "cpu_budget": (_budget().snapshot() if _budget() else None)},
         }
 
     async def beat(self) -> None:
         self.health.beats += 1
+        await self.read_publisher()
         st = self.status()
         hb = float(self.s.intel_worker_heartbeat_s)
         try:
@@ -333,6 +394,10 @@ class ResearchWorker:
                 async with self.sf() as session:
                     await heartbeat(session, "worker:research", **{k: v for k, v in st.items() if k != "jobs"},
                                     jobs=st["jobs"])
+                    pub = self.health.publisher
+                    if pub and not pub.get("missing"):
+                        # the producer's own row, so dashboards and the host watchdog see it outside the benchmark
+                        await heartbeat(session, "publisher:scanner", **pub)
                     await session.commit()
             except Exception:
                 log.debug("db heartbeat failed", exc_info=True)
