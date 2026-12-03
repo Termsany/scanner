@@ -417,6 +417,11 @@ class Settings(BaseSettings):
     # An admin without two-step codes can still sign in and turn them on (account menu); recovery when the phone
     # is lost: `python -m app.admin_tools reset-2fa <email>` from the server shell.
     admin_require_2fa: bool = True
+    # Two-step recovery codes (app.recovery): single-use codes that stand in for the authenticator at sign-in and
+    # for turning two-step codes off when the phone is lost. A new set needs a session signed in with a second
+    # factor no longer ago than this, plus the password and a current authenticator code.
+    recovery_code_count: int = 10
+    recovery_recent_auth_minutes: int = 15
     # Proxies allowed to set X-Real-IP / X-Forwarded-For. Anyone else's header is ignored (spoofed IPs would
     # otherwise dodge the per-IP limits). Loopback and private ranges cover nginx on the host and Docker.
     trusted_proxies: list[str] = Field(default_factory=lambda: [

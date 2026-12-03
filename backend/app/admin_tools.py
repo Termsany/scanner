@@ -28,10 +28,13 @@ async def _reset_2fa(email: str) -> int:
             print(f"no admin with email {email}")
             return 1
         u.totp_enabled, u.totp_secret_enc, u.totp_last_step = False, None, None
+        from app.recovery import delete_codes
+
+        await delete_codes(s, u.id)                  # the recovery codes backed up the old authenticator
         await end_all_sessions(s, u.id)
         await audit(s, "shell", "admin_2fa_reset", u.email)
         await s.commit()
-    print(f"two-step codes turned off for {email}; every session signed out")
+    print(f"two-step codes and recovery codes turned off for {email}; every session signed out")
     return 0
 
 

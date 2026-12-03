@@ -55,6 +55,7 @@ class LoginIn(StrictIn):
     email: str
     password: str
     code: str | None = None       # two-step code: required for an admin who turned them on
+    recovery_code: str | None = None   # instead of `code`, when the authenticator is lost (single use)
 
 
 @router.post("/register")
@@ -120,22 +121,28 @@ async def login(body: LoginIn, request: Request, response: Response, session: Se
         raise HTTPException(401, "Wrong email or password")
     if user.status == "blocked":
         raise HTTPException(403, "This account is blocked")
-    mfa = False
+    mfa, codes_left = False, None
     if user.role == "admin" and user.totp_enabled:
-        # the password was right; the admin also needs the code from their authenticator app
-        if not (body.code or "").strip():
+        # the password was right; the admin also needs the code from their authenticator app, or a recovery code
+        if (body.recovery_code or "").strip():
+            codes_left = await _use_recovery_code(session, user, body.recovery_code, request, "sign-in")
+        elif not (body.code or "").strip():
             raise HTTPException(401, "Two-step code required")
-        await _check_code(session, user, body.code, request)
+        else:
+            await _check_code(session, user, body.code, request)
         mfa = True
     await cleared("ip:" + ip, "em:" + email)
     from datetime import datetime, timezone
 
     user.last_login_at = datetime.now(timezone.utc)
     token = await new_session(session, user, mfa=mfa)
-    await audit(session, f"user:{user.id}", "login", ip=ip)
+    await audit(session, f"user:{user.id}", "login", "recovery_code" if codes_left is not None else "", ip=ip)
     await session.commit()
     set_cookie(response, token)
-    return {"ok": True, "status": user.status, "role": user.role}
+    out: dict[str, Any] = {"ok": True, "status": user.status, "role": user.role}
+    if codes_left is not None:
+        out["recovery_codes_left"] = codes_left
+    return out
 
 
 @router.post("/logout")
@@ -405,6 +412,31 @@ async def _check_code(session: AsyncSession, user: User, code: str | None, reque
         await failed("totp:" + str(user.id), "ip:" + ip_of(request))
         raise HTTPException(401, "Wrong or already used code: wait for the next one in your authenticator app")
     await cleared("totp:" + str(user.id))
+
+
+async def _use_recovery_code(session: AsyncSession, user: User, code: str | None, request: Request,
+                             purpose: str) -> int:
+    """Spend one recovery code (app.recovery) in place of an authenticator code. Own failure counter (8 per 15
+    minutes per account, plus the IP's), audit on every try, the operator told on every use. Returns codes left."""
+    from app import recovery
+
+    ip = ip_of(request)
+    if await too_many("rc:" + str(user.id)):
+        raise HTTPException(429, "Too many wrong recovery codes, try again in 15 minutes")
+    if not user.totp_enabled:
+        raise HTTPException(403, "Two-step codes are not on for this account")
+    if not await recovery.consume(session, user.id, code, ip):
+        await failed("rc:" + str(user.id), "ip:" + ip)
+        await audit(session, f"user:{user.id}", "recovery_code_failed", purpose, ip=ip)
+        await session.commit()
+        raise HTTPException(401, "Wrong or already used recovery code")
+    await cleared("rc:" + str(user.id))
+    left = int((await recovery.status(session, user.id))["remaining"])
+    await audit(session, f"user:{user.id}", "recovery_code_used", purpose, {"remaining": left}, ip)
+    await session.commit()
+    await tell_admin(f"🧯 {user.email} used a recovery code for {purpose} (IP {ip}); {left} left. "
+                     "If this was not you, reset their two-step codes now.")
+    return left
 
 
 class SellIn(StrictIn):
@@ -841,22 +873,77 @@ async def totp_enable(body: CodeIn, user: CurrentUser, request: Request, session
 
 class DisableIn(StrictIn):
     password: str
-    code: str
+    code: str | None = None
+    recovery_code: str | None = None   # lost phone: a recovery code instead of the authenticator code
 
 
 @router.post("/2fa/disable")
 async def totp_disable(body: DisableIn, user: CurrentUser, request: Request, session: Session) -> dict[str, Any]:
+    from app import recovery
     from app.users import lock_withdrawals
 
     await _confirm(user, body.password, request)
-    await _check_code(session, user, body.code, request)
+    if (body.recovery_code or "").strip():
+        await _use_recovery_code(session, user, body.recovery_code, request, "turning two-step codes off")
+    else:
+        await _check_code(session, user, body.code, request)
     user.totp_enabled, user.totp_secret_enc, user.totp_last_step = False, None, None
+    await recovery.delete_codes(session, user.id)     # the codes belong to the authenticator they back up
     lock_withdrawals(user)
-    await audit(session, f"user:{user.id}", "2fa_disabled", ip=ip_of(request))
+    await audit(session, f"user:{user.id}", "2fa_disabled", "recovery_code" if body.recovery_code else "",
+                ip=ip_of(request))
     await session.commit()
     await tell_admin(f"⚠️ {user.email} turned OFF two-step codes (IP {ip_of(request)}). Withdrawals locked "
                      f"for {get_settings().withdraw_lock_hours} h.")
     return {"ok": True}
+
+
+# ---- two-step recovery codes (app.recovery) ---------------------------------------------
+@router.get("/recovery-codes")
+async def recovery_codes_status(user: CurrentUser, session: Session) -> dict[str, Any]:
+    """How many unused codes are left (never the codes: only their hashes are stored)."""
+    from app import recovery
+
+    return {"totp_enabled": bool(user.totp_enabled), **(await recovery.status(session, user.id))}
+
+
+@router.post("/recovery-codes")
+async def recovery_codes_new(body: ConfirmIn, user: CurrentUser, request: Request, response: Response,
+                             session: Session, alpha_session: Annotated[str | None, Cookie()] = None
+                             ) -> dict[str, Any]:
+    """A new set of recovery codes, shown this once; every older code stops working. Needs: two-step codes on, a
+    session signed in with a second factor within RECOVERY_RECENT_AUTH_MINUTES, the password and a fresh
+    authenticator code (a recovery code cannot make new recovery codes)."""
+    from datetime import timedelta
+
+    from app import recovery
+    from app.users import _as_utc, _now, session_row
+
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    s = get_settings()
+    ip = ip_of(request)
+    if not user.totp_enabled:
+        raise HTTPException(403, "Turn on two-step codes first (Security, on this page)")
+    row = await session_row(session, alpha_session)
+    if row is None or not row.mfa or _as_utc(row.created_at) < _now() - timedelta(
+            minutes=s.recovery_recent_auth_minutes):
+        await audit(session, f"user:{user.id}", "recovery_codes_refused", "not a recent second-factor sign-in", ip=ip)
+        await session.commit()
+        raise HTTPException(403, f"Sign out and sign in again with your two-step code (within "
+                                 f"{s.recovery_recent_auth_minutes} minutes) to make new recovery codes")
+    if await too_many("rcgen:" + str(user.id)):
+        raise HTTPException(429, "Too many new sets, try again in 15 minutes")
+    await _confirm(user, body.password, request)
+    await _check_code(session, user, body.code, request)
+    await failed("rcgen:" + str(user.id))               # every set counts: at most 8 sets per 15 minutes
+    await _lock_user_row(session, user)                 # two requests at once: one set wins, never a mix
+    codes = await recovery.replace_codes(session, user.id, s.recovery_code_count)
+    await audit(session, f"user:{user.id}", "recovery_codes_generated", "", {"count": len(codes)}, ip)
+    await session.commit()
+    await tell_admin(f"🧯 {user.email} made a new set of {len(codes)} recovery codes (IP {ip}). "
+                     "Older codes no longer work.")
+    return {"codes": codes, "count": len(codes)}
 
 
 # ---- Telegram ----------------------------------------------------------------------
