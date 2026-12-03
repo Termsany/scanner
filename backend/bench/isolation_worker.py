@@ -29,6 +29,7 @@ async def main() -> None:
     ap.add_argument("--sm", action="store_true")
     ap.add_argument("--crash-after", type=int, default=None)
     ap.add_argument("--ready-key", default=None)
+    ap.add_argument("--profile", default="full")
     a = ap.parse_args()
 
     from app.config import Settings
@@ -40,7 +41,11 @@ async def main() -> None:
     st = Settings(_env_file=None).model_copy(update={
         "database_url": a.db, "redis_url": a.redis, "intel_bus_prefix": a.prefix, "intel_capture_enabled": True,
         "intel_discovery_enabled": False, "intel_sm_enabled": True, "intel_offload": "inline",
-        "intel_worker_health_file": os.path.join(os.path.dirname(a.out), "hb.json")})
+        "intel_worker_health_file": os.path.join(os.path.dirname(a.out), "hb.json"),
+        "intel_worker_profile": a.profile})
+    from app.intel import resources
+
+    st, res_report = resources.apply(st)          # the same call the real worker makes (app.intel.worker._main)
     bus = RedisBus(a.redis)
     sf = research_sessionmaker(st)
     w = ResearchWorker(st, bus, sf, consumer=f"bench-{os.getpid()}", jobs=[])
@@ -55,6 +60,8 @@ async def main() -> None:
             await bus.read_new(c.stream, GROUP, w.consumer, 1)     # taken, never acknowledged
             os._exit(9)
         n = await c.poll(count=1, block_ms=200)
+        if resources.budget() is not None:
+            await resources.budget().wait()
         if n and t0 is None:
             t0 = time.perf_counter() - 0.0
     cap_s = (time.perf_counter() - t0) if t0 else None
@@ -81,7 +88,8 @@ async def main() -> None:
            "captures_s": round(cap_s, 3) if cap_s else None,
            "throughput_captures_per_s": round(c.stats["processed"] / cap_s, 2) if cap_s else None,
            "sm_pass_s": round(sm_s, 3) if sm_s is not None else None, "cpu_s": round(t.user + t.system, 2),
-           "rss_mb": rss, "cycles_in_db": cycles}
+           "rss_mb": rss, "cycles_in_db": cycles, "resources": res_report,
+           "cpu_budget": resources.budget().snapshot() if resources.budget() else None}
     Path(a.out).write_text(json.dumps(out), encoding="utf-8")
     await bus.set(f"{a.prefix}:done", b"1", ttl_s=600)
     await bus.close()

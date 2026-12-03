@@ -36,12 +36,24 @@ class Pacer:
         if time.perf_counter() - self._t >= self.slice_s:
             self.yields += 1
             await asyncio.sleep(0)
+            await _budget_wait()
             self._t = time.perf_counter()
 
     async def pause(self) -> None:
         self.yields += 1
         await asyncio.sleep(self.pause_s)
+        await _budget_wait()
         self._t = time.perf_counter()
+
+
+async def _budget_wait() -> None:
+    """The research worker's CPU budget (app.intel.resources), if its profile set one. None in every other
+    process, so the scanner's pacing is unchanged."""
+    from app.intel.resources import budget
+
+    b = budget()
+    if b is not None:
+        await b.wait()
 
 
 _MODE = {"mode": "thread", "workers": 1}

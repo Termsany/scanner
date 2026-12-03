@@ -238,6 +238,10 @@ class ResearchWorker:
             return "research database unreachable"
         if self.health.db_ping_ms > float(self.s.intel_worker_throttle_db_ms):
             return f"db ping {self.health.db_ping_ms} ms > {self.s.intel_worker_throttle_db_ms} ms"
+        soft = getattr(self.s, "intel_worker_mem_soft_mb", None)
+        rss = _rss_mb()
+        if soft and rss is not None and rss > float(soft):
+            return f"memory {rss:.0f} MB > soft limit {soft} MB"
         return None
 
     async def note_throttle(self, reason: str, skipped: list[str]) -> None:
@@ -265,6 +269,8 @@ class ResearchWorker:
             "jobs": {j.name: {"enabled": j.enabled(), "runs": j.runs, "skipped": j.skipped, "failures": j.failures,
                               "last_s": j.last_s, "interval_s": j.interval_s} for j in self.jobs},
             "flag_warnings": flag_warnings(self.s),
+            "resources": {**(getattr(self, "resources", None) or {}),
+                          "cpu_budget": (_budget().snapshot() if _budget() else None)},
         }
 
     async def beat(self) -> None:
@@ -311,6 +317,9 @@ class ResearchWorker:
                     await self._sleep(5.0)
                     continue
                 await self.consume_once()
+                b = _budget()
+                if b is not None:
+                    await b.wait()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -393,6 +402,12 @@ class ResearchWorker:
         self.stop_event.set()
 
 
+def _budget() -> Any:
+    from app.intel.resources import budget
+
+    return budget()
+
+
 def flag_warnings(s: Any) -> list[str]:
     """Feature-flag validation: combinations that run work without the inputs it needs, or flags with no effect.
     Logged at start and shown on the research dashboard (worker status); nothing is switched on or off here."""
@@ -406,8 +421,11 @@ def flag_warnings(s: Any) -> list[str]:
             out.append("INTEL_ALPHA_V2_ENABLED without Smart Money or early discovery: opportunity evidence is thin")
     if s.intel_early_enabled and not s.intel_discovery_enabled:
         out.append("INTEL_EARLY_ENABLED without INTEL_DISCOVERY_ENABLED: no discovery tap, no ticks")
-    if getattr(s, "intel_quotes_enabled", False):
-        out.append("INTEL_QUOTES_ENABLED has no effect in Phase 8 (no quote client in the research worker)")
+    if getattr(s, "intel_quotes_enabled", False) and not s.intel_alpha_v2_enabled:
+        out.append("INTEL_QUOTES_ENABLED without INTEL_ALPHA_V2_ENABLED: quotes are only fetched for Alpha V2")
+    if (getattr(s, "intel_worker_cpu_quota", None) or 0) > 0 and str(getattr(s, "intel_offload", "")) == "process":
+        out.append("a CPU quota with INTEL_OFFLOAD=process: the worker switches offload to inline so the quota "
+                   "sees all research CPU")
     return out
 
 
@@ -497,6 +515,14 @@ def _isolate_settings() -> Any:
 
 async def _main() -> int:
     s = _isolate_settings()
+    from app.intel import resources
+
+    s, res_report = resources.apply(s)
+    if res_report["cpu_quota"] > 0 and str(s.intel_offload) == "process":
+        # a pool process's CPU is not this process's CPU: run research inline so the budget bounds all of it
+        s = s.model_copy(update={"intel_offload": "inline"})
+        res_report["offload"] = "inline (forced by the CPU quota)"
+    log.info("research worker resources: %s", res_report)
     from app.cache import Cache
     from app.intel.bus import RedisBus
     from app.intel.db import research_sessionmaker
@@ -510,6 +536,7 @@ async def _main() -> int:
     cache = Cache(s.redis_url)
     http = Http(s)
     worker = ResearchWorker(s, bus, sf, jobs=default_jobs(s, sf, cache, DexScreenerClient(http)))
+    worker.resources = res_report
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:

@@ -603,6 +603,12 @@ class Settings(BaseSettings):
     # heartbeat file for the container healthcheck; written atomically (never through a planted symlink)
     intel_worker_health_file: str = Field(
         default_factory=lambda: os.path.join(tempfile.gettempdir(), "sirb-intel-worker.hb"))
+    # Resource profile (Phase 9, app/intel/resources.py): full | balanced | lean, applied only in the worker process
+    intel_worker_profile: str = "full"
+    intel_worker_cpu_quota: float | None = None   # cores; overrides the profile (0 = unbounded)
+    intel_worker_nice: int | None = None          # 0..19; overrides the profile
+    intel_worker_cpu_affinity: str = ""           # optional, e.g. "1" or "2-3"; validated against usable cores
+    intel_worker_mem_soft_mb: int = 640           # above this RSS engine passes are skipped (recorded)
     intel_worker_throttle_backlog: int = 500     # above this backlog the worker skips engine passes (recorded)
     intel_worker_throttle_db_ms: float = 250.0   # research DB ping slower than this: engine passes skipped (recorded)
     intel_database_url: str | None = None        # least-privilege research role (deploy/postgres/intel_role.sql)

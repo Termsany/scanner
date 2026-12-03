@@ -214,9 +214,9 @@ def _result(mode, idle, busy, sc, hand, cap_s, sm_s, io0, io1, cpu_s, extra):
 
 
 def _spawn(url: str, redis: str, prefix: str, out: str, *, expect: int, sm: bool, crash_after: int | None = None,
-           ready_key: str | None = None) -> subprocess.Popen:
+           ready_key: str | None = None, profile: str = "full") -> subprocess.Popen:
     args = [sys.executable, "-m", "bench.isolation_worker", "--db", url, "--redis", redis, "--prefix", prefix,
-            "--expect", str(expect), "--out", out]
+            "--expect", str(expect), "--out", out, "--profile", profile]
     if sm:
         args.append("--sm")
     if crash_after is not None:
@@ -228,7 +228,7 @@ def _spawn(url: str, redis: str, prefix: str, out: str, *, expect: int, sm: bool
     return subprocess.Popen(args, cwd=BACKEND, env=env)
 
 
-async def run_isolated(url: str, redis: str, rng) -> dict:
+async def run_isolated(url: str, redis: str, rng, profile: str = "full", with_recovery: bool = True) -> dict:
     from app.intel.bus import Publisher, RedisBus
     from app.intel.capture import RemoteCapture
 
@@ -244,7 +244,7 @@ async def run_isolated(url: str, redis: str, rng) -> dict:
     rc = RemoteCapture(st, pub)
     pub_task = asyncio.create_task(pub.run_forever())
     out = os.path.join(tempfile.mkdtemp(), "worker.json")
-    proc = _spawn(url, redis, prefix, out, expect=N_CAPTURES, sm=True, ready_key=f"{prefix}:ready")
+    proc = _spawn(url, redis, prefix, out, expect=N_CAPTURES, sm=True, ready_key=f"{prefix}:ready", profile=profile)
     t0 = time.time()
     while await bus.get(f"{prefix}:ready") is None:     # the worker is running (and idle) before measuring
         if time.time() - t0 > 120 or proc.poll() is not None:
@@ -283,8 +283,9 @@ async def run_isolated(url: str, redis: str, rng) -> dict:
     res = _result("isolated", idle, busy, sc, hand, w.get("captures_s"), w.get("sm_pass_s"), io0, io1, cpu1 - cpu0,
                   {"captures_written": w.get("cycles_in_db", 0) - 10, "captures_submitted": N_CAPTURES,
                    "publisher": pub.snapshot(), "max_backlog": max(backlog) if backlog else 0,
-                   "worker": w, "research_wall_s": round(wall, 2)})
-    res["recovery"] = await recovery(url, redis, isf, rng, bus)
+                   "worker": w, "research_wall_s": round(wall, 2), "profile": profile})
+    if with_recovery:
+        res["recovery"] = await recovery(url, redis, isf, rng, bus)
     await bus.delete(f"{prefix}:capture", f"{prefix}:tap", f"{prefix}:dlq", f"{prefix}:ready", f"{prefix}:done")
     await bus.close()
     await eng.dispose()
@@ -338,6 +339,8 @@ async def main() -> None:
     ap.add_argument("--redis", default=os.environ.get("TEST_REDIS_URL"))
     ap.add_argument("--out", default=None)
     ap.add_argument("--mode", default="both", choices=["both", "inprocess", "isolated"])
+    ap.add_argument("--profiles", default="full",
+                    help="comma-separated research worker profiles to run isolated (app/intel/resources.py)")
     a = ap.parse_args()
     url = a.db or "sqlite+aiosqlite:///" + os.path.join(tempfile.mkdtemp(), "bench.db").replace("\\", "/")
     out = {"synthetic": True, "note": "synthetic workload on this machine; not a production measurement",
@@ -349,7 +352,14 @@ async def main() -> None:
         if not a.redis:
             out["isolated"] = {"skipped": "needs --redis (the research bus)"}
         else:
-            out["isolated"] = await run_isolated(url, a.redis, random.Random(42))
+            profiles = [p.strip() for p in a.profiles.split(",") if p.strip()]
+            out["isolated"] = await run_isolated(url, a.redis, random.Random(42), profiles[0])
+            out["host"] = {"cpus": os.cpu_count(), "usable_cpus": len(os.sched_getaffinity(0))
+                           if hasattr(os, "sched_getaffinity") else None, "platform": sys.platform}
+            # every profile on the identical synthetic workload (same seed), one after another
+            out["profiles"] = {profiles[0]: out["isolated"]}
+            for p in profiles[1:]:
+                out["profiles"][p] = await run_isolated(url, a.redis, random.Random(42), p, with_recovery=False)
     txt = json.dumps(out, indent=1, default=str)
     print(txt)
     if a.out:

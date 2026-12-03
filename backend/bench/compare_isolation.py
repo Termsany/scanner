@@ -67,9 +67,53 @@ def main() -> None:
     print("\n== acceptance (isolated mode, medians; targets unchanged)")
     for k, v in out["acceptance"].items():
         print(f"{k:<52}{v['value']!s:>14}  target {v['target']:<10} {'PASS' if v['pass'] else 'FAIL'}")
+    out["profiles"] = profiles(runs)
     print(json.dumps(out))
     if "--enforce" in sys.argv and not all(v["pass"] for v in out["acceptance"].values()):
         sys.exit(1)
+
+
+PROFILE_KEYS = [("scanner_cycle_p95_degradation_pct", None), ("scanner_cycle_ms_with_research", "p95"),
+                ("scanner_cycle_ms_with_research", "p99"), ("query_p95_ratio_to_idle", None),
+                ("event_loop_lag_ms_with_research", "p99"), ("handover_us", "p95"), ("max_backlog", None),
+                ("research_wall_s", None), ("sm_pass_s", None), ("worker", "throughput_captures_per_s"),
+                ("worker", "cpu_s"), ("worker", "rss_mb"), ("captures_written", None), ("captures_submitted", None),
+                ("scanner_errors", None), ("publisher", "dropped_backlog"), ("publisher", "dropped_local_queue"),
+                ("publisher", "dropped_error")]
+
+
+def profiles(runs: list[dict]) -> dict:
+    """Per resource profile: median and range (variability across runs) of each metric, and the acceptance."""
+    names = []
+    for r in runs:
+        for n in (r.get("profiles") or {}):
+            if n not in names:
+                names.append(n)
+    if not names:
+        return {}
+    res = {}
+    print("\n== resource profiles (isolated worker, identical workload; median [min-max] of runs)")
+    print(f"{'metric':<44}" + "".join(f"{n:>26}" for n in names))
+    for k, sub in PROFILE_KEYS:
+        name = f"{k}.{sub}" if sub else k
+        row = f"{name:<44}"
+        for n in names:
+            xs = [get((r.get("profiles") or {}).get(n) or {}, k, sub) for r in runs]
+            xs = [x for x in xs if isinstance(x, (int, float)) and not isinstance(x, bool)]
+            m = med(xs)
+            res.setdefault(n, {"metrics": {}})["metrics"][name] = {"isolated": m, "min": min(xs) if xs else None,
+                                                                   "max": max(xs) if xs else None, "n": len(xs)}
+            row += f"{(f'{m} [{min(xs)}-{max(xs)}]' if xs else 'None'):>26}"
+        print(row)
+    for n in names:
+        res[n]["acceptance"] = acceptance(res[n]["metrics"])
+        res[n]["recovery_tested"] = False
+        bud = [((r.get("profiles") or {}).get(n) or {}).get("worker", {}).get("cpu_budget") for r in runs]
+        res[n]["cpu_budget"] = next((b for b in bud if b), None)
+        fails = [k for k, v in res[n]["acceptance"].items() if not v["pass"] and k != "recovery_exactly_once"]
+        print(f"acceptance {n:<12} " + ("PASS" if not fails else "FAIL: " + ", ".join(fails))
+              + " (recovery is tested once, on the first profile)")
+    return res
 
 
 def acceptance(m: dict) -> dict:

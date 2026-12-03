@@ -100,6 +100,9 @@ services:
       INTEL_ALPHA_V2_ENABLED: ${INTEL_ALPHA_V2_ENABLED:-false}
       INTEL_QUOTES_ENABLED: ${INTEL_QUOTES_ENABLED:-false}
       INTEL_OFFLOAD: ${INTEL_WORKER_OFFLOAD:-inline}   # already its own process; "process" adds one CPU helper
+      # resource profile (docs/intelligence/RESOURCE_PROFILES.md): full | balanced | lean; affinity is optional
+      INTEL_WORKER_PROFILE: ${INTEL_WORKER_PROFILE:-full}
+      INTEL_WORKER_CPU_AFFINITY: ${INTEL_WORKER_CPU_AFFINITY:-}
     cpus: ${INTEL_WORKER_CPUS:-1.0}
     mem_limit: ${INTEL_WORKER_MEM:-768m}
     pids_limit: 128
