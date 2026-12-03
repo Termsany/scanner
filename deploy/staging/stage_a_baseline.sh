@@ -34,6 +34,6 @@ $DC exec -T postgres psql -U alpha -d alpha -v ON_ERROR_STOP=1 -At -F ' ' -c "
   FROM scanner_runs WHERE started_at >= '$T0' AND started_at < '$T1' AND finished_at IS NOT NULL;"
 echo "== restarts / health =="
 for c in $(docker ps --filter "label=com.docker.compose.project=$P" --format '{{.Names}}'); do
-  docker inspect --format '{{.Name}} restarts={{.RestartCount}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c"
+  docker inspect --format '{{.Name}} restarts={{.RestartCount}} health={{with index .State "Health"}}{{index . "Status"}}{{else}}none{{end}}' "$c"
 done
 echo "done $(date -u +%FT%TZ)"

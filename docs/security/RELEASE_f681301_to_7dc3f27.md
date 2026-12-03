@@ -1,4 +1,14 @@
-# Production release assessment: f681301 (deployed) → 7dc3f27 (main)
+# Production release assessment: f681301 (deployed) → `<RELEASE>`
+
+> **The release commit is the merge commit of PR #4** (the Redis fix, head 88cba42) into `main`. It is **not**
+> 7dc3f27: 7dc3f27's Redis setting refuses the api and worker. `<RELEASE>` is filled in once the owner approves and
+> PR #4 is merged. Everything below about 7dc3f27 also holds for `<RELEASE>`, which adds only the Redis fix and the
+> compose-smoke CI job.
+>
+> Companion documents:
+> - PRODUCTION_RELEASE_RUNBOOK.md: the exact commands;
+> - OWNER_ACCOUNT_CHECKLIST.md;
+> - REDIS_AUTH_PLAN.md: the residual risk of unauthenticated Redis, and the plan to add a password.
 
 **Status: assessment only. Nothing has been deployed.** Each server step needs the owner's explicit approval (the
 list at the end). The step-by-step deploy procedure stays in DEPLOYMENT_CHECKLIST.md, and the fixes stay in
