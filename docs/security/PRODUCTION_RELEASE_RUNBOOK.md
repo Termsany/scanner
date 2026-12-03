@@ -1,6 +1,6 @@
-# Production release runbook: f681301 → `<RELEASE>`
+# Production release runbook: f681301 → `9e82392`
 
-`<RELEASE>` is the merge commit of PR #4 into `main`. It contains PR #2, PR #3 and the Redis fix.
+`9e82392` is the merge commit of PR #4 into `main`. It contains PR #2, PR #3 and the Redis fix.
 **Do not deploy 7dc3f27**: its Redis setting refuses the api and worker.
 
 **Status: prepared, not run.**
@@ -11,7 +11,7 @@
 Deploy outside busy market hours. Live trading uses real money.
 
 ## 0. Pre-checks (owner, before block 1)
-- [ ] PR #4 merged. `main` = `<RELEASE>`, and every CI job on it is green, including **compose-smoke**.
+- [ ] PR #4 merged. `main` = `9e82392`, and every CI job on it is green, including **compose-smoke**.
 - [ ] Owner checklist done (OWNER_ACCOUNT_CHECKLIST.md): admin 2FA and passkey, and `TELEGRAM_OWNER_USER_IDS` if
       the owner chat is a group.
 - [ ] `LIVE_QUOTE_CHECK` is not set, or is `shadow`. **Never `enforce` in this release.**
@@ -47,7 +47,7 @@ bash deploy/backup/restore_test.sh
 
 **Also confirm:** the owner holds a copy of `BACKUP_PASSPHRASE` **off the server**.
 
-## Block 2: deploy `<RELEASE>` in dry mode (approval 4)
+## Block 2: deploy `9e82392` in dry mode (approval 4)
 
 ```bash
 cd /opt/alpha-scanner
@@ -61,8 +61,8 @@ grep -q '^LIVE_MODE=dry$' backend/.env && echo "LIVE_MODE=dry"
 
 # 2. code
 git fetch origin
-git merge --ff-only <RELEASE>                         # fails (safely) if main moved or the checkout diverged
-git rev-parse HEAD                                    # must print <RELEASE>
+git merge --ff-only 9e823920608224a440753b0de1047f8b0c4988be                         # fails (safely) if main moved or the checkout diverged
+git rev-parse HEAD                                    # must print 9e823920608224a440753b0de1047f8b0c4988be
 
 # 3. images (new cryptography wheel, CSP headers, quote check)
 docker compose build api worker dashboard
@@ -168,7 +168,7 @@ docker compose ps && curl -fsS http://127.0.0.1:8300/healthz
 | 1 | Merge PR #4 into `main` (merge commit) |
 | 2 | Owner checklist (the owner, in the app) |
 | 3 | Block 1: backup, restore test (reads live row counts), R2 listing |
-| 4 | Blocks 2–4: `.env` LIVE_MODE=dry, deploy `<RELEASE>`, nginx reload, smoke test |
+| 4 | Blocks 2–4: `.env` LIVE_MODE=dry, deploy `9e82392`, nginx reload, smoke test |
 | 5 | Post-deploy read queries on the production database (DEPLOYMENT_CHECKLIST.md) |
 | 6 | Live canary on one operator account (real money) |
 | 7 | Users' accounts back to live |

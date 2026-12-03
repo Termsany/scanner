@@ -1,8 +1,8 @@
-# Production release assessment: f681301 (deployed) → `<RELEASE>`
+# Production release assessment: f681301 (deployed) → `9e82392`
 
 > **The release commit is the merge commit of PR #4** (the Redis fix, head 88cba42) into `main`. It is **not**
-> 7dc3f27: 7dc3f27's Redis setting refuses the api and worker. `<RELEASE>` is filled in once the owner approves and
-> PR #4 is merged. Everything below about 7dc3f27 also holds for `<RELEASE>`, which adds only the Redis fix and the
+> 7dc3f27: 7dc3f27's Redis setting refuses the api and worker. `9e82392` is filled in once the owner approves and
+> PR #4 is merged. Everything below about 7dc3f27 also holds for `9e82392`, which adds only the Redis fix and the
 > compose-smoke CI job.
 >
 > Companion documents:
