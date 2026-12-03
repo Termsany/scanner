@@ -32,7 +32,10 @@ services:
   redis:
     image: redis:7-alpine
     # no ports: reachable only on the compose network. The API's sign-in limits live here (fail closed if down).
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--protected-mode", "yes"]
+    # protected-mode stays OFF: with it on and no password, Redis 7 refuses every non-loopback client, so api and
+    # worker (other containers) could not connect, and sign-in would answer 503. CI's compose-smoke job proved it.
+    # The isolation is the unpublished port on the compose network; a password (requirepass) is a follow-up.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--protected-mode", "no"]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
