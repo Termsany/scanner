@@ -3,6 +3,14 @@
 `9e82392` is the merge commit of PR #4 into `main`. It contains PR #2, PR #3 and the Redis fix.
 **Do not deploy 7dc3f27**: its Redis setting refuses the api and worker.
 
+> **Two candidates since the 2026-12-03 freeze** (RELEASE_FREEZE_2026-12-03.md):
+> - **`9e82392`**, the frozen release candidate: the blocks below deploy exactly it, unchanged.
+> - **`69f9d72`**, the newer `main` (+ Redis ACLs, recovery codes, Jupiter dry rehearsal), the **recommended**
+>   target: the same blocks with the changes in "Delta for `69f9d72`" at the end of this page.
+>
+> Pick one before Block 2 and record it. Never mix the two (for example `69f9d72`'s compose file without
+> `./secrets`).
+
 **Status: prepared, not run.**
 - Every block below is one approval (the numbers match the table at the end).
 - The owner runs the blocks, or approves each one, on the VPS as root, in `/opt/alpha-scanner`.
@@ -173,3 +181,67 @@ docker compose ps && curl -fsS http://127.0.0.1:8300/healthz
 | 6 | Live canary on one operator account (real money) |
 | 7 | Users' accounts back to live |
 | — | `LIVE_QUOTE_CHECK=enforce`: not in this release |
+
+## Delta for `69f9d72` (the recommended target; same approvals)
+
+Everything above applies, with these changes. `69f9d72` = `9e82392` + PR #5 (Redis ACLs and the internal network,
+docs/security/REDIS_ACL.md), PR #6 (recovery codes, RECOVERY_CODES.md), PR #7 (Jupiter dry rehearsal,
+JUPITER_DRY_REHEARSAL.md).
+
+**Pre-checks (0), added:**
+- [ ] `main` = `69f9d72dcdf24c7107c0250992c4c3836ba34a1a` (or the merge of PR #9 on top, if the owner approved
+      it), with every CI job green, including **compose-smoke** (it runs every Redis ACL and network check on the
+      real compose file).
+- [ ] The owner has made a recovery-code set after enrolling 2FA, and stored it offline.
+
+**Block 2, step 2:** the target is `69f9d72dcdf24c7107c0250992c4c3836ba34a1a`:
+
+```bash
+git merge --ff-only 69f9d72dcdf24c7107c0250992c4c3836ba34a1a
+git rev-parse HEAD                                    # must print 69f9d72dcdf24c7107c0250992c4c3836ba34a1a
+```
+
+**Block 2, step 4 is replaced** (the network change recreates every service, postgres included; seconds of
+outage, the volume is kept; Redis's cache empties, as on every Redis restart):
+
+```bash
+bash deploy/redis/make_secrets.sh                     # ./secrets/redis_{api,worker,health}.pw; prints names only
+docker compose stop worker                            # hands back the trading lease
+docker compose up -d postgres redis                   # new networks; Redis with the ACL users
+docker compose up -d api
+timeout 180 bash -c 'until [ "$(docker inspect -f {{.State.Health.Status}} alpha-scanner-api-1)" = healthy ]; do sleep 5; done' && echo api healthy
+docker compose up -d worker dashboard
+docker compose ps                                     # redis healthy (health user), api healthy, worker running
+docker compose logs --since 5m api worker | grep -E 'NOPERM|WRONGPASS|NOAUTH|credentials' || echo "no Redis auth errors"
+```
+
+If compose refuses to start because `./secrets` is missing, nothing was changed: run `make_secrets.sh` and repeat.
+
+**Block 4, the two Redis lines are replaced** (no client may use Redis anonymously any more):
+
+```bash
+docker compose exec -T redis sh -c 'REDISCLI_AUTH="$(cat /run/secrets/redis_health)" redis-cli --no-auth-warning --user health ping'   # PONG
+docker compose exec -T api python -c "import asyncio,redis.asyncio as r;from app.config import get_settings as g;print(asyncio.run(r.from_url(g().redis_dsn()).ping()))"   # True
+```
+
+**Block 5, added:** `docker compose logs --since 1h api worker | grep -cE 'NOPERM|WRONGPASS'` must stay 0. During
+the dry stage, also watch `swap build failed`, `refused before signing` and `quote check` on dry Jupiter trades:
+under `69f9d72` the dry stage exercises the Jupiter checks (M1 closed for build and pre-signing checks; there is
+still no simulation and no send in dry).
+
+**Block 6 (rollback), first choice: back to `9e82392`** (keeps PR #2 and #3; no data step):
+
+```bash
+docker compose stop worker
+git checkout --detach 9e823920608224a440753b0de1047f8b0c4988be
+docker compose build api worker dashboard && docker compose up -d --force-recreate   # default network, Redis without ACL users
+docker compose ps
+```
+
+- `./secrets` can stay: the old compose file ignores it.
+- The `recovery_codes` table stays: the old code ignores it (the codes stop working; `admin_tools reset-2fa`
+  remains).
+- Rolling back to `9e82392` reopens the unauthenticated-Redis exposure: keep the window short. The full rollback to
+  f681301 (above) is unchanged.
+- Quick fix without a rollback: `LIVE_DRY_REHEARSE_JUPITER=false` turns the dry Jupiter rehearsal off.
+
