@@ -146,6 +146,10 @@ PUBKEY = "live:pubkey"
 HEARTBEAT = "live:heartbeat"     # + ":<account>": ISO time of the last engine step (see deploy/monitor)
 
 
+# RPC methods that put a transaction on the network: refused outright by a dry executor (JupiterExecutor._may_send)
+SEND_METHODS = frozenset({"sendTransaction", "sendBundle", "sendRawTransaction"})
+
+
 class SwapError(Exception):
     pass
 
@@ -640,6 +644,8 @@ class JupiterExecutor:
         # Helius refuses a share of calls (429) when we pass the plan's per-second limit (2026-11-23: a curve buy
         # failed on one refused call). Retry a few times, quickly: a refused call did nothing, so even
         # sendTransaction is safe to resend.
+        if method in SEND_METHODS:
+            self._may_send(method)
         payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
         for wait in RPC_RETRY_WAITS:
             r = await self.http.post(self.rpc_url, json=payload)
@@ -966,10 +972,39 @@ class JupiterExecutor:
             out.append((sig, cache[sig]))
         return out
 
+    def _may_send(self, what: str) -> None:
+        """The last line before anything leaves for the network as a transaction: only a live executor may sign
+        and send. A dry executor that got here is a bug, refused loudly (never a silent dry fill)."""
+        if self.mode != "live":
+            log.critical("dry run tried to %s: refused (dry runs never sign or send)", what)
+            raise SwapError(f"dry run: {what} refused (nothing is signed or sent in dry mode)")
+
     async def _send(self, q: dict[str, Any], expect: Any = None,
                     sim: tuple[int, float] | None = None) -> tuple[str, bool]:
         """Build the swap through Jupiter, check it (tx_guard + simulation), sign and send it.
         `expect`: what we asked for; `sim`: (token balance, SOL balance) before, for the simulation check."""
+        from solders.transaction import VersionedTransaction
+
+        txo, tx_bytes, last_valid = await self._build_checked(q, expect)
+        self._may_send("sign a Jupiter swap")
+        raw = base64.b64encode(bytes(VersionedTransaction(txo.message, [self.kp]))).decode()
+        if self.s.live_tx_simulate_jupiter and sim is not None:
+            await self._simulate_check(raw, expect, *sim)         # second, independent check
+        return await self._send_tx(tx_bytes, last_valid, signed_b64=raw, expect=expect)
+
+    async def rehearse(self, q: dict[str, Any], expect: Any) -> dict[str, Any]:
+        """Dry run of the Jupiter path: everything _send does before signing (H1 minimum present, independent
+        quote check, Jupiter's swap build, minimum bound to the evaluated quote, tx_guard), then stop. Raises what
+        the live path would raise; never signs, never sends. Returns what was checked, for logs and tests."""
+        if self.mode == "live":
+            raise SwapError("rehearse is for dry runs only")
+        txo, _, _ = await self._build_checked(q, expect)
+        return {"min_out": expect.min_out, "instructions": len(txo.message.instructions),
+                "signatures": 0, "sent": False}
+
+    async def _build_checked(self, q: dict[str, Any], expect: Any) -> tuple[Any, bytes, int | None]:
+        """Everything before signing, shared by live sends and dry rehearsals: (validated unsigned transaction,
+        its bytes, last valid block height). Raises SwapError / QuoteRefused, nothing signed."""
         from solders.transaction import VersionedTransaction
 
         if expect is not None and not q.get("otherAmountThreshold"):
@@ -997,10 +1032,7 @@ class JupiterExecutor:
             # H1: the built route must keep the minimum of the quote we evaluated (not one the builder picks)
             expect.min_out = int(q["otherAmountThreshold"])
         await self._guard(txo.message, expect)                    # R1: checked before it is signed
-        raw = base64.b64encode(bytes(VersionedTransaction(txo.message, [self.kp]))).decode()
-        if self.s.live_tx_simulate_jupiter and sim is not None:
-            await self._simulate_check(raw, expect, *sim)         # second, independent check
-        return await self._send_tx(tx_bytes, last_valid, signed_b64=raw, expect=expect)
+        return txo, tx_bytes, last_valid
 
     async def _quote_check(self, q: dict[str, Any], expect: Any) -> None:
         """Compare the Jupiter quote with prices that don't come from Jupiter (app/quote_check.py). shadow: the
@@ -1204,6 +1236,7 @@ class JupiterExecutor:
 
     async def _send_sender(self, raw: str) -> str | None:
         """One send through Helius Sender; None when it refused (the plain RPC send still goes)."""
+        self._may_send("sender sendTransaction")
         try:
             r = await self.http.post(self.sender_url, timeout=5, json={
                 "jsonrpc": "2.0", "id": 1, "method": "sendTransaction",
@@ -1229,6 +1262,7 @@ class JupiterExecutor:
         if expect is not None and expect.side == "sell" and expect.source != "local" and expect.min_out is None:
             raise SwapError("transaction refused: a sell built by a provider has no expected minimum output (H1)")
         await self._guard(outgoing.message, expect)
+        self._may_send("send a swap")
         raw = signed_b64 or base64.b64encode(bytes(VersionedTransaction(tx.message, [self.kp]))).decode()
         # First send with preflight (a doomed swap fails here, not on-chain). Then re-broadcast the same signed
         # transaction every ~2 s until it confirms or its blockhash expires: under load, nodes drop transactions
@@ -1618,6 +1652,9 @@ class JupiterExecutor:
                     if pay > max_price:
                         raise ChaseError(pay, max_price)
             if not live:
+                if self.s.live_dry_rehearse_jupiter and self.pubkey:
+                    # the live path up to signing: quote check, swap build, H1 binding, tx_guard (raises as live)
+                    await self.rehearse(q, self._expect("buy", mint, int(lamports * 1.02) + 1, "jupiter"))
                 self._dry_n += 1
                 return Fill(f"dry-{self._dry_n}", lamports / LAMPORTS, int(q["outAmount"]), px)
             t0 = time.monotonic()
@@ -1729,7 +1766,9 @@ class JupiterExecutor:
                 self._dry_n += 1
                 sol = pump_tx.sol_for_tokens(curve, tokens_raw) / LAMPORTS - self.s.live_direct_priority_fee_sol
                 return Fill(f"dry-direct-{self._dry_n}", max(sol, 0.0), tokens_raw, px)
-            q = await self.quote(mint, SOL_MINT, tokens_raw)
+            q = await self.quote(mint, SOL_MINT, tokens_raw, bps)
+            if self.s.live_dry_rehearse_jupiter and self.pubkey:
+                await self.rehearse(q, self._expect("sell", mint, tokens_raw, "jupiter", in_amount=tokens_raw))
             self._dry_n += 1
             return Fill(f"dry-{self._dry_n}", int(q["outAmount"]) / LAMPORTS, tokens_raw, px)
         held = await self.token_balance(mint)
