@@ -50,7 +50,7 @@ Every new setting has a safe default, so **no `.env` change is required**. These
 | Change | Risk | Check |
 |---|---|---|
 | `docker-compose.yml`: api, worker and dashboard get `cap_drop: [ALL]` and `no-new-privileges`. | A process that needs a capability fails at start. | CI job `compose-smoke` (intelligence branch) starts api and worker hardened. |
-| **Redis now runs with `--protected-mode yes` and no password.** | **High, deploy-breaking if real.** In Redis 7, protected mode with no password accepts only loopback connections. api and worker reach Redis from other containers, so they would be refused. Sign-in then answers 503 (fail closed), and the shared rate limits break. Whether the official image's entrypoint overrides the flag has not been verified. | CI job `compose-smoke` connects from another container. **Do not deploy until it passes.** If it fails: drop the flag, or add `requirepass`, as a reviewed fix on `main`. |
+| **Redis `--protected-mode yes` with no password (in 7dc3f27).** | **Confirmed deploy blocker.** CI `compose-smoke` (run 47119141245) got `DENIED Redis is running in protected mode` from another container, and the api's Redis call failed. Deploying 7dc3f27 as it is would make sign-in and the money endpoints answer 503 for everyone. | **Fixed on branch `fix/redis-protected-mode`** (protected mode off, as production runs today; Redis still publishes no port), with `compose-smoke` added to main's CI. Verified in CI run 47121460629: protected-mode no, `PONG` from another container, api → Redis `True`, api and worker running with `cap_drop [ALL]` and 0 restarts. **It must be merged into `main` before any deploy.** The deploy target then becomes that merge commit, not 7dc3f27. |
 | `backend/requirements.txt`: cryptography 42–46 → 50, pytest 9. | A new wheel. | The image must be rebuilt (`docker compose build`). |
 | `deploy/nginx/alpha-scanner.conf`: `/api/` limited to 20 r/s (burst 40), WebSocket ≤ 20 per IP, `X-Forwarded-For` overwritten, more auth paths rate-limited, `server_tokens off`. | Several users behind one NAT, polling every 3 s, could hit 20 r/s. | Watch for 429s in the nginx log after the reload. Keep the certbot TLS lines when copying. |
 
@@ -104,7 +104,7 @@ ROLLBACK_PLAN.md applies unchanged. The previous commit is **f681301**.
 
 | # | Step | Touches |
 |---|---|---|
-| 1 | CI `compose-smoke` green, which settles the Redis protected-mode question. A fix on `main` if it fails. | GitHub only |
+| 1 | Open and merge the PR `fix/redis-protected-mode` → `main` (deploy blocker), with CI green including compose-smoke | GitHub `main` |
 | 2 | Owner enrols admin 2FA and a passkey on production. | production UI (the owner) |
 | 3 | Fresh backup + restore test + R2 check on the VPS | VPS (writes a backup) |
 | 4 | Deploy 7dc3f27 with `LIVE_MODE=dry` (build, clean worker stop, up), and the nginx config + reload | production |
