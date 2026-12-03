@@ -16,6 +16,37 @@ The merge still needs the owner's separate approval. M1–M3 and L1–L3 remain 
 - **Tests:** `test_tx_guard_h1.py` (19). Full local suite: 507 passed.
 - **Residual:** a quote API that returns a bad quote together with a matching transaction still passes. Catching that needs an independent price check (follow-up).
 
+### Final pre-merge verification (PR head b662b734, 2026-12-03)
+
+| Criterion | Result |
+|---|---|
+| Jupiter quote binding | PASS: `_send` sets `min_out = otherAmountThreshold`; the guard requires `quoted_out × (1 − slip) ≥ min_out − 0.1 %`. Tests: `test_tx_guard_h1` (4 recorded routes pass; low route refused). |
+| Minimum output enforcement | PASS: Jupiter (above); pump.fun / PumpSwap sells use `second ≥ min_out`; our market only (own curve, canonical pool). |
+| Sell simulation minimum proceeds | PASS: `_simulate_check` refuses `sol_delta + fees < min_out`, and buys below the token minimum. |
+| PumpPortal minimum output | PASS for sells: the minimum comes from our own simulation × (1 − slippage) × 0.9, checked on the exact transaction; a provider sell without a minimum is never sent. Buys are exact-out on the coin's own curve (spend capped by slippage). |
+| Extra program validation | **NOT MET (M2, open).** `LIVE_TX_EXTRA_PROGRAMS` instructions are allowed unchecked. The default is empty, so it is inert unless the operator sets it. |
+| Existing security regression tests | PASS: `test_tx_guard` 33, `test_security*`, `test_security_phase2`, the rest of the suite; full local run 507 passed. |
+| No secrets or unintended files | PASS: 6 files (2 app, 3 tests, the tracker). The only key-like string is the test RPC URL `api-key=K`. |
+| CI on the exact PR head | PASS: runs 47029997863 (pull_request) and 47029991621 (push) on b662b734. PR is MERGEABLE / CLEAN. |
+
+Two gaps found in this verification. Neither was fixed in PR #2; both are fixed on `security/quote-validation`,
+separately:
+
+- **`_send` skipped the binding when a quote had no `otherAmountThreshold`.** Jupiter always sends it, so this
+  was a fail-open edge, not a live path. The new branch now refuses such a quote.
+- **No independent check of the quote itself** (the H1 residual). The new branch adds an independent price check
+  (`docs/security/QUOTE_VALIDATION.md` there).
+
+Open, none critical or high:
+
+- **M1:** the dry-run canary does not exercise the Jupiter guard.
+- **M2:** `LIVE_TX_EXTRA_PROGRAMS` is unchecked.
+- **M3:** only Jupiter `route` is decoded. This fails closed: an availability risk, not a funds risk.
+- **L1:** Redis is shared without ACLs.
+- **L2:** without `REDIS_URL`, the limiter falls back to memory.
+- **L3:** the hard ceilings are loose.
+- **SEC-30:** the independent quote check is not merged yet.
+
 ### Original verdict: NO-GO for merge until finding H1 is fixed
 
 ### H1 — HIGH: the minimum output is not bound to the quote (guard and simulation both accept ~0 output)
