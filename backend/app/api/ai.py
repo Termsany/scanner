@@ -47,7 +47,9 @@ _limiter = _PerClientLimiter()
 async def ai_analyze(body: AIAnalyzeRequest, request: Request, session: Session) -> AIAnalysis:
     """3-bullet risk/reward analysis. Metrics may be supplied inline; otherwise the latest scan is used.
     Without LLM_API_KEY the deterministic `rules-v1` analysis is returned."""
-    client_ip = request.client.host if request.client else "unknown"
+    from app.users import ip_of
+
+    client_ip = ip_of(request)          # behind nginx every peer is the proxy: use the real caller
     if not _limiter.allow(client_ip, get_settings().ai_requests_per_minute):
         raise HTTPException(status_code=429, detail="AI analysis rate limit exceeded; try again in a minute")
 

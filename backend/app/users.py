@@ -9,6 +9,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
+import logging
 import re
 import secrets
 import time
@@ -17,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
 
 from fastapi import Cookie, Depends, HTTPException, Request
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -67,12 +69,20 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-async def new_session(session: AsyncSession, user: User) -> str:
+async def new_session(session: AsyncSession, user: User, mfa: bool = False) -> str:
+    """A new login session. `mfa`: the sign-in used a second factor (two-step code or passkey)."""
     token = secrets.token_urlsafe(32)
-    session.add(UserSession(token_hash=_token_hash(token), user_id=user.id,
+    session.add(UserSession(token_hash=_token_hash(token), user_id=user.id, mfa=bool(mfa),
                             expires_at=_now() + timedelta(days=get_settings().user_session_days)))
     await session.execute(delete(UserSession).where(UserSession.expires_at < _now()))
     return token
+
+
+async def session_row(session: AsyncSession, token: str | None) -> UserSession | None:
+    if not token:
+        return None
+    row = await session.get(UserSession, _token_hash(token))
+    return row if row is not None and _as_utc(row.expires_at) >= _now() else None
 
 
 async def end_session(session: AsyncSession, token: str | None) -> None:
@@ -95,16 +105,70 @@ def clear_cookie(response) -> None:
 
 
 # ---- brute-force limits (per IP and per email) ----------------------------------
+# Counted in Redis when REDIS_URL is set (shared by every process and survives a restart of one of them),
+# in this process's memory otherwise (tests, single-process development). Redis set but down: fail closed.
 WINDOW = 15 * 60
 MAX_FAILS = 8
 _fails: dict[str, deque[float]] = defaultdict(deque)
+_redis_client: list[Any] = []
+log = logging.getLogger("users")
+
+
+def _trusted(host: str | None) -> bool:
+    if not host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return host == "testclient"            # Starlette's TestClient
+    for net in get_settings().trusted_proxies:
+        try:
+            if addr in ipaddress.ip_network(net, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def ip_of(request: Request) -> str:
-    return request.headers.get("x-real-ip") or (request.client.host if request.client else "unknown")
+    """The caller's IP. X-Real-IP (set by nginx) is believed only when the connection comes from a trusted proxy:
+    from anyone else it is a free choice of the caller and would reset every per-IP limit."""
+    peer = request.client.host if request.client else None
+    if _trusted(peer):
+        real = (request.headers.get("x-real-ip") or "").strip()
+        if real:
+            return real[:64]
+    return peer or "unknown"
 
 
-def too_many(*keys: str) -> bool:
+def _redis():
+    url = get_settings().redis_url
+    if not url:
+        return None
+    if not _redis_client:
+        import redis.asyncio as aioredis
+
+        _redis_client.append(aioredis.from_url(url, decode_responses=True, socket_timeout=2,
+                                               socket_connect_timeout=2))
+    return _redis_client[0]
+
+
+def _limiter_down(exc: Exception) -> None:
+    log.error("rate limiter: Redis unreachable (%s)", str(exc)[:120])
+    if get_settings().rate_limit_fail_closed:
+        raise HTTPException(503, "Security check unavailable, try again in a minute") from None
+
+
+async def too_many(*keys: str) -> bool:
+    r = _redis()
+    if r is not None:
+        try:
+            vals = await r.mget(["rl:" + k for k in keys]) if keys else []
+            return any(int(v or 0) >= MAX_FAILS for v in vals)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _limiter_down(exc)
     now = time.monotonic()
     for k in keys:
         q = _fails[k]
@@ -115,12 +179,30 @@ def too_many(*keys: str) -> bool:
     return False
 
 
-def failed(*keys: str) -> None:
+async def failed(*keys: str) -> None:
+    r = _redis()
+    if r is not None:
+        try:
+            async with r.pipeline(transaction=True) as p:
+                for k in keys:
+                    p.incr("rl:" + k)
+                    p.expire("rl:" + k, WINDOW, nx=True)
+                await p.execute()
+            return
+        except Exception as exc:
+            _limiter_down(exc)
     for k in keys:
         _fails[k].append(time.monotonic())
 
 
-def cleared(*keys: str) -> None:
+async def cleared(*keys: str) -> None:
+    r = _redis()
+    if r is not None:
+        try:
+            await r.delete(*["rl:" + k for k in keys])
+            return
+        except Exception as exc:
+            _limiter_down(exc)
     for k in keys:
         _fails.pop(k, None)
 
@@ -182,6 +264,23 @@ def totp_check(secret: str, code: str, last_step: int | None, now: float | None 
     return None
 
 
+async def consume_totp_step(session: AsyncSession, user: User, step: int) -> bool:
+    """Spend a two-step code for good: one conditional UPDATE, committed at once, so two requests racing with the
+    same code can't both pass (the second finds totp_last_step already at that step)."""
+    from sqlalchemy import or_
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    res = await session.execute(
+        update(User).where(User.id == user.id, User.totp_enabled.is_(True),
+                           or_(User.totp_last_step.is_(None), User.totp_last_step < step))
+        .values(totp_last_step=step).execution_options(synchronize_session=False))
+    if res.rowcount != 1:
+        return False
+    await session.commit()
+    set_committed_value(user, "totp_last_step", step)
+    return True
+
+
 def totp_uri(secret: str, email: str) -> str:
     from urllib.parse import quote
 
@@ -208,11 +307,16 @@ async def new_reset_link(session: AsyncSession, user: User, by: str = "user") ->
 async def use_reset_token(session: AsyncSession, token: str) -> User | None:
     from app.models import PasswordReset
 
-    row = await session.get(PasswordReset, _token_hash(token or ""))
-    if row is None or row.used_at is not None or _as_utc(row.expires_at) < _now():
-        return None
-    row.used_at = _now()
-    return await session.get(User, row.user_id)
+    now = _now()
+    result = await session.execute(
+        update(PasswordReset)
+        .where(PasswordReset.token_hash == _token_hash(token or ""),
+               PasswordReset.used_at.is_(None), PasswordReset.expires_at >= now)
+        .values(used_at=now)
+        .returning(PasswordReset.user_id)
+    )
+    user_id = result.scalar_one_or_none()
+    return await session.get(User, user_id) if user_id is not None else None
 
 
 async def send_email(to: str, subject: str, html: str) -> bool:

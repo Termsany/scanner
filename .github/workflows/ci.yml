@@ -1,0 +1,55 @@
+# Tests, build and dependency audits on every push and pull request. Read-only token: CI never writes to the
+# repository, never deploys and holds no secrets (the tests use mocks and throwaway SQLite files).
+name: ci
+
+on:
+  push:
+    branches: [main, development-v2]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m pytest -q tests
+      - name: Dependency audit
+        run: pip install pip-audit && pip-audit -r requirements.txt
+      - name: Static security scan (medium and high)
+        run: pip install bandit && bandit -q -r app -ll
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --no-audit --no-fund
+      - run: npm audit --audit-level=high
+      - run: npm run build
+        env:
+          NEXT_PUBLIC_API_URL: ""

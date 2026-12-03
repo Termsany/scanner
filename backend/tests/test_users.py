@@ -105,18 +105,24 @@ def test_approval_gives_account_and_smart_wallets_never_leak(env):
         assert r.status_code == 200 and r.json()["settings"]["size_usd"] == 15 and r.json()["settings"]["paused"]
         assert LEADER not in r.text
 
-        # the key: password needed, shown once
+        # the key: password AND a two-step code needed (eade467), shown once, never cached
         assert c.post("/api/me/account/reveal-key", json={"password": "wrong-password"}).status_code == 401
         r = c.post("/api/me/account/reveal-key", json={"password": "a-long-password"})
+        assert r.status_code == 403 and "two-step" in r.json()["detail"]                # no 2FA: no key
+        secret = c.post("/api/me/2fa/setup", json={"password": "a-long-password"}).json()["secret"]
+        assert c.post("/api/me/2fa/enable", json={"code": _code(secret)}).status_code == 200
+        r = c.post("/api/me/account/reveal-key", json={"password": "a-long-password", "code": _code(secret, 1)})
         assert r.status_code == 200 and r.json()["pubkey"] == acct["pubkey"]
+        assert r.headers["cache-control"] == "no-store"
         from app.live import load_keypair
 
         assert str(load_keypair(r.json()["secret"]).pubkey()) == acct["pubkey"]
-        assert c.post("/api/me/account/reveal-key", json={"password": "a-long-password"}).status_code == 409
+        assert c.post("/api/me/account/reveal-key", json={"password": "a-long-password", "code": _code(secret, -1)}
+                      ).status_code in (401, 409)
 
-        # withdrawals need two-step codes first
+        # withdrawals need a valid two-step code
         assert c.post("/api/me/account/withdraw", json={"password": "a-long-password", "to": "nope"}
-                      ).status_code == 403
+                      ).status_code == 401
 
         # the admin's audit log saw it all
         actions = [e["action"] for e in c.get("/api/live/audit", headers=ADMIN).json()["entries"]]

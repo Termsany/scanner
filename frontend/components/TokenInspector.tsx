@@ -14,7 +14,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 
 import { ApiError, api } from "@/lib/api";
-import { CHAIN_LABEL, age, explorerUrl, pct, pctClass, price, scoreTone, shortAddr, usd } from "@/lib/format";
+import { CHAIN_LABEL, age, explorerUrl, pct, pctClass, price, safeUrl, scoreTone, shortAddr, usd } from "@/lib/format";
 import type { CategoryScore, ScoreComponent, SecurityReport, TokenDetail, TokenRef } from "@/lib/types";
 
 import { AIAnalystCard } from "./AIAnalystCard";
@@ -98,8 +98,8 @@ export function TokenInspector({ token, refreshKey, onClose }: Props) {
           </div>
           {t && (
             <div className="order-last flex w-full items-center justify-end gap-1.5 sm:order-none sm:w-auto">
-              {t.pair_url && (
-                <a href={t.pair_url} target="_blank" rel="noopener noreferrer" title="Open on DexScreener"
+              {safeUrl(t.pair_url) && (
+                <a href={safeUrl(t.pair_url)!} target="_blank" rel="noopener noreferrer" title="Open on DexScreener"
                    className="grid h-9 place-items-center rounded-lg border border-line px-2 text-[11px] text-muted hover:bg-raised hover:text-ink">
                   <span className="flex items-center gap-1">DEX <ExternalLink className="size-3" /></span>
                 </a>
@@ -235,7 +235,7 @@ export function TokenInspector({ token, refreshKey, onClose }: Props) {
               {/* Links */}
               {t && (
                 <div className="flex flex-wrap gap-2 pb-2">
-                  {t.pair_url && <LinkBtn href={t.pair_url}>DexScreener</LinkBtn>}
+                  {safeUrl(t.pair_url) && <LinkBtn href={safeUrl(t.pair_url)!}>DexScreener</LinkBtn>}
                   <LinkBtn href={explorerUrl(token.chain, token.address)}>{CHAIN_LABEL[token.chain]} explorer</LinkBtn>
                   {token.chain === "solana" && <LinkBtn href={`https://rugcheck.xyz/tokens/${token.address}`}>RugCheck</LinkBtn>}
                 </div>

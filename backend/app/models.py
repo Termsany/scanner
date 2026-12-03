@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     DateTime,
     Enum,
@@ -19,6 +20,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy import text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -670,6 +672,8 @@ class User(Base):
     totp_last_step: Mapped[int | None] = mapped_column(Integer, nullable=True)   # a code works only once
     # Withdrawals wait after a password reset or a 2FA reset/removal (time to notice a takeover)
     withdraw_locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # optional withdrawal address allowlist: on = withdrawals only to the user's saved, active addresses
+    withdraw_allowlist_on: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=False)
     # Telegram: the user's own chat for trade notes and the daily summary (linked with a one-time /start code)
     tg_chat_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     tg_link_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -695,6 +699,8 @@ class UserSession(Base):
     user_id: Mapped[int] = mapped_column(Integer, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # signed in with a second factor (two-step code or passkey); admin pages need it (ADMIN_REQUIRE_2FA)
+    mfa: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=False)
 
 
 class AuditLog(Base):
@@ -791,3 +797,49 @@ class Passkey(Base):
     transports: Mapped[list[Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Withdrawal(Base):
+    """One SOL withdrawal from a trading wallet, written before anything is broadcast.
+
+    status: pending (row written, nothing signed yet) -> sent (signed; signature and last valid block height
+    stored BEFORE the broadcast) -> confirmed | failed; "unknown" = broadcast but not confirmed in time. While a row
+    is pending / sent / unknown no other withdrawal from the same account can start (partial unique index, so it
+    holds across processes); the next request first settles it on-chain: confirmed, failed, or expired (the
+    blockhash is past its last valid height and the signature never landed, so it never can).
+    """
+
+    __tablename__ = "withdrawals"
+    __table_args__ = (
+        Index("uq_withdrawals_inflight", "account", unique=True,
+              postgresql_where=text("status IN ('pending', 'sent', 'unknown')"),
+              sqlite_where=text("status IN ('pending', 'sent', 'unknown')")),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account: Mapped[str] = mapped_column(String(32), index=True)
+    user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    to_address: Mapped[str] = mapped_column(String(64))
+    lamports: Mapped[int] = mapped_column(BigInteger)
+    status: Mapped[str] = mapped_column(String(12), default="pending")
+    signature: Mapped[str | None] = mapped_column(String(100), nullable=True, unique=True)
+    last_valid_height: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class WithdrawAddress(Base):
+    """An address a user may withdraw to (allowlist). Usable from `active_at` (added + the security cooldown);
+    removed entries keep their row (removed_at) for the audit trail. One row per (user, address)."""
+
+    __tablename__ = "withdraw_addresses"
+    __table_args__ = (UniqueConstraint("user_id", "address", name="uq_withdraw_address"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    address: Mapped[str] = mapped_column(String(64))
+    label: Mapped[str] = mapped_column(String(40), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    active_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

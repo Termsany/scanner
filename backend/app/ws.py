@@ -40,6 +40,9 @@ log = logging.getLogger(__name__)
 
 SEND_TIMEOUT = 5.0
 MAX_CLIENTS = 1_000
+MAX_PER_IP = 20               # one address can't take every slot
+MAX_MESSAGE_BYTES = 2_048     # client messages are tiny JSON commands
+MAX_MESSAGES_PER_10S = 30     # more is a flood: the connection is closed
 
 
 @dataclass
@@ -63,6 +66,8 @@ class _Client:
     ws: WebSocket
     filter: ClientFilter
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    ip: str = ""
+    recent: list[float] = field(default_factory=list)
 
 
 class SignalHub:
@@ -100,16 +105,24 @@ class SignalHub:
 
     # ---- connection handling --------------------------------------------
     async def handle(self, ws: WebSocket) -> None:
-        if len(self.clients) >= MAX_CLIENTS:
+        from app.users import ip_of
+
+        ip = ip_of(ws)
+        if len(self.clients) >= MAX_CLIENTS or sum(1 for c in self.clients.values() if c.ip == ip) >= MAX_PER_IP:
             await ws.close(code=1013)  # try again later
             return
         await ws.accept()
-        client = _Client(ws=ws, filter=ClientFilter(min_score=self.settings.live_signal_min_score))
+        client = _Client(ws=ws, filter=ClientFilter(min_score=self.settings.live_signal_min_score), ip=ip)
         self.clients[id(ws)] = client
         try:
             await self._send_hello(client)
             while True:
                 raw = await ws.receive_text()
+                now = asyncio.get_running_loop().time()
+                client.recent = [t for t in client.recent if now - t < 10.0] + [now]
+                if len(raw) > MAX_MESSAGE_BYTES or len(client.recent) > MAX_MESSAGES_PER_10S:
+                    await ws.close(code=1008)          # policy violation
+                    break
                 await self._on_message(client, raw)
         except WebSocketDisconnect:
             pass

@@ -81,6 +81,16 @@ def _utc(dt: datetime | None) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def _https(value: Any, limit: int = 512) -> str | None:
+    """A provider-supplied URL (token image, pair page) kept only when it is a plain https URL: provider data is
+    untrusted and ends up in href / src attributes on the dashboard."""
+    if not isinstance(value, str) or len(value) > limit or not value.startswith("https://"):
+        return None
+    if any(c in value for c in ('"', "'", "<", ">", " ", "\\", "\r", "\n", "\t")):
+        return None
+    return value
+
+
 def _f(value: Any) -> float | None:
     if value is None or value == "":
         return None
@@ -352,10 +362,10 @@ def pair_to_metrics(chain: Chain, token_address: str, pair: dict[str, Any], sour
         address=token_address,
         symbol=str(base.get("symbol") or "")[:64],
         name=str(base.get("name") or "")[:128],
-        image_url=info.get("imageUrl"),
+        image_url=_https(info.get("imageUrl")),
         pair_address=pair.get("pairAddress"),
         dex_id=pair.get("dexId"),
-        pair_url=pair.get("url"),
+        pair_url=_https(pair.get("url")),
         quote_symbol=quote.get("symbol"),
         pair_created_at=datetime.fromtimestamp(created_ms / 1000, tz=timezone.utc) if created_ms else None,
         price_usd=_f(pair.get("priceUsd")),

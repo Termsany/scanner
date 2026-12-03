@@ -54,6 +54,7 @@ async def _setup(sess, trader, tokens):
 
 
 def _tok(addr, **kw):
+    kw.setdefault("is_honeypot", False)            # the security APIs answered (unknown is tested on its own)
     return Token(chain=kw.pop("chain", Chain.ethereum), address=addr, symbol=addr[2:6].upper(), **kw)
 
 
@@ -188,16 +189,73 @@ def test_live_transaction_is_signed_and_sent_through_flashbots():
         async def build(self, q, who):
             return {"routerAddress": "0x" + "11" * 20, "data": "0xabcdef", "transactionValue": "123", "gas": "200000"}
 
+    router = "0x" + "11" * 20
+
     async def go():
-        tr = EthSignalTrader(S(eth_trader_mode="live", eth_private_key=key, eth_rpc_url="https://eth.test"),
+        tr = EthSignalTrader(S(eth_trader_mode="live", eth_private_key=key, eth_rpc_url="https://eth.test",
+                               eth_router_allowlist=[router]),
                              session_factory=lambda: None, chain=FakeRpcChain(), notify=lambda t: asyncio.sleep(0))
-        h = await tr.send_swap({"amountIn": "1"})
+        h = await tr.send_swap({"amountIn": "123"}, value_wei=123)
         return tr, h
 
     tr, h = asyncio.run(go())
     assert h == "0xhash" and sent["url"] == "https://rpc.flashbots.net/fast"
     assert sent["raw"].startswith("0x02")                # an EIP-1559 (type 2) transaction
     assert Account.recover_transaction(sent["raw"]) == tr.address
+
+
+def test_aggregator_answer_is_untrusted_router_and_value_checked():
+    """SEC-07: a spoofed / compromised aggregator answer must not get an arbitrary call or ETH amount signed."""
+    import pytest
+    from eth_account import Account
+
+    from app.eth_trader import EthError
+
+    key = Account.create().key.hex()
+    signed = []
+
+    class Chain(FakeChain):
+        def __init__(self, built):
+            super().__init__()
+            self.built = built
+
+        async def rpc(self, method, params, url=None):
+            signed.append(method)
+            raise AssertionError("nothing may be sent")
+
+        async def build(self, q, who):
+            return self.built
+
+    ok_router = "0x" + "22" * 20
+    cases = [
+        {"routerAddress": "0x" + "66" * 20, "data": "0x1", "transactionValue": "10", "gas": "200000"},   # unknown
+        {"routerAddress": ok_router, "data": "0x1", "transactionValue": str(10 ** 21), "gas": "200000"},  # value
+        {"routerAddress": ok_router, "data": "0x1", "transactionValue": "10", "gas": "90000000"},       # gas
+    ]
+    for built in cases:
+        tr = EthSignalTrader(S(eth_trader_mode="live", eth_private_key=key, eth_rpc_url="https://eth.test",
+                               eth_router_allowlist=[ok_router]),
+                             session_factory=lambda: None, chain=Chain(built), notify=lambda t: asyncio.sleep(0))
+        with pytest.raises(EthError):
+            asyncio.run(tr.send_swap({"amountIn": "10"}, value_wei=10))
+    assert signed == []
+
+
+def test_broken_eth_price_never_sizes_a_buy():
+    """SEC-08: wei = usd / price, so a near-zero quote would size a huge buy."""
+    import pytest
+
+    from app.eth_trader import EthError
+
+    class Chain(EthChain):
+        def __init__(self):
+            self.s = S()
+
+        async def route(self, *a):
+            return {"amountInUsd": "0.00001"}            # 1 ETH quoted at $0.001
+
+    with pytest.raises(EthError):
+        asyncio.run(Chain().eth_usd())
 
 
 def test_live_with_a_bad_key_stays_off_instead_of_crashing():
@@ -231,3 +289,16 @@ def test_kyber_route_and_build_requests():
     q, b = asyncio.run(go())
     assert q == {"amountOut": "5"} and b["routerAddress"] == "0xr"
     assert seen["body"]["slippageTolerance"] == 300 and seen["body"]["sender"] == "0xme"
+
+
+def test_unknown_honeypot_verdict_is_not_safe():
+    """SEC-15: no security data must not read as "not a honeypot" for a real-money buy."""
+    async def body(sess):
+        tr = EthSignalTrader(S(), session_factory=lambda: _Ctx(sess), chain=FakeChain())
+        tok = _tok("0xunknown", is_honeypot=None)
+        sess.add(tok)
+        await sess.commit()
+        return await tr.skip_reason(sess, tok), await tr.skip_reason(sess, _tok("0xknown"))
+
+    why_unknown, _ = _db(body)
+    assert why_unknown and "verdict" in why_unknown

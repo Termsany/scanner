@@ -27,23 +27,67 @@ class AccountError(ValueError):
 
 
 # ---- private keys -------------------------------------------------------------
-def _fernet(s: Settings):
+# Stored secrets (wallet keys, two-step secrets) are Fernet tokens. Key "v1" is LIVE_KEY_ENCRYPTION_KEY and its
+# tokens are stored bare (the format every existing row already has, so a rollback can still read them). Any other
+# key id writes "k:<id>:<token>", so each row says which key opens it and keys can be rotated one by one.
+KEY_PREFIX = "k:"
+LEGACY_KEY_ID = "v1"
+
+
+def encryption_keys(s: Settings) -> dict[str, str]:
+    keys = {k: v for k, v in (s.live_key_encryption_keys or {}).items() if v}
+    if s.live_key_encryption_key:
+        keys[LEGACY_KEY_ID] = s.live_key_encryption_key
+    return keys
+
+
+def _fernet(s: Settings, key_id: str | None = None):
     from cryptography.fernet import Fernet
 
-    if not s.live_key_encryption_key:
-        raise AccountError("LIVE_KEY_ENCRYPTION_KEY is not set on the server")
+    key_id = key_id or s.live_key_encryption_key_id or LEGACY_KEY_ID
+    key = encryption_keys(s).get(key_id)
+    if not key:
+        if key_id == LEGACY_KEY_ID:
+            raise AccountError("LIVE_KEY_ENCRYPTION_KEY is not set on the server")
+        raise AccountError(f"encryption key {key_id!r} is not configured (LIVE_KEY_ENCRYPTION_KEYS)")
     try:
-        return Fernet(s.live_key_encryption_key.encode())
+        return Fernet(key.encode())
     except Exception:
-        raise AccountError("LIVE_KEY_ENCRYPTION_KEY is not a valid Fernet key") from None
+        raise AccountError(f"encryption key {key_id!r} is not a valid Fernet key") from None
 
 
-def encrypt_key(s: Settings, secret: str) -> str:
-    return _fernet(s).encrypt(secret.encode()).decode()
+def key_id_of(token: str) -> str:
+    """Which key a stored secret was written with."""
+    if token.startswith(KEY_PREFIX):
+        parts = token.split(":", 2)
+        if len(parts) == 3 and parts[1]:
+            return parts[1]
+        raise AccountError("malformed encrypted secret")
+    return LEGACY_KEY_ID
+
+
+def encrypt_key(s: Settings, secret: str, key_id: str | None = None) -> str:
+    key_id = key_id or s.live_key_encryption_key_id or LEGACY_KEY_ID
+    token = _fernet(s, key_id).encrypt(secret.encode()).decode()
+    return token if key_id == LEGACY_KEY_ID else f"{KEY_PREFIX}{key_id}:{token}"
 
 
 def decrypt_key(s: Settings, token: str) -> str:
-    return _fernet(s).decrypt(token.encode()).decode()
+    key_id = key_id_of(token)
+    raw = token.split(":", 2)[2] if token.startswith(KEY_PREFIX) else token
+    return _fernet(s, key_id).decrypt(raw.encode()).decode()
+
+
+def reencrypt(s: Settings, token: str, key_id: str | None = None) -> str | None:
+    """`token` under the current (or given) key, checked by decrypting it back; None when it already is."""
+    target = key_id or s.live_key_encryption_key_id or LEGACY_KEY_ID
+    if key_id_of(token) == target:
+        return None
+    secret = decrypt_key(s, token)
+    new = encrypt_key(s, secret, target)
+    if decrypt_key(s, new) != secret:                 # never write something we can't read back
+        raise AccountError("re-encryption check failed")
+    return new
 
 
 def new_wallet() -> tuple[str, str]:
@@ -124,11 +168,19 @@ def clean_leaders(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def check_limits(size: float, max_open: float, max_loss: float, take_capital: float | None,
                  max_hold: int | None) -> None:
+    from app.risk import finite
+
+    # NaN compares False with everything: without this, NaN passed every check below and then disabled the
+    # engine's budget and daily-loss checks (and the admin caps) for good
+    for v in (size, max_open, max_loss) + ((take_capital,) if take_capital is not None else ()) + (
+            (max_hold,) if max_hold is not None else ()):
+        if not finite(v):
+            raise AccountError("limits must be plain numbers")
     if not 0 < size <= 100_000:
         raise AccountError("entry size must be above $0")
-    if max_open < size:
+    if not size <= max_open <= 10_000_000:
         raise AccountError("trading budget (max open) must be at least one entry")
-    if max_loss <= 0:
+    if not 0 < max_loss <= 10_000_000:
         raise AccountError("max daily loss must be above $0")
     if take_capital is not None and not 10 <= take_capital <= 10_000:
         raise AccountError("take-capital target must be between 10% and 10000%")

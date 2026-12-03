@@ -312,7 +312,8 @@ export const api = {
     }),
 
   adminStatus: () => request<{ has_admin: boolean }>("/api/live/admin/status"),
-  adminMe: (password?: string) => request<{ email: string | null; via: string; totp_enabled?: boolean }>("/api/live/admin/me",
+  adminMe: (password?: string) => request<{ email: string | null; via: string; totp_enabled?: boolean;
+    mfa_session?: boolean; mfa_required?: boolean }>("/api/live/admin/me",
     password ? adm(password) : { credentials: "include" }),
   adminSetup: (current_password: string, email: string, password: string) =>
     request<{ ok: boolean; email: string }>("/api/live/admin/setup", {
@@ -355,13 +356,34 @@ export const api = {
       method: "PATCH", credentials: "include", body: JSON.stringify(body),
     }),
 
-  revealKey: (password: string, code: string | null) =>
+  withdrawAddresses: () =>
+    request<{ enabled: boolean; cooldown_hours: number;
+      addresses: { id: number; address: string; label: string; active_at: string; active: boolean }[] }>(
+      "/api/me/withdraw-addresses", { credentials: "include" }),
+
+  addWithdrawAddress: (password: string, code: string, address: string, label: string) =>
+    request<{ id: number }>("/api/me/withdraw-addresses", {
+      method: "POST", credentials: "include", body: JSON.stringify({ password, code, address, label }),
+    }),
+
+  removeWithdrawAddress: (id: number, password: string, code: string) =>
+    request<{ ok: boolean }>(`/api/me/withdraw-addresses/${id}/remove`, {
+      method: "POST", credentials: "include", body: JSON.stringify({ password, code }),
+    }),
+
+  setWithdrawAllowlist: (password: string, code: string, enabled: boolean) =>
+    request<{ enabled: boolean }>("/api/me/withdraw-allowlist", {
+      method: "POST", credentials: "include", body: JSON.stringify({ password, code, enabled }),
+    }),
+
+  revealKey: (password: string, code: string) =>
     request<{ secret: string; pubkey: string }>("/api/me/account/reveal-key", {
       method: "POST", credentials: "include", body: JSON.stringify({ password, code }),
     }),
 
   withdraw: (password: string, to: string, sol: number | null, code: string) =>
-    request<{ ok: boolean; sol: number; signature: string }>("/api/me/account/withdraw", {
+    request<{ ok: boolean; sol: number; signature: string; status?: "confirmed" | "unknown"; message?: string }>(
+      "/api/me/account/withdraw", {
       method: "POST", credentials: "include", body: JSON.stringify({ password, to, sol, all: sol == null, code }),
     }),
 
