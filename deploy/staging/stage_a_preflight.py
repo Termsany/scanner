@@ -29,7 +29,8 @@ SECRET_RE = re.compile(r"(PRIVATE_KEY|MNEMONIC|SEED_PHRASE|ENCRYPTION_KEY)", re.
 # provider keys are allowed but shared with production (same quota): warn so the owner decides
 SHARED_QUOTA = ("JUPITER_API_KEY", "PUMPPORTAL_API_KEY", "BIRDEYE_API_KEY", "ANTHROPIC_API_KEY", "LLM_API_KEY",
                 "GOPLUS_ACCESS_TOKEN", "RUGCHECK_API_KEY")
-PRODUCTION_PORTS = {8000, 3000, 5432, 6379, 80, 443}
+# host ports already bound on the production host (the compose defaults and the ports the inspection found)
+PRODUCTION_PORTS = {8000, 3000, 5432, 6379, 80, 443, 22, 8300, 3300, 3100, 3200, 4430, 8069, 8100, 8180, 34400}
 
 
 def _env(svc: dict) -> dict[str, str]:

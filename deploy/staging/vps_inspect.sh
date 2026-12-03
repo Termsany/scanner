@@ -45,7 +45,7 @@ run docker compose ls
 run docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
 run docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.NetIO}}\t{{.BlockIO}}\t{{.PIDs}}'
 for c in $(docker ps --format '{{.Names}}' 2>/dev/null); do
-  run docker inspect --format '{{.Name}} cpus={{.HostConfig.NanoCpus}} mem={{.HostConfig.Memory}} restart={{.HostConfig.RestartPolicy.Name}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} started={{.State.StartedAt}} restarts={{.RestartCount}} ro={{.HostConfig.ReadonlyRootfs}}' "$c"
+  run docker inspect --format '{{.Name}} cpus={{.HostConfig.NanoCpus}} mem={{.HostConfig.Memory}} restart={{.HostConfig.RestartPolicy.Name}} health={{with index .State "Health"}}{{index . "Status"}}{{else}}none{{end}} started={{.State.StartedAt}} restarts={{.RestartCount}} ro={{.HostConfig.ReadonlyRootfs}}' "$c"
   # error counts only (log lines can carry user data): never the lines themselves
   printf '%s errors/1h: ' "$c"; timeout 20 docker logs --since 1h "$c" 2>&1 | grep -ciE 'error|traceback|exception'
 done
@@ -70,7 +70,7 @@ section "application checkout (no .env contents)"
 run git -C "$APP_DIR" rev-parse HEAD
 run git -C "$APP_DIR" rev-parse --abbrev-ref HEAD
 run git -C "$APP_DIR" log --oneline -5
-run git -C "$APP_DIR" status --short
+run git --no-optional-locks -C "$APP_DIR" status --short   # no index refresh: nothing is written
 run sh -c "ls -la '$APP_DIR' '$APP_DIR/backend' | grep -E '\.env|docker-compose'"
 run sh -c "stat -c '%n %a %U' '$APP_DIR/backend/.env' '$APP_DIR/.env' 2>/dev/null"   # permissions only
 
