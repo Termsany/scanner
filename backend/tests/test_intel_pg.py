@@ -567,6 +567,8 @@ def test_pg_research_role_is_least_privilege():
             for q in ("SELECT count(*) FROM users", "SELECT count(*) FROM withdrawals",
                       "SELECT count(*) FROM user_sessions", "SELECT key_enc FROM trading_accounts",
                       "SELECT * FROM trading_accounts", "INSERT INTO signals (id) VALUES (999999)",
+                      "UPDATE live_positions SET id = id", "DELETE FROM paper_positions", "UPDATE price_orders SET id = id",
+                      "DELETE FROM withdraw_addresses", "UPDATE signals SET id = id",
                       "DROP TABLE intel_signal_events", "CREATE TABLE x_evil (id int)"):
                 try:
                     async with e2.begin() as c:
@@ -589,7 +591,7 @@ def test_pg_research_role_is_least_privilege():
         return denied, allowed, tmo
     denied, allowed, tmo = run_pg(body)
     assert allowed == [], allowed
-    assert len(denied) == 8 and tmo == "15s"
+    assert len(denied) == 13 and tmo == "15s"
 
 
 # ---- Phase 8: Alpha V2 on PostgreSQL 16 / Redis 7 -----------------------------------------------------------------
