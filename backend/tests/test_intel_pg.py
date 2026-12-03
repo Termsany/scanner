@@ -705,6 +705,7 @@ def test_redis_entry_trimmed_while_pending_is_reported_and_a_db_outage_is_not_de
             await bus.add(st, Message("capture", f"k{i}", {"n": i}, epoch="e", seq=i).fields())
         await bus.ensure_group(st, GROUP)
         await bus.read_new(st, GROUP, "dead", 10)            # both delivered to a consumer that died
+        assert await bus.oldest_ms(st) is not None and await bus.oldest_ms(st + ":none") is None
         await bus.r.xtrim(st, maxlen=1, approximate=False)   # the older one is trimmed while pending
         calls = {"n": 0}
 

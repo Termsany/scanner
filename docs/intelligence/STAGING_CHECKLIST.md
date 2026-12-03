@@ -3,6 +3,42 @@
 Nothing here has been done in production. Every research flag is off by default. Run these steps in a staging
 copy (its own database and Redis) before any flag is turned on in production, and record the results.
 
+## Exact commands (Phase 9; nothing has been provisioned)
+
+On the staging host, in a checkout of the reviewed branch (Docker Compose v2.24+):
+
+```sh
+cp .env.staging.example .env.staging                 # set POSTGRES_PASSWORD; keep STAGING_LIVE_MODE=off
+cp backend/.env.example backend/.env.staging         # app settings; leave every key empty
+docker compose -p alpha-staging -f docker-compose.yml -f docker-compose.staging.yml --env-file .env.staging config --quiet
+docker compose -p alpha-staging -f docker-compose.yml -f docker-compose.staging.yml --env-file .env.staging up -d --build
+docker compose -p alpha-staging exec -T postgres psql -U alpha -d alpha -f - < deploy/postgres/intel_role.sql
+docker compose -p alpha-staging logs -f intel-worker   # "resources" line: profile, quota, nice, affinity status
+```
+
+Benchmark on the staging host itself. The benchmarks **drop and recreate their schema**, so they get their own
+scratch database and Redis db 14, never the staging data (the image has no `bench/`; the source is mounted
+read-only into a one-off container with the worker's limits):
+
+```sh
+set -a; . ./.env.staging; set +a
+docker compose -p alpha-staging exec -T postgres createdb -U alpha bench_scratch
+docker compose -p alpha-staging -f docker-compose.yml -f docker-compose.staging.yml --env-file .env.staging \
+  run --rm --no-deps -v "$PWD/backend:/src:ro" -w /src --entrypoint sh intel-worker -c "
+  B=postgresql+asyncpg://alpha:$POSTGRES_PASSWORD@postgres:5432/bench_scratch
+  for i in 1 2 3 4 5; do python -m bench.isolation_bench --db \$B --redis redis://redis:6379/14 \
+    --profiles full,balanced,lean --out /tmp/iso_\$i.json > /dev/null; done
+  python bench/compare_isolation.py /tmp/iso_*.json --enforce
+  python -m bench.storage_bench --db \$B"
+docker compose -p alpha-staging exec -T postgres dropdb -U alpha bench_scratch
+```
+
+Run it once with production-like load stopped and once with the staging scanner running; record both.
+
+Rollback of anything research does: set its flag to `false` in `.env.staging`, then
+`docker compose -p alpha-staging ... up -d intel-worker`. Remove staging entirely:
+`docker compose -p alpha-staging down` (add `-v` only to delete staging's own volumes).
+
 ## 0. Preconditions
 
 - [ ] The branch is reviewed and merged by the owner. This document does not authorise a deploy.
@@ -41,12 +77,16 @@ and a shared CPU on a small VPS.
 - [ ] `INTEL_ALPHA_V2_ENABLED` last.
   - The Alpha V2 tab shows evaluations with the EXPERIMENTAL / SIMULATED labels and no flag warnings.
   - "Reproduce" on a few evaluations reports identical results.
-  - Measure the evaluations per hour and the bytes per row (estimate: about 27 KB). Project 30 days of storage
-    before leaving it on.
+  - Measure the evaluations per hour and the on-disk bytes per evaluation (STORAGE_BUDGET.md has the CI
+    measurement). Project 30 days of storage before leaving it on.
+- [ ] Health gates: `health_gates` in the worker heartbeat is OK or WARN; force a FAIL (e.g. stop PostgreSQL for
+      a minute in staging) and check a `research_throttled` row appears and the scanner keeps running.
 
 ## 4. Security
 
-- [ ] The `/api/research/alpha/*` endpoints return 401 when signed out and 403 for an admin without MFA.
+- [ ] The `/api/research/alpha/*` endpoints return 401 when signed out and 403 for an admin without MFA (needs
+      PR #2's mandatory admin 2FA, which this branch is built on).
+- [ ] `/api/research/alpha/ml-readiness` says NOT_READY; `/api/research/alpha/sample-size` shows the observed ICC.
 - [ ] Bandit and pip-audit are clean in CI. The worker image runs read-only.
 
 ## 5. Sign-off

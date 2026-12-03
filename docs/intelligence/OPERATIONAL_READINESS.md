@@ -35,7 +35,7 @@ UNKNOWN, never OK. Status is in the worker heartbeat (`health_gates`).
 | Scanner cycle p95 (15 min, `scanner_runs`) | 45 s | 90 s | pause research |
 | Scanner error rate (15 min) | 10 % | 30 % | throttle |
 | Research stream depth | 500 | 1,500 | throttle |
-| Oldest pending age | 120 s | 600 s | throttle (UNKNOWN today: not measured yet) |
+| Oldest unprocessed stream entry (age, from the entry id) | 120 s | 600 s | throttle |
 | Research DB latency | 100 ms | 250 ms | throttle |
 | Provider errors (15 min) | 20 | 100 | throttle |
 | Rate-limited calls (15 min) | 5 | 30 | throttle |

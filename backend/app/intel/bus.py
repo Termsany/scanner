@@ -147,6 +147,11 @@ class MemoryBus:
     async def xlen(self, stream: str) -> int:
         return len(self.streams.get(stream, {}))
 
+    async def oldest_ms(self, stream: str) -> int | None:
+        """Time (epoch ms, from the entry id) of the oldest entry not yet acknowledged."""
+        s = self.streams.get(stream)
+        return int(next(iter(s)).split("-")[0]) if s else None
+
     async def ensure_group(self, stream: str, group: str) -> None:
         self.streams.setdefault(stream, OrderedDict())
         self.groups.setdefault((stream, group), {"delivered": set(), "pel": {}})
@@ -263,6 +268,11 @@ class RedisBus:
 
     async def xlen(self, stream: str) -> int:
         return int(await self.r.xlen(stream))
+
+    async def oldest_ms(self, stream: str) -> int | None:
+        """Acknowledged entries are deleted, so the first entry is the oldest unprocessed one."""
+        rows = await self.r.xrange(stream, min="-", max="+", count=1)
+        return int(_b(rows[0][0]).decode().split("-")[0]) if rows else None
 
     async def ensure_group(self, stream: str, group: str) -> None:
         try:
@@ -674,6 +684,13 @@ class Consumer:
 
     async def backlog(self) -> int:
         return await self.bus.xlen(self.stream)
+
+    async def oldest_age_s(self, now_ms: int | None = None) -> float:
+        """Age of the oldest unprocessed entry (0 when the stream is empty)."""
+        t = await self.bus.oldest_ms(self.stream)
+        if t is None:
+            return 0.0
+        return max(0.0, ((now_ms if now_ms is not None else int(time.time() * 1000)) - t) / 1000)
 
 
 def is_transient(e: BaseException) -> bool:

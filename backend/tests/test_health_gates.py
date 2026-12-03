@@ -63,3 +63,24 @@ def test_collect_on_sqlite_and_worker_gate(tmp_path):
         await eng.dispose()
 
     asyncio.run(go())
+
+
+def test_oldest_pending_age_feeds_the_queue_age_gate():
+    from app.config import Settings
+    from app.intel.bus import Consumer, MemoryBus, Message
+
+    async def go():
+        bus = MemoryBus()
+        s = Settings(_env_file=None)
+
+        async def h(m):
+            return None
+        c = Consumer(bus, s, "capture", h, consumer="c1")
+        assert await c.oldest_age_s() == 0.0
+        bus._now_ms = lambda: 1_000_000
+        await bus.add(c.stream, Message("capture", "k1", {"n": 1}, epoch="e", seq=1).fields())
+        assert await c.oldest_age_s(now_ms=1_700_000) == 700.0
+        r = health.evaluate({"queue_oldest_age_s": await c.oldest_age_s(now_ms=1_700_000)})
+        assert r["checks"]["queue_oldest_age_s"]["status"] == "FAIL" and r["research_action"] == "throttle"
+
+    asyncio.run(go())

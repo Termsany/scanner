@@ -68,6 +68,7 @@ class Health:
     throttled: str | None = None
     db_ping_ms: float | None = None
     backlog: dict[str, int] = field(default_factory=dict)
+    oldest_age_s: float | None = None          # oldest unprocessed stream entry (None = not measured)
 
 
 def _rss_mb() -> float | None:
@@ -223,11 +224,14 @@ class ResearchWorker:
 
     async def backlog(self) -> dict[str, int]:
         out = {}
+        ages = []
         for k, c in self.consumers.items():
             try:
                 out[k] = await c.backlog()
+                ages.append(await c.oldest_age_s())
             except Exception:
                 out[k] = -1
+        self.health.oldest_age_s = round(max(ages), 1) if ages and len(ages) == len(out) else None
         return out
 
     async def throttle_reason(self) -> str | None:
@@ -263,9 +267,9 @@ class ResearchWorker:
             self._gates_at = time.monotonic()
             from app.intel import health
 
-            # oldest-entry age and CPU share are not measured yet (UNKNOWN, reported as such); the CPU quota is
-            # enforced by app.intel.resources.CpuBudget itself
-            queue = {"depth": dict(self.health.backlog), "oldest_age_s": None, "quotes": self.quote_snapshot(),
+            # CPU share is not measured (UNKNOWN, reported as such); the quota is enforced by resources.CpuBudget
+            queue = {"depth": dict(self.health.backlog), "oldest_age_s": self.health.oldest_age_s,
+                     "quotes": self.quote_snapshot(),
                      "cpu_share": None}
             try:
                 async with self.sf() as session:
@@ -299,7 +303,7 @@ class ResearchWorker:
         return {
             "consumer": self.consumer, "pid": os.getpid(), "at": time.time(), "started_at": self.health.started_at,
             "paused": self.health.paused, "throttled": self.health.throttled, "db_ping_ms": self.health.db_ping_ms,
-            "backlog": self.health.backlog, "rss_mb": _rss_mb(), "cpu_s": _cpu_s(),
+            "backlog": self.health.backlog, "oldest_age_s": self.health.oldest_age_s, "rss_mb": _rss_mb(), "cpu_s": _cpu_s(),
             "streams": {k: {**c.stats, "consuming": self.wants(k),
                             "checkpoint_seq": c.cp.seq if c.cp else None} for k, c in self.consumers.items()},
             "jobs": {j.name: {"enabled": j.enabled(), "runs": j.runs, "skipped": j.skipped, "failures": j.failures,

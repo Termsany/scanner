@@ -73,15 +73,34 @@ No accuracy claim until then.
 * **Next, in order:**
   1. Run [STAGING_CHECKLIST.md](STAGING_CHECKLIST.md).
   2. Turn on capture, outcomes, then Alpha V2 in production (shadow only), with the owner's approval.
-  3. Collect about 330 independent outcomes per arm for a first development comparison.
+  3. Collect enough independent outcomes per arm for a first development comparison (revised in Phase 9 to
+     ≥ 700 independent tokens per arm; see [VALIDATION_PROTOCOL.md](VALIDATION_PROTOCOL.md)).
   4. Confirm once on the final test split.
   5. Write up the result for review.
 
-## Phase 9 candidates (not started)
+## Phase 9: Operational readiness (implemented, nothing deployed)
 
-* A read-only, budgeted quote client for the research worker (needs a provider and secret design review).
-* Weights fitted on walk-forward development folds with purge and embargo, only after Phase 8 has enough outcomes.
+* Built: research worker resource profiles (CPU budget, nice, validated affinity, memory soft limit) benchmarked
+  per profile; a read-only Jupiter quote client wired into execution feasibility (`av2-prior-2`); separate tick
+  times with `available_at` and leakage tests; queue fixes (DB outage, trimmed pending entries); compact snapshot
+  encoding, batched retention and a PostgreSQL storage benchmark; research-only health gates; a sample-size review
+  with design effect; an ML readiness report (NOT_READY); a staging compose override checked in CI; a read-only
+  review of PR #2.
+  - [OPERATIONAL_READINESS.md](OPERATIONAL_READINESS.md) (activation stages A–H, GO / NO-GO),
+    [RESOURCE_PROFILES.md](RESOURCE_PROFILES.md), [QUEUE_RELIABILITY.md](QUEUE_RELIABILITY.md),
+    [QUOTE_CLIENT.md](QUOTE_CLIENT.md), [TIMESTAMP_INTEGRITY.md](TIMESTAMP_INTEGRITY.md),
+    [STORAGE_BUDGET.md](STORAGE_BUDGET.md), [VALIDATION_PROTOCOL.md](VALIDATION_PROTOCOL.md),
+    [ML_READINESS.md](ML_READINESS.md), [STAGING_CHECKLIST.md](STAGING_CHECKLIST.md).
+* **Not done:** the < 5 % scanner p95 target is not shown on representative hardware (staging must measure it);
+  no staging or production run; worker CPU-share metric; DLQ replay command; bar-level `available_at`.
+* **Next, in order:** merge PR #2 (owner), review and merge this branch (owner), Stages A–H.
+
+## Phase 10 candidates (not started)
+
+* Weights fitted on walk-forward development folds with purge and embargo, only after enough outcomes
+  (ML_READINESS.md).
 * Regime-specific thresholds, only after per-regime results hold on held-out data.
+* Remove the `solders` import chain from the research worker; egress allow-list for the worker container.
 
 ## Later
 
