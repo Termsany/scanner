@@ -25,6 +25,11 @@ class Settings(BaseSettings):
     # --- Persistence -------------------------------------------------------
     database_url: str = f"sqlite+aiosqlite:///{(BACKEND_DIR / 'alpha_scanner.db').as_posix()}"
     redis_url: str | None = None  # e.g. redis://localhost:6379/0 ; None -> in-memory fallback
+    # Redis ACL sign-in (docs/security/REDIS_ACL.md): this process's Redis user and a file holding its password (a
+    # compose secret under /run/secrets). The password is never put in the environment or in REDIS_URL; it is added
+    # to the connection by redis_dsn(). Both unset = REDIS_URL as given (local development, CI).
+    redis_username: str | None = None
+    redis_password_file: str | None = None
 
     # --- Scanner loop ------------------------------------------------------
     scan_interval_seconds: int = 60
@@ -233,6 +238,11 @@ class Settings(BaseSettings):
     live_tx_max_ata_creates: int = 4                # token accounts (ours only) a swap may create
     live_tx_extra_programs: list[str] = Field(default_factory=list)   # more top-level programs to allow
     live_tx_simulate_jupiter: bool = True           # simulate Jupiter swaps and check the balance changes
+    # Dry runs rehearse the Jupiter path (docs/security/JUPITER_DRY_REHEARSAL.md): a dry account with a wallet
+    # address has its quote checked, the swap built by Jupiter, the H1 minimum bound and the transaction validated
+    # exactly as in live mode, then stops: nothing is signed, nothing is sent (sendTransaction is refused outright
+    # outside live mode). A refusal fails the dry trade as it would fail the live one.
+    live_dry_rehearse_jupiter: bool = True
     # Independent quote check (app/quote_check.py, follow-up to H1): a Jupiter quote is compared with prices that do
     # not come from Jupiter (the coin's own curve / pool reserves read over our RPC, DexScreener, GeckoTerminal)
     # before the swap is built. off | shadow (log only, the default until the owner reviews its verdicts) | enforce
@@ -414,6 +424,11 @@ class Settings(BaseSettings):
     # An admin without two-step codes can still sign in and turn them on (account menu); recovery when the phone
     # is lost: `python -m app.admin_tools reset-2fa <email>` from the server shell.
     admin_require_2fa: bool = True
+    # Two-step recovery codes (app.recovery): single-use codes that stand in for the authenticator at sign-in and
+    # for turning two-step codes off when the phone is lost. A new set needs a session signed in with a second
+    # factor no longer ago than this, plus the password and a current authenticator code.
+    recovery_code_count: int = 10
+    recovery_recent_auth_minutes: int = 15
     # Proxies allowed to set X-Real-IP / X-Forwarded-For. Anyone else's header is ignored (spoofed IPs would
     # otherwise dodge the per-IP limits). Loopback and private ranges cover nginx on the host and Docker.
     trusted_proxies: list[str] = Field(default_factory=lambda: [
@@ -667,6 +682,38 @@ class Settings(BaseSettings):
 
     def blocked_mints(self) -> set[str]:
         return {m.strip() for m in (self.live_blocked_mints or "").split(",") if m.strip()}
+
+    def redis_dsn(self) -> str | None:
+        """REDIS_URL with this process's ACL user and the password read from REDIS_PASSWORD_FILE (see redis_dsn)."""
+        return redis_dsn(self.redis_url, self.redis_username, self.redis_password_file)
+
+
+class RedisCredentialsError(RuntimeError):
+    """REDIS_PASSWORD_FILE is configured but cannot be used: never connect to Redis without the credentials."""
+
+
+def redis_dsn(url: str | None, username: str | None, password_file: str | None) -> str | None:
+    """The Redis URL to connect with. With a password file: the ACL user and the file's password are put into the
+    URL's credentials (percent-encoded), whatever REDIS_URL carried. Raises RedisCredentialsError when the file is
+    set but missing, unreadable or empty, so a caller fails closed instead of signing in as nobody."""
+    if not url or not password_file:
+        return url
+    from urllib.parse import quote, urlsplit, urlunsplit
+
+    try:
+        password = Path(password_file).read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RedisCredentialsError(f"Redis password file unreadable ({type(exc).__name__})") from None
+    if not password:
+        raise RedisCredentialsError("Redis password file is empty")
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host:                                   # IPv6 literal
+        host = f"[{host}]"
+    netloc = f"{quote(username or '', safe='')}:{quote(password, safe='')}@{host}"
+    if parts.port:
+        netloc += f":{parts.port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
 @lru_cache

@@ -1290,6 +1290,9 @@ async def admin_reset_2fa(user_id: int, request: Request, session: Session, _: A
     if user is None:
         raise HTTPException(404, "No such user")
     user.totp_enabled, user.totp_secret_enc, user.totp_last_step = False, None, None
+    from app.recovery import delete_codes
+
+    await delete_codes(session, user.id)          # the recovery codes backed up the old authenticator
     lock_withdrawals(user)
     await audit(session, "admin", "2fa_reset", user.email, ip=_ip(request))
     await session.commit()

@@ -73,6 +73,7 @@ export function AdminSignIn({ onDone }: { onDone: () => void }) {
   const [busy, setBusy] = useState(false);
   const [needCode, setNeedCode] = useState(false);
   const [code, setCode] = useState("");
+  const [useRecovery, setUseRecovery] = useState(false);
   const [canPasskey, setCanPasskey] = useState(false);
   useEffect(() => setCanPasskey(passkeysSupported()), []);
 
@@ -112,7 +113,8 @@ export function AdminSignIn({ onDone }: { onDone: () => void }) {
       if (setup) {
         await api.adminSetup(old, email, pw);
       } else {
-        const r = await api.login(email, pw, needCode ? code : undefined);
+        const r = await api.login(email, pw, needCode && !useRecovery ? code : undefined,
+          needCode && useRecovery ? code : undefined);
         if (r.role !== "admin") {
           await api.logout().catch(() => undefined);
           setErr("This is not an admin account.");
@@ -163,10 +165,25 @@ export function AdminSignIn({ onDone }: { onDone: () => void }) {
         )}
         {needCode && (
           <>
-            <p className="flex items-center gap-2 text-sm text-muted"><Smartphone className="size-4 text-mint" /> Enter the 6-digit code from your authenticator app.</p>
-            <input className={`${field} num text-center tracking-[0.4em]`} inputMode="numeric" autoComplete="one-time-code"
-              placeholder="000000" maxLength={6} value={code} autoFocus required
-              onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} />
+            {useRecovery ? (
+              <>
+                <p className="flex items-center gap-2 text-sm text-muted"><KeyRound className="size-4 text-gold" /> Enter one of your recovery codes. Each works once.</p>
+                <input className={`${field} num text-center tracking-[0.15em] uppercase`} autoComplete="off" spellCheck={false}
+                  placeholder="XXXX-XXXX-XXXX-XXXX" maxLength={24} value={code} autoFocus required dir="ltr"
+                  onChange={(e) => setCode(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, ""))} />
+              </>
+            ) : (
+              <>
+                <p className="flex items-center gap-2 text-sm text-muted"><Smartphone className="size-4 text-mint" /> Enter the 6-digit code from your authenticator app.</p>
+                <input className={`${field} num text-center tracking-[0.4em]`} inputMode="numeric" autoComplete="one-time-code"
+                  placeholder="000000" maxLength={6} value={code} autoFocus required
+                  onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} />
+              </>
+            )}
+            <button type="button" className="text-start text-xs text-muted hover:text-ink"
+              onClick={() => { setUseRecovery(!useRecovery); setCode(""); setErr(""); }}>
+              {useRecovery ? "Use the authenticator app instead" : "Lost your phone? Use a recovery code"}
+            </button>
           </>
         )}
         {err && <p className="text-xs text-bear">{err}</p>}
@@ -327,10 +344,12 @@ function Modal({ title, icon, onClose, children }: { title: string; icon: React.
   );
 }
 
-/** Turn two-step codes on (password -> QR -> first code) or off (password + code). */
+/** Turn two-step codes on (password -> QR -> first code) or off (password + code, or a recovery code). */
 function TwoStep({ on, onClose }: { on: boolean; onClose: () => void }) {
   const [pw, setPw] = useState("");
   const [code, setCode] = useState("");
+  const [rc, setRc] = useState("");
+  const [useRecovery, setUseRecovery] = useState(false);
   const [qr, setQr] = useState<{ secret: string; qr: string } | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -355,12 +374,21 @@ function TwoStep({ on, onClose }: { on: boolean; onClose: () => void }) {
       {done ? (
         <p className="text-sm text-mint">{on ? "Two-step codes are off." : "Two-step codes are on. Sign-in now asks for a code (or use a passkey)."}</p>
       ) : on ? (
-        <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); run(async () => { await api.totpDisable(pw, code); setDone(true); }); }}>
-          <p className="text-sm text-muted">They are on. Turning them off makes sign-in password-only.</p>
-          <input type="password" className={field} placeholder="Password" value={pw} onChange={(e) => setPw(e.target.value)} required />
-          {codeInput}
-          <button type="submit" disabled={busy} className={button("danger")}>Turn off</button>
-        </form>
+        <>
+          <RecoveryCodes />
+          <form className="mt-5 flex flex-col gap-3 border-t border-line pt-4" onSubmit={(e) => { e.preventDefault(); run(async () => { await api.totpDisable(pw, code, useRecovery ? rc : undefined); setDone(true); }); }}>
+            <p className="text-sm text-muted">Turning them off makes sign-in password-only and deletes your recovery codes. Lost the phone? Use a recovery code, then turn them on again with the new phone.</p>
+            <input type="password" className={field} placeholder="Password" value={pw} onChange={(e) => setPw(e.target.value)} required />
+            {useRecovery ? (
+              <input className={`${field} num text-center uppercase`} placeholder="Recovery code" value={rc} dir="ltr"
+                autoComplete="off" spellCheck={false} onChange={(e) => setRc(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, ""))} />
+            ) : codeInput}
+            <button type="button" className="text-start text-xs text-muted hover:text-ink" onClick={() => setUseRecovery(!useRecovery)}>
+              {useRecovery ? "Use the authenticator code instead" : "Use a recovery code instead"}
+            </button>
+            <button type="submit" disabled={busy} className={button("danger")}>Turn off</button>
+          </form>
+        </>
       ) : !qr ? (
         <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); run(async () => setQr(await api.totpSetup(pw))); }}>
           <p className="text-sm text-muted">Use an authenticator app (Google Authenticator, Authy, 1Password…). Confirm with your password to start.</p>
@@ -380,6 +408,72 @@ function TwoStep({ on, onClose }: { on: boolean; onClose: () => void }) {
       {msg && <p className={`mt-3 text-xs ${msg.ok ? "text-mint" : "text-bear"}`}>{msg.text}</p>}
       <div className="mt-4 flex justify-end"><button type="button" onClick={onClose} className={button("ghost")}>Close</button></div>
     </Modal>
+  );
+}
+
+/** Recovery codes: how many are left, and a new set (shown once: only hashes are stored on the server). */
+function RecoveryCodes() {
+  const [st, setSt] = useState<{ total: number; remaining: number } | null>(null);
+  const [pw, setPw] = useState("");
+  const [code, setCode] = useState("");
+  const [codes, setCodes] = useState<string[] | null>(null);
+  const [open, setOpen] = useState(false);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const load = () => api.recoveryCodes().then(setSt).catch(() => setSt(null));
+  useEffect(() => {
+    load();
+  }, []);
+  if (codes) {
+    return (
+      <div className="flex flex-col gap-3 rounded-xl border border-gold/50 bg-gold-soft/40 p-3">
+        <p className="text-sm font-semibold text-gold">Save these now: they will not be shown again.</p>
+        <p className="text-xs text-muted">Each code works once, in place of the authenticator code. Every older code has stopped working.</p>
+        <ul className="num grid grid-cols-2 gap-1.5 text-center text-sm" dir="ltr">
+          {codes.map((c) => <li key={c} className="rounded-lg bg-surface px-2 py-1">{c}</li>)}
+        </ul>
+        <div className="flex justify-end gap-2">
+          <button type="button" className={button("secondary")} onClick={() => navigator.clipboard?.writeText(codes.join("\n"))}>Copy</button>
+          <button type="button" className={button("primary")} onClick={() => { setCodes(null); setOpen(false); load(); }}>I saved them</button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center gap-2 text-sm">
+        <KeyRound className="size-4 text-muted" /> Recovery codes
+        <span className={`ms-auto rounded-full px-2 py-0.5 text-[10px] font-semibold ${st && st.remaining > 2 ? "bg-mint-soft text-mint" : "bg-gold-soft text-gold"}`}>
+          {st ? (st.total ? `${st.remaining} of ${st.total} left` : "none yet") : "…"}
+        </span>
+      </div>
+      {!open ? (
+        <button type="button" className={button("secondary")} onClick={() => setOpen(true)}>
+          {st?.total ? "Make a new set" : "Make recovery codes"}
+        </button>
+      ) : (
+        <form className="flex flex-col gap-2" onSubmit={async (e) => {
+          e.preventDefault();
+          setBusy(true);
+          setErr("");
+          try {
+            setCodes((await api.recoveryCodesNew(pw, code)).codes);
+            setPw(""); setCode("");
+          } catch (x) {
+            setErr(x instanceof ApiError ? x.message : "Something went wrong");
+          } finally {
+            setBusy(false);
+          }
+        }}>
+          <p className="text-xs text-muted">Needs a sign-in with your code in the last 15 minutes, your password and a fresh code. Older codes stop working.</p>
+          <input type="password" className={field} placeholder="Password" value={pw} onChange={(e) => setPw(e.target.value)} required />
+          <input className={`${field} num text-center tracking-[0.4em]`} inputMode="numeric" autoComplete="one-time-code"
+            placeholder="000000" maxLength={6} value={code} required onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} />
+          {err && <p className="text-xs text-bear">{err}</p>}
+          <button type="submit" disabled={busy || code.length !== 6} className={button("primary")}>Make codes</button>
+        </form>
+      )}
+    </div>
   );
 }
 

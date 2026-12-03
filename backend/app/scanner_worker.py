@@ -641,7 +641,7 @@ class Scanner:
         self.settings = settings or get_settings()
         self.chains = [Chain(c) for c in self.settings.chains]
         self.http = Http(self.settings)
-        self.cache = Cache(self.settings.redis_url)
+        self.cache = Cache(self.settings.redis_url, settings=self.settings)
         self.dex = DexScreenerClient(self.http)
         self.gecko = GeckoTerminalClient(self.http, self.cache)
         self.goplus = GoPlusClient(self.http, self.settings.goplus_access_token)

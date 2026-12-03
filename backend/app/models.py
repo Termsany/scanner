@@ -799,6 +799,20 @@ class Passkey(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class RecoveryCode(Base):
+    """One single-use two-step recovery code (app.recovery). Only a hash is stored: the code itself is shown once,
+    when the set is made. A new set deletes the old one; turning two-step codes off deletes the set."""
+
+    __tablename__ = "recovery_codes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    code_hash: Mapped[str] = mapped_column(String(64), unique=True)      # SHA-256 of "<user id>:<code>"
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    used_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
 class Withdrawal(Base):
     """One SOL withdrawal from a trading wallet, written before anything is broadcast.
 

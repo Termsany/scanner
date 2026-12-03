@@ -159,27 +159,25 @@ jobs:
           python3 deploy/staging/stage_a_preflight.py staged.yml --stage A
 
   compose-smoke:
-    # The production docker-compose.yml, started for real: its hardening (cap_drop ALL, no-new-privileges, Redis
-    # protected-mode) must not stop api / worker from running or from reaching Redis over the compose network.
-    # No key, no live mode, nothing published beyond the runner.
+    # The production docker-compose.yml, started for real: its hardening (cap_drop ALL, no-new-privileges, the
+    # internal data network, Redis ACL users from compose secrets) must not stop api / worker from running, and every
+    # Redis / network guarantee in docs/security/REDIS_ACL.md is checked by deploy/redis/acl_smoke.sh.
+    # No key, no live mode, nothing published beyond the runner. Throwaway passwords, made on the runner.
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Start postgres, redis and api with the production compose file
+      - name: Redis ACL passwords (compose secrets) for this run only
+        run: |
+          sudo bash deploy/redis/make_secrets.sh
+          sudo ls -l secrets | awk '{print $1, $3, $9}'
+      - name: Start postgres, redis, api and the dashboard with the production compose file
         run: |
           cp backend/.env.example backend/.env
           printf '\nLIVE_MODE=off\nETH_TRADER_MODE=off\n' >> backend/.env
-          docker compose -p smoke up -d --build --wait --wait-timeout 300 postgres redis api
-      - name: Redis answers other containers (as api and worker connect), not only its own loopback
-        run: |
-          echo "protected-mode in effect: $(docker compose -p smoke exec -T redis redis-cli CONFIG GET protected-mode | tail -1)"
-          out=$(docker run --rm --network smoke_default redis:7-alpine redis-cli -h redis ping 2>&1)
-          echo "from another container: $out"
-          [ "$out" = "PONG" ]
-          docker compose -p smoke exec -T api python -c "import asyncio, redis.asyncio as r; print('api -> redis:', asyncio.run(r.from_url('redis://redis:6379/0').ping()))"
+          docker compose -p smoke up -d --build --wait --wait-timeout 600 postgres redis api dashboard
       - name: The worker stays up with cap_drop ALL
         run: |
           docker compose -p smoke up -d worker
@@ -187,8 +185,22 @@ jobs:
           docker compose -p smoke ps
           docker inspect -f '{{.Name}} capdrop={{.HostConfig.CapDrop}} secopt={{.HostConfig.SecurityOpt}} running={{.State.Running}} restarts={{.RestartCount}}' smoke-api-1 smoke-worker-1
           [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' smoke-worker-1)" = "true 0" ]
+      - name: No Redis password in any container's environment or Redis command line
+        run: |
+          for c in smoke-api-1 smoke-worker-1 smoke-redis-1; do
+            for name in redis_api redis_worker redis_health; do
+              pw=$(sudo cat secrets/$name.pw)
+              if docker inspect "$c" | grep -qF "$pw"; then echo "FAIL $name visible in $c's config"; exit 1; fi
+            done
+          done
+          if docker compose -p smoke exec -T redis sh -c 'cat /proc/1/cmdline' | tr '\0' ' ' | grep -qF "$(sudo cat secrets/redis_api.pw)"; then
+            echo "FAIL plaintext password on the redis-server command line"; exit 1
+          fi
+          echo "PASS no plaintext Redis password in container config or the server command line"
+      - name: Redis isolation and ACL checks (deploy/redis/acl_smoke.sh)
+        run: P=smoke bash deploy/redis/acl_smoke.sh
       - name: Logs (tail) and clean up
         if: always()
         run: |
-          docker compose -p smoke logs --tail 60 redis api worker || true
+          docker compose -p smoke logs --tail 60 redis api worker dashboard || true
           docker compose -p smoke down -v || true

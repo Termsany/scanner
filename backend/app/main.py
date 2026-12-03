@@ -45,7 +45,7 @@ log = logging.getLogger("api")
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await init_db()
-    app.state.cache = Cache(settings.redis_url)
+    app.state.cache = Cache(settings.redis_url, settings=settings)
     app.state.http = httpx.AsyncClient(timeout=httpx.Timeout(settings.http_timeout_seconds),
                                        headers={"User-Agent": "alpha-scanner/0.1"})
     app.state.analyst = AIAnalyst(app.state.cache, settings)

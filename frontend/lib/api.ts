@@ -332,9 +332,10 @@ export const api = {
       method: "POST", credentials: "include", body: JSON.stringify({ current_password, email, password }),
     }),
 
-  login: (email: string, password: string, code?: string) =>
-    request<{ ok: boolean; status: string; role?: string | null }>("/api/me/login", {
-      method: "POST", credentials: "include", body: JSON.stringify({ email, password, code: code || null }),
+  login: (email: string, password: string, code?: string, recoveryCode?: string) =>
+    request<{ ok: boolean; status: string; role?: string | null; recovery_codes_left?: number }>("/api/me/login", {
+      method: "POST", credentials: "include",
+      body: JSON.stringify({ email, password, code: code || null, recovery_code: recoveryCode || null }),
     }),
 
   passkeyLoginOptions: () =>
@@ -417,9 +418,19 @@ export const api = {
       method: "POST", credentials: "include", body: JSON.stringify({ code }),
     }),
 
-  totpDisable: (password: string, code: string) =>
+  totpDisable: (password: string, code: string, recoveryCode?: string) =>
     request<{ ok: boolean }>("/api/me/2fa/disable", {
-      method: "POST", credentials: "include", body: JSON.stringify({ password, code }),
+      method: "POST", credentials: "include",
+      body: JSON.stringify({ password, code: recoveryCode ? null : code, recovery_code: recoveryCode || null }),
+    }),
+
+  /** Two-step recovery codes: only the count is ever readable; a new set is shown once by recoveryCodesNew. */
+  recoveryCodes: () =>
+    request<{ totp_enabled: boolean; total: number; remaining: number; created_at: string | null }>(
+      "/api/me/recovery-codes", { credentials: "include", cache: "no-store" }),
+  recoveryCodesNew: (password: string, code: string) =>
+    request<{ codes: string[]; count: number }>("/api/me/recovery-codes", {
+      method: "POST", credentials: "include", cache: "no-store", body: JSON.stringify({ password, code }),
     }),
 
   mySell: (id: number, share: number) =>

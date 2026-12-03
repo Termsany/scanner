@@ -24,7 +24,7 @@ _cache: Cache | None = None
 def cache() -> Cache:
     global _cache
     if _cache is None:
-        _cache = Cache(get_settings().redis_url)
+        _cache = Cache(get_settings().redis_url, settings=get_settings())
     return _cache
 
 

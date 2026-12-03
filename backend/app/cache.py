@@ -18,10 +18,18 @@ log = logging.getLogger(__name__)
 class Cache:
     """JSON key/value cache with TTL + a publish() for live signals."""
 
-    def __init__(self, redis_url: str | None) -> None:
+    def __init__(self, redis_url: str | None, *, settings: Any = None) -> None:
+        """`redis_url` as given, or (with `settings`) settings.redis_dsn(): REDIS_URL with this process's ACL user and
+        password. Unusable credentials fall back to the in-memory cache (logged): a cache, never a security check."""
         self._redis = None
         self._mem: dict[str, tuple[float, str]] = {}
         self._lock = asyncio.Lock()
+        if settings is not None and redis_url:
+            try:
+                redis_url = settings.redis_dsn()
+            except Exception as exc:
+                log.error("Redis credentials unusable (%s): using the in-memory cache", exc)
+                redis_url = None
         if redis_url:
             try:
                 import redis.asyncio as aioredis
