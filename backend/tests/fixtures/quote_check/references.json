@@ -1,0 +1,30 @@
+{
+  "note": "SYNTHETIC answers in the shape of DexScreener /tokens/v1/solana/{mint} and GeckoTerminal /networks/solana/tokens/{mint}/pools. Values are set to match the recorded Jupiter quotes jup_buy_Gma2G6 / jup_sell_Gma2G6 in ../solana_tx/recorded.json (spot ~1.33e-6 SOL per token, SOL at $200). Not recorded from the live APIs.",
+  "mint": "Gma2G6Uc6ciGzbHPeQLuXakeQv7ZDCpb8bHjU1cKpump",
+  "dexscreener": [
+    {"chainId": "solana", "dexId": "pumpswap", "pairAddress": "PAIRsol1",
+     "baseToken": {"address": "Gma2G6Uc6ciGzbHPeQLuXakeQv7ZDCpb8bHjU1cKpump", "symbol": "GMA"},
+     "quoteToken": {"address": "So11111111111111111111111111111111111111112", "symbol": "SOL"},
+     "priceNative": "0.00000133", "priceUsd": "0.000266", "liquidity": {"usd": 16000.0}},
+    {"chainId": "solana", "dexId": "raydium", "pairAddress": "PAIRsolThin",
+     "baseToken": {"address": "Gma2G6Uc6ciGzbHPeQLuXakeQv7ZDCpb8bHjU1cKpump", "symbol": "GMA"},
+     "quoteToken": {"address": "So11111111111111111111111111111111111111112", "symbol": "SOL"},
+     "priceNative": "0.0000099", "priceUsd": "0.00198", "liquidity": {"usd": 40.0}},
+    {"chainId": "solana", "dexId": "meteora", "pairAddress": "PAIRusdc",
+     "baseToken": {"address": "Gma2G6Uc6ciGzbHPeQLuXakeQv7ZDCpb8bHjU1cKpump", "symbol": "GMA"},
+     "quoteToken": {"address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "symbol": "USDC"},
+     "priceNative": "0.5", "priceUsd": "0.5", "liquidity": {"usd": 900000.0}}
+  ],
+  "geckoterminal": {"data": [
+    {"id": "solana_POOLsol1", "type": "pool",
+     "attributes": {"base_token_price_native_currency": "0.00000134", "base_token_price_usd": "0.000268",
+                    "reserve_in_usd": "15800.5"},
+     "relationships": {"base_token": {"data": {"id": "solana_Gma2G6Uc6ciGzbHPeQLuXakeQv7ZDCpb8bHjU1cKpump"}},
+                       "quote_token": {"data": {"id": "solana_So11111111111111111111111111111111111111112"}}}},
+    {"id": "solana_POOLother", "type": "pool",
+     "attributes": {"base_token_price_native_currency": "7", "base_token_price_usd": "7",
+                    "reserve_in_usd": "5000000"},
+     "relationships": {"base_token": {"data": {"id": "solana_Gma2G6Uc6ciGzbHPeQLuXakeQv7ZDCpb8bHjU1cKpump"}},
+                       "quote_token": {"data": {"id": "solana_Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"}}}}
+  ]}
+}

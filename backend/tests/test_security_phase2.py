@@ -76,7 +76,7 @@ def test_r1_malicious_jupiter_route_is_not_signed_or_sent():
     async def go():
         try:
             exp = x._expect("buy", MINT, 1_000, "jupiter")
-            return await x._send({"inAmount": "100"}, exp, sim=(0, 1.0))
+            return await x._send({"inAmount": "100", "otherAmountThreshold": "1"}, exp, sim=(0, 1.0))
         finally:
             await x.close()
 
@@ -128,7 +128,7 @@ def test_r1_simulation_check_refuses_a_buy_that_costs_more_than_asked():
 
     async def go():
         try:
-            return await x._send({"inAmount": "100"}, x._expect("buy", MINT, 1_000, "jupiter"), sim=(0, 1.0))
+            return await x._send({"inAmount": "100", "otherAmountThreshold": "1"}, x._expect("buy", MINT, 1_000, "jupiter"), sim=(0, 1.0))
         finally:
             await x.close()
 
@@ -154,7 +154,7 @@ def test_r1_simulation_unavailable_fails_closed_and_a_good_swap_is_sent():
 
     async def go(sim):
         x._simulate_buy = sim
-        return await x._send({"inAmount": "100"}, x._expect("buy", MINT, 1_000, "jupiter"), sim=(0, 1.0))
+        return await x._send({"inAmount": "100", "otherAmountThreshold": "1"}, x._expect("buy", MINT, 1_000, "jupiter"), sim=(0, 1.0))
 
     async def both():
         try:

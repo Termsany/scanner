@@ -34,6 +34,7 @@ from app.models import Chain, LivePosition, TrackerCursor, WalletTrade
 from app.repository import utc
 
 log = logging.getLogger("live")
+_BACKGROUND: set[asyncio.Task] = set()     # shadow checks in flight (kept referenced until done)
 
 SOL_MINT = "So11111111111111111111111111111111111111112"
 LAMPORTS = 1_000_000_000
@@ -151,6 +152,10 @@ class SwapError(Exception):
 
 class RpcBusy(SwapError):
     """The RPC kept saying 429 / 503 (rate limit) after the quick retries in JupiterExecutor._rpc."""
+
+
+class QuoteRefused(SwapError):
+    """The independent quote check (app/quote_check.py) refused a Jupiter quote: nothing was built or sent."""
 
 
 class Dropped(SwapError):
@@ -967,6 +972,10 @@ class JupiterExecutor:
         `expect`: what we asked for; `sim`: (token balance, SOL balance) before, for the simulation check."""
         from solders.transaction import VersionedTransaction
 
+        if expect is not None and not q.get("otherAmountThreshold"):
+            # H1 follow-up: without the quote's own minimum there is nothing to bind the built route to
+            raise SwapError("transaction refused: the quote has no minimum output (otherAmountThreshold)")
+        await self._quote_check(q, expect)                         # independent prices, before building
         t_build = time.monotonic()
         r = await JUPITER.request(self.http, "POST", f"{self.s.jupiter_api_url}/swap/v1/swap", low=self.mode == "dry", json={
             "quoteResponse": q, "userPublicKey": self.pubkey, "wrapAndUnwrapSol": True,
@@ -992,6 +1001,57 @@ class JupiterExecutor:
         if self.s.live_tx_simulate_jupiter and sim is not None:
             await self._simulate_check(raw, expect, *sim)         # second, independent check
         return await self._send_tx(tx_bytes, last_valid, signed_b64=raw, expect=expect)
+
+    async def _quote_check(self, q: dict[str, Any], expect: Any) -> None:
+        """Compare the Jupiter quote with prices that don't come from Jupiter (app/quote_check.py). shadow: the
+        verdict is logged in the background and never delays or blocks the trade; enforce: a refusal, or a check
+        that cannot run, stops the trade (fail closed)."""
+        from app import quote_check
+
+        mode = str(self.s.live_quote_check or "off").lower()
+        if expect is None or mode == "off":
+            return
+        enforce = mode != "shadow"                       # anything but off / shadow enforces (a typo never relaxes)
+        # an exit that could not be VERIFIED still goes (LIVE_QUOTE_CHECK_EXIT_FAIL_OPEN); one shown too low never
+        exit_open = expect.side == "sell" and bool(getattr(self.s, "live_quote_check_exit_fail_open", True))
+        tag = f"{mode} {expect.side} {expect.mint[:8]}"
+        chk = quote_check.CHECKER
+        if chk is None:
+            if enforce and not exit_open:
+                raise QuoteRefused("quote check refused: the independent price check is not running")
+            if enforce:
+                log.warning("quote check %s: the check is not running; exit sent unverified", tag)
+            return
+
+        async def run() -> tuple[bool, str, str]:
+            try:
+                dec = await self.decimals(expect.mint)
+                ain, aout = int(q["inAmount"]), int(q["outAmount"])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("quote check %s: quote unreadable (%s)", tag, type(exc).__name__)
+                return False, "unreadable", f"quote unreadable ({type(exc).__name__})"
+            if expect.side == "buy":
+                amount_in, out = ain / LAMPORTS, aout / 10 ** dec
+            else:
+                amount_in, out = ain / 10 ** dec, aout / LAMPORTS
+            v = await chk.check(expect.side, expect.mint, amount_in, out)
+            if not v.ok or v.reasons:
+                log.warning("quote check %s: %s [%s] (used %s, missing %s)", tag, v.text(), v.code, v.used,
+                            v.dropped)
+            return v.ok, v.code, v.text()
+
+        if not enforce:
+            t = asyncio.create_task(run())
+            _BACKGROUND.add(t)
+            t.add_done_callback(_BACKGROUND.discard)
+            return
+        ok, code, why = await run()
+        if ok:
+            return
+        if exit_open and (code in quote_check.UNVERIFIED or code == "unreadable"):
+            log.warning("quote check %s: exit sent unverified (%s)", tag, why)
+            return
+        raise QuoteRefused(f"quote check refused: {why}")
 
     def _expect(self, side: str, mint: str, max_in: int, source: str, **kw: Any) -> Any:
         from app.tx_guard import TxExpect
@@ -1715,17 +1775,34 @@ class JupiterExecutor:
                 use_pp = edge * 100 < -self.s.live_best_route_margin_pct
                 log.info("sell %s: PumpPortal %.5f SOL vs Jupiter %.5f SOL after fees -> %s", mint[:8], offer[2],
                          jup_sol, "PumpPortal" if use_pp else "Jupiter")
-        if use_pp:
+        async def send_pp(o: Any) -> tuple[str, bool]:
             try:
-                sig, ok = await self._send_tx(offer[0], signed_b64=offer[1], expect=offer[3])
+                return await self._send_tx(o[0], signed_b64=o[1], expect=o[3])
             except SwapError as exc:
                 # pump.fun / PumpSwap slippage codes (6002-6004): nothing was sold, retry with a fresh price
                 if not isinstance(exc, Dropped) and any(c in str(exc) for c in ("6002", "6003", "6004")):
                     raise SlippageError(f"PumpPortal sell: {exc}") from exc
                 raise
+
+        if use_pp:
+            sig, ok = await send_pp(offer)
         else:
-            sig, ok = await self._send(q, self._expect("sell", mint, amount, "jupiter", in_amount=amount),
-                                       sim=(held, sol0))
+            try:
+                sig, ok = await self._send(q, self._expect("sell", mint, amount, "jupiter", in_amount=amount),
+                                           sim=(held, sol0))
+            except QuoteRefused as exc:
+                # the Jupiter quote looked wrong: exit through PumpPortal instead, whose price comes from simulating
+                # its own transaction on-chain (not from Jupiter), with its own H1 minimum
+                if offer is None and direct_ok:
+                    try:
+                        offer = await self._sell_direct_offer(mint, amount, held, bps, sol0)
+                    except Exception as exc2:  # noqa: BLE001
+                        log.info("sell %s: PumpPortal not available either (%s)", mint[:8], str(exc2)[:120])
+                if offer is None:
+                    raise
+                log.warning("sell %s: %s; selling through PumpPortal instead", mint[:8], exc)
+                use_pp = True
+                sig, ok = await send_pp(offer)
         await asyncio.sleep(1)
         sold, sol1 = held - await self.token_balance(mint), await self.sol_balance()
         if sold <= 0:
@@ -3504,6 +3581,12 @@ class LiveTrader:
             pump_prices.PUMP = pump_prices.PumpPrices(self.s)
             self._pump_task = asyncio.create_task(pump_prices.PUMP.run_forever())
             log.info("PumpPortal prices on (max %d coins at once)", self.s.live_pump_prices_max_coins)
+        if str(self.s.live_quote_check or "off").lower() != "off":
+            from app import quote_check
+
+            quote_check.CHECKER = quote_check.QuoteChecker(self.s, httpx.AsyncClient(
+                timeout=httpx.Timeout(10.0), headers={"User-Agent": "alpha-scanner/0.1"}))
+            log.info("Independent quote check: %s", self.s.live_quote_check)
         if self.s.live_pool_prices and self.s.live_rpc_url:
             from app import pool_prices
 
