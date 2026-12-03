@@ -81,3 +81,73 @@ async def health(session: AsyncSession, settings: Any, now: datetime | None = No
         "storage_rows": await table_counts(session),
         "workers": workers,
     }
+
+
+PIPELINE_DQ = ("transport_gap", "producer_dropped", "capture_dropped", "dead_letter", "research_throttled",
+               "pipeline_alert")
+WORKER_STALE_S = 180.0              # the worker writes its database heartbeat about once a minute
+PUBLISHER_STALE_S = 240.0           # the worker copies the publisher's metrics with that heartbeat
+
+
+async def pipeline(session: AsyncSession, settings: Any, now: datetime | None = None) -> dict[str, Any]:
+    """The research hand-over in production: the scanner publisher's own metrics (stored by the worker as job
+    `publisher:scanner`), the worker heartbeat (`worker:research`: backlog, oldest entry, throttling, per-stream
+    gaps), the last 24 h of gap / drop / throttle / alert rows, and the alerts that hold right now."""
+    now = now or datetime.now(timezone.utc)
+    d1 = now - timedelta(days=1)
+    rows = {r.job: r for r in (await session.execute(select(JobCheckpoint).where(
+        JobCheckpoint.job.in_(("publisher:scanner", "worker:research"))))).scalars()}
+    pub_row, w_row = rows.get("publisher:scanner"), rows.get("worker:research")
+    pub = dict(pub_row.state or {}) if pub_row else None
+    ws = dict(w_row.state or {}) if w_row else None
+    pub_age, w_age = _age(pub_row.heartbeat_at if pub_row else None, now), _age(w_row.heartbeat_at if w_row else None, now)
+
+    counts: dict[str, int] = {k: 0 for k in PIPELINE_DQ}
+    for kind, n in (await session.execute(
+            select(DataQualityEvent.kind, func.sum(DataQualityEvent.count))
+            .where(DataQualityEvent.observed_at >= d1, DataQualityEvent.kind.in_(PIPELINE_DQ))
+            .group_by(DataQualityEvent.kind))).all():
+        counts[kind] = int(n or 0)
+    recent = (await session.execute(
+        select(DataQualityEvent.provider, DataQualityEvent.detail, DataQualityEvent.observed_at)
+        .where(DataQualityEvent.kind == "pipeline_alert", DataQualityEvent.observed_at >= d1)
+        .order_by(DataQualityEvent.observed_at.desc()).limit(50))).all()
+
+    wanted = bool(settings.intel_capture_enabled or settings.intel_discovery_enabled)
+    alerts: list[dict[str, Any]] = []
+    if wanted and (w_age is None or w_age > WORKER_STALE_S):
+        alerts.append({"check": "worker_heartbeat", "severity": "FAIL",
+                       "text": "research worker heartbeat missing" if w_age is None else
+                       f"research worker heartbeat {w_age:.0f} s old"})
+    if wanted and (pub_age is None or pub_age > PUBLISHER_STALE_S):
+        alerts.append({"check": "publisher_metrics", "severity": "FAIL",
+                       "text": "no publisher metrics from the scanner" if pub_age is None else
+                       f"publisher metrics {pub_age:.0f} s old"})
+    gates = (ws or {}).get("health_gates") or {}
+    for k, c in (gates.get("checks") or {}).items():
+        if c.get("status") in ("FAIL", "WARN") and (k.startswith(("publisher_", "queue_", "stream_", "research_"))):
+            alerts.append({"check": k, "severity": c["status"], "value": c.get("value"),
+                           "text": f"{k} {c.get('value')} (warn {c.get('warn')}, fail {c.get('fail')})"})
+    status = "FAIL" if any(a["severity"] == "FAIL" for a in alerts) else \
+        "WARN" if alerts else ("OK" if wanted and pub and ws else "UNKNOWN" if wanted else "OFF")
+
+    streams = {k: {key: v.get(key) for key in ("processed", "gaps", "lost_messages", "producer_dropped",
+                                               "dead_lettered", "consuming", "checkpoint_seq")}
+               for k, v in ((ws or {}).get("streams") or {}).items()}
+    return {
+        "status": status, "research_enabled": wanted,
+        "publisher": None if pub is None else {
+            "heartbeat_age_s": pub_age, "metrics_age_s": pub.get("age_s"), "epoch": pub.get("epoch"),
+            "handover_us": pub.get("handover_us"), "publish_ms": pub.get("publish_ms"), "queue": pub.get("queue"),
+            "drops": pub.get("drops"), "window": pub.get("window"), "counters": pub.get("counters"),
+            "bus_down": pub.get("bus_down")},
+        "worker": None if ws is None else {
+            "heartbeat_age_s": w_age, "consumer": ws.get("consumer"), "paused": ws.get("paused"),
+            "throttled": ws.get("throttled"), "backlog": ws.get("backlog"), "oldest_age_s": ws.get("oldest_age_s"),
+            "db_ping_ms": ws.get("db_ping_ms"), "rss_mb": ws.get("rss_mb"), "gates_status": gates.get("status")},
+        "streams": streams,
+        "last_24h": counts,
+        "alerts": alerts,
+        "alert_log": [{"check": p, "at": t.isoformat() if t else None, "value": (d or {}).get("value"),
+                       "fail": (d or {}).get("fail")} for p, d, t in recent],
+    }

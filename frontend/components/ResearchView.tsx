@@ -10,7 +10,7 @@ import { EarlyDiscoveryResearch } from "@/components/EarlyDiscoveryResearch";
 import { SmartMoneyResearch } from "@/components/SmartMoneyResearch";
 import { Badge, button, Empty, PageHeader, pageMain, Panel, SectionTabs, Segmented, StatTile } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
-import type { BacktestDetail, BacktestRunOut, ResearchBaseline, ResearchGroup, ResearchHealth } from "@/lib/types";
+import type { BacktestDetail, BacktestRunOut, ResearchBaseline, ResearchGroup, ResearchHealth, ResearchPipeline } from "@/lib/types";
 
 type Tab = "baseline" | "backtests" | "smart" | "early" | "alpha" | "health";
 const HORIZONS = ["1h", "6h", "24h", "72h", "7d"] as const;
@@ -195,6 +195,66 @@ function Backtests({ cred }: { cred: string }) {
   );
 }
 
+function n(v: number | null | undefined, unit = "") {
+  return v == null ? "—" : `${v.toLocaleString(undefined, { maximumFractionDigits: 1 })}${unit}`;
+}
+
+/** The research hand-over in production: the scanner publisher's own metrics, the worker, gaps, drops, alerts. */
+function Pipeline({ cred }: { cred: string }) {
+  const [p, setP] = useState<ResearchPipeline | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    const go = () => api.researchPipeline(cred).then((d) => { setP(d); setError(null); })
+      .catch((e) => setError(e instanceof ApiError ? e.message : "Could not load"));
+    go();
+    const id = setInterval(go, 15_000);
+    return () => clearInterval(id);
+  }, [cred]);
+  if (error) return <Empty>{error}</Empty>;
+  if (!p) return <Empty>Loading…</Empty>;
+  const pub = p.publisher, w = p.worker;
+  const tone = p.status === "FAIL" ? "bear" : p.status === "WARN" ? "gold" : p.status === "OK" ? "mint" : "muted";
+  const backlog = w?.backlog ? Object.values(w.backlog).filter((v) => v > 0).reduce((a, b) => a + b, 0) : null;
+  return (
+    <Panel title="Hand-over pipeline (live traffic)" actions={<Badge tone={tone}>{p.status}</Badge>}>
+      {p.alerts.length > 0 && (
+        <ul className="mb-4 flex flex-col gap-1.5">
+          {p.alerts.map((a) => (
+            <li key={a.check} className={`rounded-lg px-3 py-2 text-sm ${a.severity === "FAIL" ? "bg-bear-soft text-bear" : "bg-gold-soft text-gold"}`}>
+              {a.severity}: {a.text}
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <StatTile label="Hand-over p50 / p95 / p99" value={pub?.handover_us?.p99 != null ? n(pub.handover_us.p99, " µs") : "—"}
+          sub={`p50 ${n(pub?.handover_us?.p50, " µs")} · p95 ${n(pub?.handover_us?.p95, " µs")} · n ${pub?.handover_us?.n ?? 0}`} />
+        <StatTile label="Scanner queue" value={pub?.queue ? `${pub.queue.depth} / ${pub.queue.max}` : "—"}
+          sub={`oldest ${n(pub?.queue?.oldest_age_ms, " ms")} · publish p99 ${n(pub?.publish_ms?.p99, " ms")}`} />
+        <StatTile label="Stream backlog" value={n(backlog)} sub={`oldest ${n(w?.oldest_age_s, " s")}`}
+          tone={backlog != null && backlog > 500 ? "text-bear" : undefined} />
+        <StatTile label="Drops (since start)" value={n(pub?.drops?.total)}
+          sub={`overflow ${(pub?.drops?.local_queue_overflow ?? 0) + (pub?.drops?.stream_backlog_overflow ?? 0)} · failures ${pub?.drops?.publish_failures ?? 0} · last min ${share(pub?.window?.drop_share)}`}
+          tone={pub?.drops?.total ? "text-bear" : undefined} />
+        <StatTile label="Sequence gaps 24h" value={n(p.last_24h.transport_gap)}
+          sub={`${p.last_24h.producer_dropped ?? 0} producer drops · ${p.last_24h.dead_letter ?? 0} dead letters`} />
+        <StatTile label="Throttling" value={w?.throttled ? "throttled" : w ? "no" : "—"}
+          sub={`${p.last_24h.research_throttled ?? 0} notes in 24h${w?.throttled ? ` · ${w.throttled}` : ""}`}
+          tone={w?.throttled ? "text-gold" : undefined} />
+        <StatTile label="Worker heartbeat" value={ago(w?.heartbeat_age_s)} sub={`db ${n(w?.db_ping_ms, " ms")} · ${n(w?.rss_mb, " MB")}`} />
+        <StatTile label="Publisher report" value={ago(pub?.heartbeat_age_s)} sub={pub?.bus_down ? "Redis unavailable" : `metrics ${ago(pub?.metrics_age_s)}`} />
+      </div>
+      {p.alert_log.length > 0 && (
+        <table className="data-table mt-4 w-full text-sm"><tbody>
+          {p.alert_log.slice(0, 10).map((a, i) => (
+            <tr key={i}><td className="text-left">{a.check}</td><td className="num">{n(a.value)}</td><td className="num">{a.at ? new Date(a.at).toLocaleString() : "—"}</td></tr>
+          ))}
+        </tbody></table>
+      )}
+    </Panel>
+  );
+}
+
 function Health({ cred }: { cred: string }) {
   const [h, setH] = useState<ResearchHealth | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -210,6 +270,7 @@ function Health({ cred }: { cred: string }) {
   const sum = (o: Record<string, number>) => Object.values(o).reduce((a, b) => a + b, 0);
   return (
     <div className="flex flex-col gap-6">
+      <Pipeline cred={cred} />
       <div className="flex flex-wrap gap-2">
         {Object.entries(h.flags).map(([k, v]) => (
           <Badge key={k} tone={v === true ? "mint" : v === false ? "muted" : "sky"}>{k.replace("intel_", "")}: {String(v)}</Badge>

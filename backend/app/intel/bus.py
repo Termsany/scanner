@@ -378,6 +378,18 @@ def bus_from_settings(settings: Any) -> Any | None:
 
 
 # ---- producer (scanner process) --------------------------------------------------------------------------------
+def percentiles(xs: Any) -> dict[str, Any]:
+    """p50 / p95 / p99 / max of a sample window (nearest rank); None with fewer than 20 samples."""
+    s = sorted(xs)
+    n = len(s)
+    if n < 20:
+        return {"n": n, "p50": None, "p95": None, "p99": None, "max": round(s[-1], 2) if s else None}
+
+    def rank(p: float) -> float:
+        return round(s[min(n - 1, max(0, int(-(-p * n // 1)) - 1))], 2)
+    return {"n": n, "p50": rank(0.50), "p95": rank(0.95), "p99": rank(0.99), "max": round(s[-1], 2)}
+
+
 @dataclass
 class _Out:
     kind: str
@@ -483,6 +495,42 @@ class Publisher:
                 raise
             except Exception:
                 log.exception("research publisher pass failed")
+
+    def metrics(self) -> dict[str, Any]:
+        """Producer-side metrics, measured on real hand-overs (not only in the benchmark): hand-over latency
+        percentiles, local queue depth and oldest item, publish latency, drops by reason, publish failures, overflow,
+        sequence per stream. Cheap (sorts at most 2,000 floats); called every INTEL_PUBLISHER_METRICS_S."""
+        st = dict(self.stats)
+        oldest = self.q[0].queued_at if self.q else None
+        return {
+            "at": self.clock(), "epoch": self.epoch, "counters": st,
+            "queue": {"depth": len(self.q), "max": self.qmax,
+                      "oldest_age_ms": round((time.perf_counter() - oldest) * 1000, 1) if oldest is not None else 0.0},
+            "handover_us": percentiles(self.handover_us),
+            "publish_ms": percentiles(self.publish_ms),
+            "drops": {"local_queue_overflow": st["dropped_local_queue"], "stream_backlog_overflow": st["dropped_backlog"],
+                      "publish_failures": st["dropped_error"], "build_errors": st["build_errors"],
+                      "total": st["dropped_local_queue"] + st["dropped_backlog"] + st["dropped_error"]
+                      + st["build_errors"]},
+            "pending_drops": dict(self.pending_drops), "seq": dict(self.seq),
+            "bus_down": self.clock() < self._down_until,
+        }
+
+    async def report_once(self) -> bool:
+        """Write metrics() to `<prefix>:publisher:metrics` (TTL three intervals: a missing key means the producer
+        is not reporting). Never raises: metrics must not disturb the scanner."""
+        try:
+            ttl = 3 * float(getattr(self.s, "intel_publisher_metrics_s", 15.0))
+            await self.bus.set(f"{self.prefix}:publisher:metrics", json.dumps(self.metrics()).encode(), ttl_s=ttl)
+            return True
+        except Exception:
+            log.debug("publisher metrics not written", exc_info=True)
+            return False
+
+    async def report_forever(self) -> None:
+        while True:
+            await self.report_once()
+            await asyncio.sleep(float(getattr(self.s, "intel_publisher_metrics_s", 15.0)))
 
     def snapshot(self) -> dict[str, Any]:
         hs = sorted(self.handover_us)
