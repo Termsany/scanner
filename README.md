@@ -144,7 +144,7 @@ Alpha Score. Wallets come from two sources:
   ignored, and so are wallets seen in more than 40 tokens. Tune with the `SMART_AUTO_*` settings in `config.py`.
 
 ```powershell
-ssh -i $HOME\.ssh\claude_vps root@148.230.113.18 "cd /opt/alpha-scanner && docker compose exec api python -m app.smart_money list --all"
+ssh -i $HOME\.ssh\claude_vps root@Server "cd /opt/alpha-scanner && docker compose exec api python -m app.smart_money list --all"
 ```
 
 Other commands: `birdeye` (run Birdeye discovery now), `candidates`, `add <chain> <address> [label]`, `remove <chain> <address>` (deletes a manual wallet;

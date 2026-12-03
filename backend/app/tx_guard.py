@@ -19,7 +19,11 @@ right before it is broadcast) it is decoded and every top-level instruction is c
 - Compute Budget: priority fee (price x limit) at most LIVE_TX_MAX_PRIORITY_FEE_SOL;
 - the swap instruction itself: our wallet as the user / authority, our own token accounts for the coin and for
   wrapped SOL, the coin we asked for, the amount we asked for (sell: at most the tokens we asked to sell), a spend
-  limit within our slippage (buy), a non-zero minimum output (sell), and no Jupiter platform fee.
+  limit within our slippage (buy), a non-zero minimum output (sell), and no Jupiter platform fee;
+- the minimum output (H1): Jupiter's on-chain minimum (quoted out x (1 - slippage)) must reach the minimum of the
+  quote we evaluated, and a pump.fun / PumpSwap sell's minimum SOL out must reach TxExpect.min_out when set;
+- the market (H1): a pump.fun trade must use the coin's own bonding curve, and a PumpSwap trade the coin's
+  canonical pool (index 0, created by pump.fun's pool authority), not a pool someone else made for the coin.
 
 Simulation (balance changes) runs after this as a second, independent check; it never replaces it. Anything that
 can't be checked raises TxRejected: the caller does not sign or send (fail closed).
@@ -71,6 +75,10 @@ class TxExpect:
     in_amount: int | None = None
     max_slippage_bps: int = 5_000
     fee_ref_lamports: int | None = None     # the trade's SOL size, for PumpPortal's fee cap
+    # The least output we accept, in raw units of what we receive (buy: tokens, sell: lamports). Jupiter: the
+    # quote's otherAmountThreshold; a PumpPortal sell: from its simulation. A built swap whose on-chain minimum is
+    # below it is refused (audit follow-up H1: a spoofed builder answer could otherwise set the minimum to ~0).
+    min_out: int | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -104,6 +112,21 @@ def _ata(owner: str, mint: str, program: str) -> str:
 
 def _atas(owner: str, mint: str) -> set[str]:
     return {_ata(owner, mint, p) for p in TOKEN_PROGRAMS}
+
+
+def _curve(mint: str) -> str:
+    from app.pump_tx import curve_address
+
+    return curve_address(mint)
+
+
+def canonical_pool(mint: str) -> str:
+    """The PumpSwap pool pump.fun creates when a coin graduates: seeds ["pool", index 0, creator = pump.fun's
+    pool authority for the coin, base mint, WSOL]. Anyone can create other pools for a coin; we never trade in them."""
+    from app.pump_tx import _pk, pda
+
+    auth = pda(PUMP_PROGRAM, b"pool-authority", bytes(_pk(mint)))
+    return pda(PUMPSWAP_PROGRAM, b"pool", struct.pack("<H", 0), bytes(_pk(auth)), bytes(_pk(mint)), bytes(_pk(WSOL)))
 
 
 def _u64(data: bytes, off: int) -> int:
@@ -270,6 +293,10 @@ def _check_jupiter(d: bytes, a: list[str], owner: str, e: TxExpect, coin_atas: s
         raise TxRejected(f"Jupiter route input {in_amount}, asked {e.in_amount or e.max_in}")
     if quoted_out <= 0 or slip > e.max_slippage_bps:
         raise TxRejected(f"Jupiter route slippage {slip} bps / quoted out {quoted_out}")
+    if e.min_out is not None:
+        floor = quoted_out * (10_000 - slip) // 10_000
+        if floor < e.min_out - max(1, e.min_out // 1_000):          # 0.1 % for rounding only
+            raise TxRejected(f"Jupiter route minimum output {floor} is below the quote's minimum {e.min_out}")
     return in_amount if e.side == "buy" else quoted_out
 
 
@@ -282,18 +309,24 @@ def _check_pump(p: str, d: bytes, a: list[str], owner: str, e: TxExpect, coin_at
             raise TxRejected("PumpSwap instruction other than buy / sell")
         if (a[1] != owner or a[3] != e.mint or a[4] != WSOL or a[5] not in coin_atas or a[6] not in wsol_atas):
             raise TxRejected("PumpSwap trade for another wallet, coin or token accounts")
+        if a[0] != canonical_pool(e.mint):
+            raise TxRejected("PumpSwap trade in a pool other than the coin's canonical pool")
         is_buy = disc == ANCHOR_BUY
         first, second = _u64(d, 8), _u64(d, 16)
     elif disc in (PUMP_BUY_V2, PUMP_SELL_V2):
         # pump.fun buy_v2 / sell_v2 (our own builder): base_mint 1, quote_mint 2, user 13, associated_base_user 14
         if len(a) < 16 or a[1] != e.mint or a[2] != WSOL or a[13] != owner or a[14] not in coin_atas:
             raise TxRejected("pump.fun v2 trade for another wallet, coin or token account")
+        if a[10] != _curve(e.mint):
+            raise TxRejected("pump.fun trade on another bonding curve")
         is_buy = disc == PUMP_BUY_V2
         first, second = _u64(d, 8), _u64(d, 16)
     elif disc in (ANCHOR_BUY, ANCHOR_SELL):
         # pump.fun buy / sell: [global, fee_recipient, mint, bonding_curve, assoc_bonding_curve, assoc_user, user, ...]
         if len(a) < 7 or a[2] != e.mint or a[5] not in coin_atas or a[6] != owner:
             raise TxRejected("pump.fun trade for another wallet, coin or token account")
+        if a[3] != _curve(e.mint):
+            raise TxRejected("pump.fun trade on another bonding curve")
         is_buy = disc == ANCHOR_BUY
         first, second = _u64(d, 8), _u64(d, 16)
     else:
@@ -308,5 +341,7 @@ def _check_pump(p: str, d: bytes, a: list[str], owner: str, e: TxExpect, coin_at
             raise TxRejected(f"sells {first} tokens, asked at most {e.max_in}")
         if second <= 0:
             raise TxRejected("sell has no minimum output (no slippage protection)")
+        if e.min_out is not None and second < e.min_out:
+            raise TxRejected(f"sell minimum output {second} lamports is below the {e.min_out} expected")
         return second * 10_000 // max(10_000 - e.max_slippage_bps, 1)
     return second

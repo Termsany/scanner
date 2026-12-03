@@ -30,6 +30,7 @@ owner's OK (see DEPLOYMENT_CHECKLIST.md).
 | bc42977 | — | Separate TOTP / password limits | Verified | test_sec03 | — |
 | eade467 | — | MFA + cooldown for key export | Verified + frontend finished + test fixed | test_users, test_sec03 | — |
 | SEC-22 / R1 | High | Solana aggregator transactions signed without instruction checks | Fixed (phase 2) | test_tx_guard (33), test_security_phase2 r1 | Watch "refused before signing" logs in the dry-run canary |
+| SEC-29 / H1 | High | Swap minimum output not bound to the quote; trades in a market other than the coin's own accepted (final PR #2 review) | Fixed: Jupiter route minimum must reach the quote's `otherAmountThreshold`; pump.fun trades must use the coin's own bonding curve, PumpSwap its canonical pool; provider-built sells need an expected minimum (refused otherwise); simulation checks the minimum for buys and sells | test_tx_guard_h1 (19) | Residual: a malicious quote API returning a bad quote with a matching transaction needs an independent price check (follow-up) |
 | SEC-23 / R2 | Medium | Admin 2FA optional | Fixed (phase 2) | test_admin_login (mandatory 2FA) | Enroll admin 2FA **before** deploying |
 | R3 | Low | Passkey UV requirement | Verified (UV required) | — | Move challenges to Redis before multi-process API |
 | SEC-25 / R4 | Medium | Money as Float | Partly fixed (exact conversions, cents half-up); DB migration designed, not run | test_money, test_bill | Approve the Numeric migration (SECURITY_ARCHITECTURE) |

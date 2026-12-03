@@ -16,7 +16,6 @@ from solders.transaction import VersionedTransaction
 from app.tx_guard import (ANCHOR_BUY, ANCHOR_SELL, COMPUTE_BUDGET, JUP_ROUTE, JUPITER_V6, PUMPSWAP_PROGRAM,
                           TOKEN_PROGRAM, WSOL)
 
-POOL = Pubkey.new_unique()
 
 
 def _pk(s) -> Pubkey:
@@ -58,12 +57,15 @@ def jupiter_tx(owner, in_mint: str, out_mint: str, in_amount: int, out_amount: i
 
 def pumpswap_tx(owner, mint: str, side: str, first: int, second: int) -> bytes:
     """Unsigned PumpSwap buy (first = tokens out, second = max SOL in) or sell (first = tokens in, second = min SOL
-    out) for `owner`, as PumpPortal's trade-local returns it (raw bytes)."""
+    out) for `owner`, as PumpPortal's trade-local returns it (raw bytes), in the coin's canonical pool."""
+    from app.tx_guard import canonical_pool
+
     owner = _pk(owner)
     me = str(owner)
     data = (ANCHOR_BUY if side == "buy" else ANCHOR_SELL) + struct.pack("<QQ", first, second)
     swap = Instruction(_pk(PUMPSWAP_PROGRAM), data, [
-        AccountMeta(POOL, False, True), AccountMeta(owner, True, True), AccountMeta(Pubkey.new_unique(), False, False),
+        AccountMeta(_pk(canonical_pool(mint)), False, True), AccountMeta(owner, True, True),
+        AccountMeta(Pubkey.new_unique(), False, False),
         AccountMeta(_pk(mint), False, False), AccountMeta(_pk(WSOL), False, False),
         AccountMeta(_ata(me, mint), False, True), AccountMeta(_ata(me, WSOL), False, True)])
     return _unsigned(owner, [*_budget(), swap])

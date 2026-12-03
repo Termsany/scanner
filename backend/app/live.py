@@ -984,6 +984,9 @@ class JupiterExecutor:
             txo = VersionedTransaction.from_bytes(tx_bytes)
         except Exception as exc:
             raise SwapError(f"Jupiter sent no transaction: {exc}") from None
+        if expect is not None and expect.min_out is None and q.get("otherAmountThreshold"):
+            # H1: the built route must keep the minimum of the quote we evaluated (not one the builder picks)
+            expect.min_out = int(q["otherAmountThreshold"])
         await self._guard(txo.message, expect)                    # R1: checked before it is signed
         raw = base64.b64encode(bytes(VersionedTransaction(txo.message, [self.kp]))).decode()
         if self.s.live_tx_simulate_jupiter and sim is not None:
@@ -1029,9 +1032,12 @@ class JupiterExecutor:
             raise SwapError(f"simulation error: {str(err)[:200]}")
         sol_delta = lam_after - int(round(sol0 * LAMPORTS))
         fees = int(self.s.live_tx_max_priority_fee_sol * LAMPORTS) + 4 * 2_100_000 + 50_000
+        floor = expect.min_out
         if expect.side == "buy":
             if tok_after - tok0 <= 0:
                 raise SwapError("simulation: the buy brings no tokens")
+            if floor is not None and tok_after - tok0 < floor:
+                raise SwapError(f"simulation: the buy brings {tok_after - tok0} tokens, below the minimum {floor}")
             if -sol_delta > expect.max_in + fees:
                 raise SwapError(f"simulation: the buy costs {-sol_delta} lamports, more than {expect.max_in} + fees")
         else:
@@ -1039,6 +1045,8 @@ class JupiterExecutor:
                 raise SwapError("simulation: sells more tokens than asked")
             if sol_delta <= -fees:
                 raise SwapError("simulation: the sell brings no SOL")
+            if floor is not None and sol_delta + fees < floor:
+                raise SwapError(f"simulation: the sell brings {sol_delta} lamports, below the minimum {floor} - fees")
 
     async def _local_tx(self, mint: str, action: str, amount: int, slip_bps: int) -> tuple[bytes, str] | None:
         """Our own pump.fun curve buy (`amount` lamports) or sell (`amount` raw tokens), signed, with the Sender tip
@@ -1158,6 +1166,8 @@ class JupiterExecutor:
 
         tx = VersionedTransaction.from_bytes(tx_bytes)
         outgoing = VersionedTransaction.from_bytes(base64.b64decode(signed_b64)) if signed_b64 else tx
+        if expect is not None and expect.side == "sell" and expect.source != "local" and expect.min_out is None:
+            raise SwapError("transaction refused: a sell built by a provider has no expected minimum output (H1)")
         await self._guard(outgoing.message, expect)
         raw = signed_b64 or base64.b64encode(bytes(VersionedTransaction(tx.message, [self.kp]))).decode()
         # First send with preflight (a doomed swap fails here, not on-chain). Then re-broadcast the same signed
@@ -1639,6 +1649,14 @@ class JupiterExecutor:
         sol_out = lam_after / LAMPORTS - sol0
         if sol_out <= 0:                              # e.g. paid out as wrapped SOL: let Jupiter do it
             raise DirectUnavailable("simulation brings no SOL")
+        # H1: the transaction's own minimum SOL out must not be far below what it brings now (the slippage we
+        # asked for, then 10 % more for fees and rounding); checked again on the exact transaction before it is sent
+        slip_bps = bps or self.s.live_slippage_bps
+        exp.min_out = int(sol_out * LAMPORTS * (10_000 - slip_bps) / 10_000 * 0.9)
+        try:
+            await self._guard(txo.message, exp)
+        except SwapError as exc:
+            raise DirectUnavailable(str(exc)) from None
         return resp.content, raw, sol_out, exp
 
     async def _sell_once(self, mint: str, tokens_raw: int, bps: int | None = None) -> Fill:
