@@ -157,3 +157,38 @@ jobs:
           # staging-only database / Redis / volumes / ports
           python3 -m pip install --quiet pyyaml
           python3 deploy/staging/stage_a_preflight.py staged.yml --stage A
+
+  compose-smoke:
+    # The production docker-compose.yml, started for real: its hardening (cap_drop ALL, no-new-privileges, Redis
+    # protected-mode) must not stop api / worker from running or from reaching Redis over the compose network.
+    # No key, no live mode, nothing published beyond the runner.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Start postgres, redis and api with the production compose file
+        run: |
+          cp backend/.env.example backend/.env
+          printf '\nLIVE_MODE=off\nETH_TRADER_MODE=off\n' >> backend/.env
+          docker compose -p smoke up -d --build --wait --wait-timeout 300 postgres redis api
+      - name: Redis answers other containers (as api and worker connect), not only its own loopback
+        run: |
+          echo "protected-mode in effect: $(docker compose -p smoke exec -T redis redis-cli CONFIG GET protected-mode | tail -1)"
+          out=$(docker run --rm --network smoke_default redis:7-alpine redis-cli -h redis ping 2>&1)
+          echo "from another container: $out"
+          [ "$out" = "PONG" ]
+          docker compose -p smoke exec -T api python -c "import asyncio, redis.asyncio as r; print('api -> redis:', asyncio.run(r.from_url('redis://redis:6379/0').ping()))"
+      - name: The worker stays up with cap_drop ALL
+        run: |
+          docker compose -p smoke up -d worker
+          sleep 45
+          docker compose -p smoke ps
+          docker inspect -f '{{.Name}} capdrop={{.HostConfig.CapDrop}} secopt={{.HostConfig.SecurityOpt}} running={{.State.Running}} restarts={{.RestartCount}}' smoke-api-1 smoke-worker-1
+          [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' smoke-worker-1)" = "true 0" ]
+      - name: Logs (tail) and clean up
+        if: always()
+        run: |
+          docker compose -p smoke logs --tail 60 redis api worker || true
+          docker compose -p smoke down -v || true

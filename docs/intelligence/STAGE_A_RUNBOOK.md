@@ -16,6 +16,8 @@ no real-money path. It answers one question: what does the system cost on this h
    - **Separate host.** Isolated, but it costs money: buying infrastructure needs its own approval.
    - Stage A alone (research off) on the same VPS is the lowest-risk start. Even so, it runs a second scanner,
      so it uses the shared quotas.
+   - **Decided after the read-only inspection of 2026-12-03:** a separate host. The production host's CPU is
+     contended and its memory is tight. The sizing is in STAGE_A_CHECKLIST.md.
 2. **Provider keys.** Staging may run keyless (the default), or with its own keys. Never with production's
    trading keys. Shared provider keys share production's quota: the preflight warns about it.
 3. **Order.** PR #2 is merged first, then the intelligence branch is synced with `main`, then staging. All of
