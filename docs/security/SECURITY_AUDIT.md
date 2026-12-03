@@ -244,8 +244,9 @@ end (R1-R12) and tracked in `REMEDIATION_TRACKER.md`.
 
 ## SEC-19 Low: container and proxy hardening
 - **Where**: `docker-compose.yml`, `deploy/nginx/alpha-scanner.conf`
-- **Fix**: api, worker and dashboard run with `no-new-privileges` and `cap_drop: ALL`; Redis `protected-mode`,
-  `no-new-privileges`; Postgres and Redis publish no ports (unchanged). nginx: `server_tokens off`, overwrite
+- **Fix**: api, worker and dashboard run with `no-new-privileges` and `cap_drop: ALL`; Redis `no-new-privileges`
+  (`protected-mode yes` was removed again: with no password it refused the api and worker containers, which the
+  CI compose-smoke job showed; Redis is isolated by publishing no port, and a password is a follow-up); Postgres and Redis publish no ports (unchanged). nginx: `server_tokens off`, overwrite
   `X-Forwarded-For` (a client chain is never forwarded), a general `/api/` limit (20 r/s, burst 40), WebSocket
   `limit_conn 20` per IP, and the strict sign-in limit now also covers coupon and passkey sign-in.
 
