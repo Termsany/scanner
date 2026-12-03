@@ -162,12 +162,15 @@ PY
 )
 case "$res" in DENIED*) pass "intel user with a wrong password refused ($res)";; *) fail "wrong intel password: $res";; esac
 sudo sh -c ": > $SECRETS_DIR/redis_intel.pw"
-$DC up -d --no-deps --force-recreate intel-worker >/dev/null 2>&1
-sleep 10
-code=$(docker inspect -f '{{.State.ExitCode}}' "${P}-intel-worker-1")
-if [ "$code" = 78 ] && $DC logs intel-worker 2>&1 | grep -q "refuses to start: Redis password file is empty"; then
+# one foreground run (a restarting service container reports ExitCode 0 between attempts, so it is not read)
+$DC stop intel-worker >/dev/null 2>&1 || true
+set +e
+log=$($DC run --rm --no-deps -T intel-worker 2>&1)
+code=$?
+set -e
+if [ "$code" = 78 ] && echo "$log" | grep -q "refuses to start: Redis password file is empty"; then
   pass "empty intel password file: the research worker refuses to start (exit 78)"
 else
-  $DC logs --tail 20 intel-worker; fail "empty intel password file: exit $code"
+  echo "$log" | tail -20; fail "empty intel password file: exit $code"
 fi
 echo "all Redis isolation / ACL checks passed"
