@@ -352,3 +352,18 @@ def test_quote_evidence_is_stored_with_the_inputs_and_reproduces():
             assert ev["decision"] == row.decision and ev["execution"]["basis"] == "quote"
             assert ev["execution"]["quote_lead_s"] == 10.0
     _run(body)
+
+
+def test_compact_snapshot_encoding_is_exact_and_old_rows_still_restore():
+    from app.intel.alpha.features import Ctx
+
+    t = T0.replace(microsecond=123457)
+    ctx = Ctx(chain="solana", token=TOK, as_of=T0, price_path=[(t, 1.234567890123e-8, "tick"), (T0, 2e-6, "snapshot")],
+              liq_path=[(t, 5000.25)])
+    snap = AE.snapshot_ctx(ctx, {"n": 1})
+    assert snap["enc"] == 2 and snap["src"] == ["tick", "snapshot"]
+    back, cnt = AE.restore_ctx(snap)
+    assert back.price_path == ctx.price_path and back.liq_path == ctx.liq_path and cnt == {"n": 1}
+    old = {"ctx": {**snap["ctx"], "price_path": [[t.isoformat(), 1.234567890123e-8, "tick"]],
+                   "liq_path": [[t.isoformat(), 5000.25]]}, "counts": {}}
+    assert AE.restore_ctx(old)[0].price_path == [(t, 1.234567890123e-8, "tick")]

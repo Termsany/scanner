@@ -100,6 +100,8 @@ jobs:
             python -m bench.isolation_bench --db "$TEST_PG_URL" --redis "redis://localhost:6379/14" --profiles full,balanced,lean --out "$GITHUB_WORKSPACE/iso_$i.json" > /dev/null
           done
           python bench/compare_isolation.py "$GITHUB_WORKSPACE"/iso_*.json
+      - name: Storage measurement on PostgreSQL (synthetic; per-unit bytes incl. TOAST, indexes and WAL)
+        run: python -m bench.storage_bench --db "$TEST_PG_URL" --out "$GITHUB_WORKSPACE/storage.json"
 
   frontend:
     runs-on: ubuntu-latest

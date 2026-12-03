@@ -28,8 +28,7 @@ async def apply_retention(session: AsyncSession, settings: Any, now: datetime | 
     long_ = now - timedelta(days=max(settings.intel_retention_days, settings.intel_retention_signal_days))
     out: dict[str, int] = {}
 
-    r = await session.execute(delete(CandidateObservation).where(CandidateObservation.observed_at < short))
-    out["observations"] = r.rowcount or 0
+    out["observations"] = await batched_delete(session, CandidateObservation, CandidateObservation.observed_at < short)
     r = await session.execute(delete(DataQualityEvent).where(DataQualityEvent.observed_at < short))
     out["quality_events"] = r.rowcount or 0
     r = await session.execute(delete(SignalEvent).where(SignalEvent.signal_time < long_))   # outcomes cascade
@@ -59,11 +58,24 @@ async def alpha_v2_retention(session: AsyncSession, settings: Any, now: datetime
 
     cut = now - timedelta(days=max(3, int(getattr(settings, "intel_alpha_v2_retention_days", 30))))
     long_ = now - timedelta(days=max(settings.intel_retention_days, settings.intel_retention_signal_days))
-    r = await session.execute(delete(Av2Evaluation).where(
-        Av2Evaluation.as_of < cut, Av2Evaluation.signal_id.is_(None), Av2Evaluation.population_event_id.is_(None)))
-    n = r.rowcount or 0
-    r = await session.execute(delete(Av2Evaluation).where(Av2Evaluation.as_of < long_))
-    return {"av2_evaluations": n + (r.rowcount or 0)}
+    n = await batched_delete(session, Av2Evaluation, Av2Evaluation.as_of < cut, Av2Evaluation.signal_id.is_(None),
+                             Av2Evaluation.population_event_id.is_(None))
+    n += await batched_delete(session, Av2Evaluation, Av2Evaluation.as_of < long_)
+    return {"av2_evaluations": n}
+
+
+async def batched_delete(session: AsyncSession, model: Any, *conds: Any, batch: int = 5_000) -> int:
+    """Delete in batches of `batch` rows, committing after each, so a large retention run never holds one long
+    transaction (row locks, a WAL burst, replication lag). Idempotent: a stopped run resumes where it left off."""
+    total = 0
+    while True:
+        ids = select(model.id).where(*conds).limit(batch).scalar_subquery()
+        r = await session.execute(delete(model).where(model.id.in_(ids)))
+        n = r.rowcount or 0
+        total += n
+        await session.commit()
+        if n < batch:
+            return total
 
 
 async def sm_retention(session: AsyncSession, settings: Any, now: datetime) -> dict[str, int]:

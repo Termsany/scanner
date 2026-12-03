@@ -63,10 +63,36 @@ def _plain(v: Any) -> Any:
     return v
 
 
+SNAPSHOT_ENCODING = 2
+
+
+def _us(t: datetime) -> int:
+    """Exact UTC epoch microseconds (no float rounding)."""
+    d = utc(t) - _EPOCH
+    return (d.days * 86400 + d.seconds) * 1_000_000 + d.microseconds
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
 def snapshot_ctx(ctx: Ctx, ctx_counts: dict[str, Any]) -> dict[str, Any]:
-    """The complete point-in-time input of one evaluation, JSON-safe."""
+    """The complete point-in-time input of one evaluation, JSON-safe. Encoding 2 (Phase 9) stores the two paths,
+    about 80 % of the snapshot, compactly and exactly: [epoch microseconds, value, source index] with one source
+    dictionary per snapshot, instead of an ISO string and a source name per point (about half the bytes)."""
     d = asdict(ctx)
-    return _plain({"ctx": d, "counts": ctx_counts})
+    srcs: list[str] = []
+    pp = []
+    for t, p, src in ctx.price_path:
+        if src not in srcs:
+            srcs.append(src)
+        pp.append([_us(t), p, srcs.index(src)])
+    d["price_path"] = pp
+    d["liq_path"] = [[_us(t), v] for t, v in ctx.liq_path]
+    return _plain({"enc": SNAPSHOT_ENCODING, "src": srcs, "ctx": d, "counts": ctx_counts})
+
+
+def _from_us(v: int) -> datetime:
+    return _EPOCH + timedelta(microseconds=int(v))
 
 
 def _dt(v: Any) -> datetime | None:
@@ -79,8 +105,13 @@ def restore_ctx(snap: dict[str, Any]) -> tuple[Ctx, dict[str, Any]]:
     for k in ("as_of", "created_at", "pool_created_at", "first_trade_at", "discovered_at", "first_smart_entry_at",
               "snapshot_at", "security_at", "early_at", "sm_at", "last_tick_at"):
         d[k] = _dt(d.get(k))
-    d["price_path"] = [(_dt(t), float(p), s) for t, p, s in d.get("price_path") or []]
-    d["liq_path"] = [(_dt(t), float(v)) for t, v in d.get("liq_path") or []]
+    if snap.get("enc") == SNAPSHOT_ENCODING:
+        srcs = snap.get("src") or []
+        d["price_path"] = [(_from_us(t), float(p), srcs[i]) for t, p, i in d.get("price_path") or []]
+        d["liq_path"] = [(_from_us(t), float(v)) for t, v in d.get("liq_path") or []]
+    else:                                   # encoding 1 (Phase 8 rows): ISO strings
+        d["price_path"] = [(_dt(t), float(p), s) for t, p, s in d.get("price_path") or []]
+        d["liq_path"] = [(_dt(t), float(v)) for t, v in d.get("liq_path") or []]
     d["gaps"] = [(_dt(a), _dt(b)) for a, b in d.get("gaps") or []]
     pr = d.get("prior")
     if pr:
