@@ -56,7 +56,7 @@ written atomically and never through a symlink. The test is
 ### Not covered
 
 * Nothing ran on production data, so there is no statistical result: [SCORING_VALIDATION.md](SCORING_VALIDATION.md).
-* The isolation numbers are synthetic, from a 2-vCPU shared runner. Staging must measure the VPS.
+* The isolation numbers are synthetic, from a shared 4-vCPU runner (corrected in Phase 9; first written as 2 vCPU). Staging must measure the VPS.
 * There is no browser test of the Alpha V2 tab; only the build and type-check.
 
 ## Phase 5 & 6 (Early Discovery + Anti-Manipulation): 2026-12-02
@@ -151,7 +151,7 @@ Smart Money engine end to end on PostgreSQL; shared Redis budget across two clie
 ### Synthetic benchmark (`backend/bench/intel_bench.py`) — NOT production numbers
 
 Workload: 60 synthetic cycles of 300 candidates (pool of 1,500 recurring tokens), 200 with market data, 120
-scored; 30 synthetic wallets × 30 round trips. GitHub runner (2 vCPU) with PostgreSQL 16 in a container; local
+scored; 30 synthetic wallets × 30 round trips. GitHub runner (4 vCPU, measured in Phase 9; first written as 2 vCPU) with PostgreSQL 16 in a container; local
 Windows laptop with SQLite.
 
 | Measure | PostgreSQL (CI) | SQLite (local) |

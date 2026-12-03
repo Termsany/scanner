@@ -28,7 +28,7 @@
 The early-discovery engine (Phase 5/6) follows the same rules. It uses the research pool, holds a lease, runs
 bounded passes and short transactions, and keeps a bounded tap queue.
 
-## Results: PostgreSQL 16, GitHub runner (2 vCPU), synthetic, median of 3 runs
+## Results: PostgreSQL 16, GitHub ubuntu-latest runner (4 vCPU AMD EPYC, 16 GB, measured in Phase 9; earlier text said 2 vCPU without measuring), synthetic, median of 3 runs
 
 Measured in CI run 46931603684 (`bench/intel_bench.py --only contention`, compared with `bench/compare.py`). The
 "before" column is commit 3e2105d, checked out and run on the same runner in the same job.
@@ -85,7 +85,7 @@ Other measurements:
   asyncio loop. Moving CPU to a worker process (lag p99 108 → 13 ms) cut the loop stall. What remains is I/O on
   the same loop and the same database: a research write and a scanner read still queue behind each other inside
   PostgreSQL and asyncpg.
-* **A 2-vCPU runner.** The worker process, PostgreSQL and the benchmark share two cores. Production hardware
+* **A shared 4-vCPU runner** (corrected in Phase 9; it was described as 2 vCPU). The worker process, PostgreSQL and the benchmark share four cores with other runner work. Production hardware
   differs, so staging must measure it.
 * **SQLite** (local development) has a single writer. Contention there is structural; it is not a production
   concern.
@@ -121,7 +121,7 @@ puts a message on a bounded local queue.
 CI prints a FAIL rather than failing the job, because the runner is shared and noisy. `--enforce` exits 1 on any
 FAIL (for staging).
 
-### Results: CI run 46996397105 (commit 5043b52), PostgreSQL 16 + Redis 7, 2-vCPU runner, synthetic, median of 3
+### Results: CI run 46996397105 (commit 5043b52), PostgreSQL 16 + Redis 7, GitHub ubuntu-latest runner (this run did not record its hardware; the same runner class measured 4 vCPU / 16 GB in Phase 9. First written as "2 vCPU" without measuring), synthetic, median of 3
 
 | Metric | In-process (before Phase 7) | Isolated worker (Phase 7) |
 |---|---|---|
@@ -157,9 +157,9 @@ The restart drain takes about 62 s because a dead consumer's pending messages ar
 
 * **Not the event loop.** The scanner process no longer runs research. Lag p99 is 4 ms and query p95 is 1.28×
   idle.
-* **Shared CPU on a 2-vCPU runner.** The worker used 4.0 s of CPU in a 5.4 s pass, about 0.75 of a core.
+* **Shared CPU on a 4-vCPU runner** (corrected from "2-vCPU"). The worker used 4.0 s of CPU in a 5.4 s pass, about 0.75 of a core.
   PostgreSQL served 3.4 M tuple fetches and 11.8 k inserts in the same window, and the benchmark's scanner needs
-  its own CPU. Three busy processes on two cores stretch a cycle of 8 reads, 1 write and about 3 ms of CPU. The
+  its own CPU. Three busy processes on a shared runner stretch a cycle of 8 reads, 1 write and about 3 ms of CPU. The
   median rises 23 % and the tail more.
 * **Shared PostgreSQL.** Research reads and writes use the same buffers and WAL as the scanner. Block reads stayed
   low (43): this is CPU and lock time in PostgreSQL, not disk.

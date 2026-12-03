@@ -121,3 +121,35 @@ jobs:
       - run: npm run build
         env:
           NEXT_PUBLIC_API_URL: ""
+
+  staging-config:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Staging compose file resolves (no containers are started)
+        run: |
+          docker compose version
+          cp backend/.env.example backend/.env
+          cp backend/.env.example backend/.env.staging
+          docker compose -p alpha-staging -f docker-compose.yml -f docker-compose.staging.yml \
+            --env-file .env.staging.example config > staged.yml
+          # staging must never carry a live mode or a key, and the research worker gets the bounded profile
+          python3 - <<'PY'
+          import yaml
+          c = yaml.safe_load(open("staged.yml"))
+          s = c["services"]
+          for name in ("api", "worker"):
+              env = s[name]["environment"]
+              assert env["LIVE_MODE"] in ("off", "dry"), env["LIVE_MODE"]
+              assert env["ETH_TRADER_MODE"] == "off"
+              assert not env.get("LIVE_PRIVATE_KEY") and not env.get("ETH_PRIVATE_KEY")
+          iw = s["intel-worker"]
+          assert iw["environment"]["INTEL_WORKER_PROFILE"] == "balanced"
+          assert float(iw["cpus"]) == 0.5, iw["cpus"]
+          assert all(p["host_ip"] == "127.0.0.1" for n in ("api", "dashboard") for p in s[n]["ports"])
+          assert c["name"] == "alpha-staging"
+          print("staging config OK")
+          PY
