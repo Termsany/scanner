@@ -1,5 +1,56 @@
 # Test report (Intelligence V2)
 
+## Phase 9 (operational readiness): 2026-12-03
+
+| Run | Where | Result |
+|---|---|---|
+| Full backend suite | GitHub Actions, run 47008845811 (6aa43f5) | **823 passed, 21 skipped**, 0 failed |
+| PostgreSQL 16 + Redis 7 (`tests/test_intel_pg.py`) | same run | **21 passed**, 0 skipped (incl. the real-Redis trim / outage test and the 13-path DB role denial) |
+| Staging compose override (`staging-config` job) | same run | resolves; no live mode, no key, `balanced` profile, `cpus: 0.5`, loopback ports |
+| Bandit (medium and high), pip-audit | same run | clean |
+| Frontend build | same run | passed |
+| Isolation benchmark, 5 runs × 3 profiles | runs 47006919800 and 47008845811 | scanner p95 target **FAIL** for every profile; all other targets PASS (RESOURCE_PROFILES.md) |
+| Storage benchmark on PostgreSQL | runs 47008845811, 47010975809 | measured (STORAGE_BUDGET.md); exposed the retention defect below (0 → 41 of 48 deleted after the fix) |
+| Final CI run (code) | run 47010975809 (72dbacd) | all 4 jobs green: backend **824 passed, 21 skipped**; PostgreSQL + Redis **21 passed**; staging-config, bandit, pip-audit, frontend pass |
+| Full backend suite, local | Windows, SQLite, Python 3.12 | **823 passed, 21 skipped** (before the last retention test was added) |
+
+New test files: `test_health_gates.py` (4), `test_readiness.py` (3), `test_timestamp_integrity.py` (4),
+`test_resources.py` (7), `test_quote_client.py` (15), `test_queue_reliability.py` (9),
+`test_research_security.py` (4), `test_storage_budget.py` (1); additions in `test_alpha_v2_engine.py`,
+`test_intel_pg.py`, `test_intel_api.py`.
+
+### Isolation benchmark, two independent 5-run CI jobs (median [min–max])
+
+| Profile | Run 47006919800 | Run 47008845811 | Scanner p95 with research (ms) | p99 (ms) |
+|---|---|---|---|---|
+| in-process | 189.2 % | 179.5 % | 20.8 | 25.8 |
+| `full` | 25.3 % [20.4–53.2] | 37.3 % [−0.6–41.9] | 10.5 / 9.2 | 19.8 / 20.7 |
+| `balanced` | 44.6 % [13.5–47.5] | 28.6 % [25.5–33.3] | 10.4 / 9.1 | 13.0 / 11.1 |
+| `lean` | 40.2 % [15.3–43.3] | 28.9 % [2.3–32.9] | 10.2 / 9.1 | 12.0 / 10.9 |
+
+A third job (run 47010975809) was much noisier: full 2.6 % [−75.4–124.6], balanced 6.6 % [−35.0–741.3], lean
+11.7 % [−29.0–82.9], with p99 up to 245 ms for every profile, which points at the shared runner itself. Its medians
+are not evidence of a pass.
+
+Target < 5 %: FAIL for all. The ranking of profiles swaps between the two jobs: on this runner the percentage is
+noise around ~25–45 %; the p99 and event-loop lag improvements from `balanced` / `lean` repeat in both.
+
+### Defects found and fixed in Phase 9 (all with tests)
+
+| Defect | Fix |
+|---|---|
+| Ticks were used at `ts <= as_of` even when they arrived later (look-ahead) | `available_at` per tick; loader filters on it; legacy rows excluded and counted |
+| A database outage dead-lettered good research messages after 5 retries | transient failures do not count, persist across restarts, back off |
+| Stream entries trimmed while pending vanished without a trace | counted as lost and recorded as a `transport_gap` |
+| Import cycle `early.models` ↔ `alpha.models` (`Price`) | `Price` moved to `app.intel.models` |
+| Alpha V2 retention kept every linked evaluation for a year (~12 rows per sampled token-hour): storage unbounded by its setting | keep the first evaluation per population event plus episode / transition anchors; comparison counts one row per event |
+| Storage benchmark: asyncpg cannot bind `pg_lsn` | bind as text |
+| Docs called the CI runner "2 vCPU" without measuring | measured 4 vCPU / 16 GB; corrected |
+
+**Local note.** One local full-suite run had a timing failure in
+`test_graceful_shutdown_finishes_and_leaves_unprocessed_messages_pending` (heartbeat key TTL 150 ms expired under
+load); the test's heartbeat interval was relaxed. It passes alone and in CI.
+
 ## Phase 7 & 8 (research worker, Alpha Scoring V2): 2026-12-03
 
 | Run | Where | Result |

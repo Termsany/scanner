@@ -62,6 +62,12 @@ Restart recovery (tested once per run, on the first isolated run): exactly once,
 Earlier run 47003962684 (3 runs per profile) gave `lean` a median of −6.5 % [−47.2–15.3]; with 5 runs it is
 40.2 %. A 3-run median on a shared runner is not a result, which is why CI now runs 5.
 
+**Repeat runs (5 runs each, same workload):** run 47008845811 — full 37.3 % [−0.6–41.9], balanced 28.6 %
+[25.5–33.3], lean 28.9 % [2.3–32.9], p95 with research 9.1–9.2 ms for all, p99 20.7 / 11.1 / 10.9 ms. Run
+47010975809 was disturbed by the runner (p99 up to 245 ms for every profile; medians 2.6 / 6.6 / 11.7 % with ranges
+from −75 % to +741 %) and is not evidence either way. The profile ranking changes between jobs; the p99 and loop
+lag improvement of `balanced` / `lean` repeats.
+
 ### What the numbers say (bottleneck)
 
 1. **The degradation percentage is dominated by noise in the idle baseline.** The scanner's p95 *with* research
