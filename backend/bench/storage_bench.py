@@ -151,7 +151,11 @@ async def main() -> None:
         st = Settings(_env_file=None)
         r = await alpha_v2_retention(s, st, T0 + timedelta(days=60))
         await s.commit()
-    out["retention"] = {"alpha_v2_deleted_after_60d": r, "evaluations_left": await n_eval()}
+    left = await n_eval()
+    out["retention"] = {"alpha_v2_deleted_after_60d": r, "evaluations_left": left,
+                        "kept_share": round(left / out["alpha_v2"]["units"], 4) if out["alpha_v2"]["units"] else None,
+                        "note": "kept = the first evaluation of each population event + those an episode or a "
+                                "transition names; synthetic sample rate 1.0 (production default 0.25)"}
 
     # ---- backup overhead: compressed dump vs database size (only if pg_dump is installed)
     out["backup"] = None
@@ -178,10 +182,15 @@ async def main() -> None:
         "ticks_raw": (out["ticks"]["bytes_per_unit"], a.ticks_per_day, max(1, int(st.intel_tick_retention_hours) // 24)),
     }
     proj = {}
+    kept = out["retention"]["kept_share"] or 0.0
+    long_keep = max(int(st.intel_retention_days), int(st.intel_retention_signal_days))
     for days in (7, 30, 90, 365):
         row = {}
         for k, (b, n, keep) in per.items():
             row[k] = round((b or 0) * n * min(days, keep) / 1e9, 2)
+        # Alpha V2 rows retention keeps (population anchors, episode / transition rows) live up to a year
+        b, n, keep = per["alpha_v2"]
+        row["alpha_v2_kept_beyond_retention"] = round((b or 0) * n * kept * max(0, min(days, long_keep) - keep) / 1e9, 2)
         wal = sum((out[x]["wal_bytes_per_unit"] or 0) * n for x, (_, n, _) in
                   (("alpha_v2", per["alpha_v2"]), ("capture", per["capture"]), ("ticks", per["ticks_raw"])))
         row["wal_written_per_day_gb"] = round(wal / 1e9, 2)
@@ -193,9 +202,9 @@ async def main() -> None:
                                          "ticks_per_day": a.ticks_per_day,
                                          "retention_days": {k: v[2] for k, v in per.items()}},
                          "gb": proj,
+                         "alpha_v2_kept_share": kept,
                          "excluded": "Smart Money, early-discovery events, tick bars, wallet tables (not measured "
-                                     "here); evaluations kept beyond retention because they belong to an episode "
-                                     "or the comparison population"}
+                                     "here)"}
     txt = json.dumps(out, indent=1, default=str)
     print(txt)
     if a.out:

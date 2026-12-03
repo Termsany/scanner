@@ -252,6 +252,37 @@ def test_retention_keeps_linked_evaluations():
     _run(body)
 
 
+def test_retention_keeps_one_evaluation_per_population_event_and_the_named_ones():
+    """Phase 9: a sampled token-hour links every pass of that hour to one event; only the first is kept, plus the
+    evaluations an episode or a transition names. Storage is then bounded by the retention setting."""
+    from app.intel.alpha.models import Av2Episode, Av2Transition
+
+    async def body(sf):
+        await seed(sf, until=T0 + timedelta(minutes=25), minutes=85, step=1)
+        e = AE.AlphaEngine(settings(intel_alpha_v2_sample_rate=1.0), sf)
+        for i in range(6):                                     # six passes inside one hour
+            await e.run_once(now=T0 + timedelta(minutes=5 * i, seconds=10))
+        from app.intel.retention import alpha_v2_retention
+
+        async with sf() as s:
+            rows = (await s.execute(select(Av2Evaluation.id, Av2Evaluation.population_event_id))).all()
+            first: dict[int, int] = {}
+            for i, pe in sorted(rows):
+                if pe is not None:
+                    first.setdefault(pe, i)
+            named = {x for (x,) in (await s.execute(select(Av2Transition.eval_id))).all() if x is not None}
+            for a, b in (await s.execute(select(Av2Episode.first_eval_id, Av2Episode.last_eval_id))).all():
+                named |= {a, b} - {None}
+            linked = sum(1 for _, pe in rows if pe is not None)
+            assert linked > len(first)                          # the same event on several passes
+            await alpha_v2_retention(s, settings(), T0 + timedelta(days=40))
+            await s.commit()
+            left = {i for (i,) in (await s.execute(select(Av2Evaluation.id))).all()}
+        assert left == set(first.values()) | named and len(left) < len(rows)
+
+    _run(body)
+
+
 def test_disabled_flag_means_no_job_work():
     from app.intel.worker import default_jobs
 

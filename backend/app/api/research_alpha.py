@@ -257,7 +257,11 @@ async def _population(session: AsyncSession, limit: int = 20_000) -> list[dict[s
     from app.intel.models import IntelSignalOutcome as O
 
     evs = (await session.execute(select(E).where(E.population_event_id.is_not(None))
-                                 .order_by(E.as_of).limit(limit))).scalars().all()
+                                 .order_by(E.as_of, E.id).limit(limit))).scalars().all()
+    # one row per population event: the evaluation it was decided on (later passes of a sampled hour carry the
+    # same event and outcome; counting them would weight a token by how many passes saw it)
+    seen: set[int] = set()
+    evs = [e for e in evs if not (e.population_event_id in seen or seen.add(e.population_event_id))]
     ids = [e.population_event_id for e in evs]
     outs: dict[int, dict[str, Any]] = {}
     for i in range(0, len(ids), 500):

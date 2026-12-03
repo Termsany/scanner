@@ -178,3 +178,21 @@ The two cannot be separated on this runner, so staging on the VPS must measure t
 3. **Only if 1 and 2 are not enough:** a PostgreSQL streaming read replica for research reads. That is new
    production infrastructure and is not proposed without approval.
 
+
+## Phase 9: resource profiles and the scanner p95 target
+
+Measured in CI run 47006919800 (4 vCPU / 16 GB, 5 runs per profile); full table and analysis in
+[RESOURCE_PROFILES.md](RESOURCE_PROFILES.md).
+
+* Scanner p95 degradation, median of 5: in-process 189.2 %, `full` 25.3 %, `balanced` 44.6 %, `lean` 40.2 %:
+  **FAIL** for every profile against the unchanged < 5 % target. All other targets pass.
+* The scanner's p95 *with* research is 10.2–10.5 ms under every profile; the spread in the percentage comes from
+  the idle baseline. The profiles cut the tail (p99 19.8 → 12.0 ms; loop lag p99 5.0 → 2.8 ms) but not the p95.
+* The worker's CPU is ≈ 4 s whatever the profile; what the quota cannot bound is the PostgreSQL backend work
+  research causes on the shared database. That is the identified bottleneck (to confirm on the VPS).
+* Minimum infrastructure to meet the target, if staging confirms it: research PostgreSQL apart from the scanner's,
+  on pinned cores, or a VPS with ≥ 4 dedicated vCPUs (RESOURCE_PROFILES.md). Nothing applied.
+
+Other Phase 9 performance changes: snapshot encoding v2 (exact integer microseconds and indexed sources; raw
+evaluation JSON 27.2 → 23.5 KB, inputs 12.7 → 8.9 KB, reproduction unchanged), retention deletes in batches of
+5,000 with a commit per batch (no long lock), and an on-disk storage benchmark ([STORAGE_BUDGET.md](STORAGE_BUDGET.md)).

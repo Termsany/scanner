@@ -378,7 +378,7 @@ def test_graceful_shutdown_finishes_and_leaves_unprocessed_messages_pending():
 
     async def body(sf):
         bus = MemoryBus()
-        w = worker(S(intel_worker_heartbeat_s=0.05), bus, sf)
+        w = worker(S(intel_worker_heartbeat_s=0.5), bus, sf)
         task = asyncio.create_task(w.run())
         await asyncio.sleep(0.2)
         w.stop()

@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import and_, delete, exists, select
+from sqlalchemy import and_, delete, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.intel.models import (
@@ -51,16 +51,29 @@ async def apply_retention(session: AsyncSession, settings: Any, now: datetime | 
 
 
 async def alpha_v2_retention(session: AsyncSession, settings: Any, now: datetime) -> dict[str, int]:
-    """Alpha V2 evaluations older than INTEL_ALPHA_V2_RETENTION_DAYS go unless they belong to a signal episode or
-    to the outcome comparison population (those stay as long as signal events). Configs, signals, transitions,
-    phase transitions and regimes are small and kept (the audit trail)."""
-    from app.intel.alpha.models import Av2Evaluation
+    """Alpha V2 evaluations older than INTEL_ALPHA_V2_RETENTION_DAYS go, except the ones something points at:
 
+    * the first evaluation of each comparison-population event (the event is decided on it; later passes of the
+      same sampled hour or episode carry the same event id and add nothing to the comparison);
+    * evaluations named by an episode (first / last) or by a status transition (the audit trail).
+
+    Those stay as long as signal events. Configs, signals, transitions, phase transitions and regimes are small and
+    kept. (Phase 9: before, every evaluation linked to an event or an episode was kept for a year, ~12 per sampled
+    token-hour, so Alpha V2 storage was not bounded by its retention setting.)"""
+    from sqlalchemy.orm import aliased
+
+    from app.intel.alpha.models import Av2Episode, Av2Evaluation, Av2Transition
+
+    E = Av2Evaluation
     cut = now - timedelta(days=max(3, int(getattr(settings, "intel_alpha_v2_retention_days", 30))))
     long_ = now - timedelta(days=max(settings.intel_retention_days, settings.intel_retention_signal_days))
-    n = await batched_delete(session, Av2Evaluation, Av2Evaluation.as_of < cut, Av2Evaluation.signal_id.is_(None),
-                             Av2Evaluation.population_event_id.is_(None))
-    n += await batched_delete(session, Av2Evaluation, Av2Evaluation.as_of < long_)
+    earlier = aliased(E)
+    not_anchor = or_(E.population_event_id.is_(None), exists().where(
+        earlier.population_event_id == E.population_event_id, earlier.id < E.id))
+    named = or_(exists().where(Av2Transition.eval_id == E.id),
+                exists().where(or_(Av2Episode.first_eval_id == E.id, Av2Episode.last_eval_id == E.id)))
+    n = await batched_delete(session, E, E.as_of < cut, not_anchor, ~named)
+    n += await batched_delete(session, E, E.as_of < long_)
     return {"av2_evaluations": n}
 
 
