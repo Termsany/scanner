@@ -373,8 +373,14 @@ def stream_name(prefix: str, kind: str) -> str:
 
 
 def bus_from_settings(settings: Any) -> Any | None:
+    """The research bus with this process's Redis ACL user (Settings.redis_dsn: REDIS_USERNAME and the password in
+    REDIS_PASSWORD_FILE), or None without REDIS_URL. Raises app.config.RedisCredentialsError when a password file is
+    configured but unusable: never connect without the credentials (fail closed)."""
     url = getattr(settings, "redis_url", None)
-    return RedisBus(url) if url else None
+    if not url:
+        return None
+    dsn = getattr(settings, "redis_dsn", None)
+    return RedisBus(dsn() if callable(dsn) else url)
 
 
 # ---- producer (scanner process) --------------------------------------------------------------------------------

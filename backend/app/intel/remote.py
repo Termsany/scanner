@@ -79,7 +79,14 @@ def make_publisher(settings: Any, bus: Any = None) -> Any | None:
 
     if not research_wanted(settings):
         return None
-    bus = bus or bus_from_settings(settings)
+    if bus is None:
+        from app.config import RedisCredentialsError
+
+        try:
+            bus = bus_from_settings(settings)
+        except RedisCredentialsError as e:
+            log.error("research hand-over is off: Redis credentials unusable (%s); the scanner is unaffected", e)
+            return None
     if bus is None:
         log.warning("INTEL_WORKER_MODE=remote needs REDIS_URL; research hand-over is off (scanner unaffected)")
         return None

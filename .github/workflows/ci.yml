@@ -178,17 +178,18 @@ jobs:
           cp backend/.env.example backend/.env
           printf '\nLIVE_MODE=off\nETH_TRADER_MODE=off\n' >> backend/.env
           docker compose -p smoke up -d --build --wait --wait-timeout 600 postgres redis api dashboard
-      - name: The worker stays up with cap_drop ALL
+      - name: The worker and the research worker stay up with cap_drop ALL
         run: |
-          docker compose -p smoke up -d worker
+          docker compose -p smoke up -d worker intel-worker
           sleep 45
           docker compose -p smoke ps
-          docker inspect -f '{{.Name}} capdrop={{.HostConfig.CapDrop}} secopt={{.HostConfig.SecurityOpt}} running={{.State.Running}} restarts={{.RestartCount}}' smoke-api-1 smoke-worker-1
+          docker inspect -f '{{.Name}} capdrop={{.HostConfig.CapDrop}} secopt={{.HostConfig.SecurityOpt}} running={{.State.Running}} restarts={{.RestartCount}}' smoke-api-1 smoke-worker-1 smoke-intel-worker-1
           [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' smoke-worker-1)" = "true 0" ]
+          [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' smoke-intel-worker-1)" = "true 0" ]
       - name: No Redis password in any container's environment or Redis command line
         run: |
-          for c in smoke-api-1 smoke-worker-1 smoke-redis-1; do
-            for name in redis_api redis_worker redis_health; do
+          for c in smoke-api-1 smoke-worker-1 smoke-intel-worker-1 smoke-redis-1; do
+            for name in redis_api redis_worker redis_intel redis_health; do
               pw=$(sudo cat secrets/$name.pw)
               if docker inspect "$c" | grep -qF "$pw"; then echo "FAIL $name visible in $c's config"; exit 1; fi
             done
@@ -197,10 +198,12 @@ jobs:
             echo "FAIL plaintext password on the redis-server command line"; exit 1
           fi
           echo "PASS no plaintext Redis password in container config or the server command line"
+      - name: Research bus end to end with the ACLs on (publish, consume, crash recovery, ack, metrics, heartbeat)
+        run: P=smoke bash deploy/redis/intel_bus_smoke.sh
       - name: Redis isolation and ACL checks (deploy/redis/acl_smoke.sh)
         run: P=smoke bash deploy/redis/acl_smoke.sh
       - name: Logs (tail) and clean up
         if: always()
         run: |
-          docker compose -p smoke logs --tail 60 redis api worker dashboard || true
+          docker compose -p smoke logs --tail 60 redis api worker intel-worker dashboard || true
           docker compose -p smoke down -v || true

@@ -49,7 +49,7 @@ async def _main(a: argparse.Namespace) -> None:
                 http = Http(s)
                 # the server-wide GeckoTerminal budget (Redis window shared with the worker and the API), plus
                 # this job's own smaller cap: the backfill never takes the scanner's quota
-                gecko = GeckoTerminalClient(http, Cache(s.redis_url))
+                gecko = GeckoTerminalClient(http, Cache(s.redis_url, settings=s))
 
                 async def fetch(chain, pool, before):
                     try:

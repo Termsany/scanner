@@ -16,8 +16,8 @@ x-backend-env: &backend-env
   REDIS_PASSWORD_FILE: /run/secrets/redis_password
 
 # Networks (docs/security/REDIS_ACL.md):
-#   data: internal (no route out). PostgreSQL and Redis live only here, with the two services that use them.
-#   edge: the default bridge. Published ports and internet access for api, worker and the dashboard.
+#   data: internal (no route out). PostgreSQL and Redis live only here, with the three services that use them.
+#   edge: the default bridge. Published ports and internet access for api, worker, intel-worker and the dashboard.
 # The dashboard is on edge only: it cannot reach Redis or PostgreSQL. Redis and PostgreSQL cannot reach the internet.
 networks:
   data:
@@ -30,6 +30,8 @@ secrets:
     file: ./secrets/redis_api.pw
   redis_worker:
     file: ./secrets/redis_worker.pw
+  redis_intel:
+    file: ./secrets/redis_intel.pw
   redis_health:
     file: ./secrets/redis_health.pw
 
@@ -58,7 +60,7 @@ services:
     # user. Fail closed: a client without valid credentials gets NOAUTH / WRONGPASS (sign-in then answers 503).
     entrypoint: ["/bin/sh", "/opt/redis/start.sh"]
     volumes: ["./deploy/redis/start.sh:/opt/redis/start.sh:ro"]
-    secrets: [redis_api, redis_worker, redis_health]
+    secrets: [redis_api, redis_worker, redis_intel, redis_health]
     networks: [data]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
@@ -121,6 +123,9 @@ services:
     environment:
       DATABASE_URL: ${INTEL_DATABASE_URL:-postgresql+asyncpg://alpha:${POSTGRES_PASSWORD:-alpha}@postgres:5432/alpha}
       REDIS_URL: redis://redis:6379/0
+      # its own least-privilege ACL user (research bus and provider budgets only; deploy/redis/start.sh)
+      REDIS_USERNAME: intel
+      REDIS_PASSWORD_FILE: /run/secrets/redis_password
       SOLANA_RPC_URL: ${INTEL_SOLANA_RPC_URL:-https://api.mainnet-beta.solana.com}
       LOG_LEVEL: ${INTEL_LOG_LEVEL:-INFO}
       INTEL_WORKER_MODE: remote
@@ -137,6 +142,8 @@ services:
       # resource profile (docs/intelligence/RESOURCE_PROFILES.md): full | balanced | lean; affinity is optional
       INTEL_WORKER_PROFILE: ${INTEL_WORKER_PROFILE:-full}
       INTEL_WORKER_CPU_AFFINITY: ${INTEL_WORKER_CPU_AFFINITY:-}
+    secrets: [{source: redis_intel, target: redis_password}]
+    networks: [data, edge]          # data: Redis and PostgreSQL; edge: the market-data providers (no published port)
     cpus: ${INTEL_WORKER_CPUS:-1.0}
     mem_limit: ${INTEL_WORKER_MEM:-768m}
     pids_limit: 128

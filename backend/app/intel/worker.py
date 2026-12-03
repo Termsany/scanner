@@ -637,9 +637,17 @@ async def _main() -> int:
     if not s.redis_url:
         log.error("research worker needs REDIS_URL (the research bus)")
         return EX_CONFIG
-    bus = RedisBus(s.redis_url)
+    from app.config import RedisCredentialsError
+
+    try:
+        # its own ACL user (REDIS_USERNAME, REDIS_PASSWORD_FILE): the research bus and provider budgets only
+        dsn = s.redis_dsn()
+    except RedisCredentialsError as e:
+        log.error("research worker refuses to start: %s", e)
+        return EX_CONFIG
+    bus = RedisBus(dsn)
     sf = research_sessionmaker(s)
-    cache = Cache(s.redis_url)
+    cache = Cache(s.redis_url, settings=s)
     http = Http(s)
     worker = ResearchWorker(s, bus, sf, jobs=default_jobs(s, sf, cache, DexScreenerClient(http)))
     worker.resources = res_report

@@ -107,7 +107,7 @@ def test_data_network_is_internal_and_only_its_users_join_it(compose):
     assert nets["redis"] == {"data"} and nets["postgres"] == {"data"}
     assert nets["dashboard"] == {"edge"}
     assert "data" in nets["api"] and "data" in nets["worker"]
-    assert {n for n, v in nets.items() if "data" in v} == {"redis", "postgres", "api", "worker"}
+    assert {n for n, v in nets.items() if "data" in v} == {"redis", "postgres", "api", "worker", "intel-worker"}
 
 
 def test_redis_publishes_no_port_and_postgres_none_to_the_world(compose):
@@ -149,7 +149,7 @@ def _acl_users():
 
 def test_default_user_is_off_and_no_one_gets_everything():
     acl = _acl_users()
-    assert set(acl) == {"default", "health", "api", "worker"}
+    assert set(acl) == {"default", "health", "api", "worker", "intel"}
     # resetpass drops the default user's nopass flag: with nopass set, protected-mode refuses every remote client
     assert acl["default"][0] == "off" and "resetpass" in acl["default"] and "-@all" in acl["default"]
     for name, rules in acl.items():
@@ -176,6 +176,6 @@ def test_no_dangerous_or_admin_commands_and_api_cannot_publish():
 
 def test_passwords_reach_redis_only_as_hashes():
     acl = _acl_users()
-    for name in ("health", "api", "worker"):
+    for name in ("health", "api", "worker", "intel"):
         pw = [r for r in acl[name] if r.startswith("#") or r.startswith(">")]
         assert len(pw) == 1 and pw[0].startswith("#$"), (name, pw)
