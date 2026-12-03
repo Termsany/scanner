@@ -276,6 +276,7 @@ async def _population(session: AsyncSession, limit: int = 20_000) -> list[dict[s
                      "smart_money_score": e.smart_money_score, "early_score": e.early_score,
                      "entry_class": e.entry_class, "entry_score": e.entry_score,
                      "opportunity_score": e.opportunity_score, "round_trip_cost_pct": e.round_trip_cost_pct,
+                     "regime": e.regime, "feature_version": (e.versions or {}).get("features"),
                      "outcomes": outs.get(e.population_event_id, {})})
     return rows
 
@@ -301,3 +302,25 @@ async def alpha_calibration(session: Session, horizon: Horizon = "24h", target: 
 
     dev, _ = split_dev(await _population(session))
     return {**LABEL, **calibration(dev, horizon, f"t{target}_s{stop}", score)}
+
+
+@router.get("/sample-size")
+async def alpha_sample_size(session: Session, horizon: Horizon = "24h", target: Literal[10, 20, 30, 50, 100] = 50,
+                            stop: Literal[5, 10, 15, 20] = 20) -> dict[str, Any]:
+    from app.intel.alpha.compare import split_dev
+    from app.intel.alpha.readiness import sample_size_review
+
+    dev, _ = split_dev(await _population(session))
+    return {**LABEL, **sample_size_review(dev, horizon=horizon, hit_key=f"t{target}_s{stop}")}
+
+
+@router.get("/ml-readiness")
+async def alpha_ml_readiness(session: Session, horizon: Horizon = "24h", target: Literal[10, 20, 30, 50, 100] = 50,
+                             stop: Literal[5, 10, 15, 20] = 20) -> dict[str, Any]:
+    from app.intel.alpha.readiness import ml_readiness
+    from app.intel.early.models import EdTick
+
+    unknown = (await session.execute(select(func.count()).select_from(EdTick)
+                                     .where(EdTick.available_at.is_(None)))).scalar() or 0
+    return {**LABEL, **ml_readiness(await _population(session), horizon=horizon, hit_key=f"t{target}_s{stop}",
+                                    pit={"ticks_unknown_availability": int(unknown)})}

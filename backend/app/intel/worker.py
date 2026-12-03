@@ -100,6 +100,8 @@ class ResearchWorker:
         self.jobs: list[Job] = jobs if jobs is not None else []
         self._tap_ingestor = tap_ingestor
         self._last_throttle_note = 0.0
+        self.gates: dict[str, Any] | None = None       # last app.intel.health.evaluate result
+        self._gates_at = -1e9
         self.consumers = {
             "capture": Consumer(bus, settings, "capture", self.handle_capture, consumer=self.consumer,
                                 on_gap=self.on_gap, load_cp=self.load_cp, save_cp=self.save_cp),
@@ -242,6 +244,40 @@ class ResearchWorker:
         rss = _rss_mb()
         if soft and rss is not None and rss > float(soft):
             return f"memory {rss:.0f} MB > soft limit {soft} MB"
+        return await self.gate_reason()
+
+    def quote_snapshot(self) -> dict[str, Any] | None:
+        for j in self.jobs:
+            eng = getattr(j.run, "__self__", None)
+            q = getattr(eng, "quotes", None)
+            if q is not None:
+                return q.snapshot()
+        return None
+
+    async def gate_reason(self, now: Any = None) -> str | None:
+        """Operational health gates (app.intel.health). Research only: a FAILing gate postpones engine passes here
+        and is recorded like any throttle; nothing outside this worker is paused or changed."""
+        if not bool(getattr(self.s, "intel_health_gates_enabled", True)):
+            return None
+        if time.monotonic() - self._gates_at >= float(getattr(self.s, "intel_health_gates_interval_s", 60.0)):
+            self._gates_at = time.monotonic()
+            from app.intel import health
+
+            # oldest-entry age and CPU share are not measured yet (UNKNOWN, reported as such); the CPU quota is
+            # enforced by app.intel.resources.CpuBudget itself
+            queue = {"depth": dict(self.health.backlog), "oldest_age_s": None, "quotes": self.quote_snapshot(),
+                     "cpu_share": None}
+            try:
+                async with self.sf() as session:
+                    m = await health.collect(session, now=now, worker_status={"at": time.time(), "rss_mb": _rss_mb()},
+                                             queue=queue)
+                self.gates = health.evaluate(m)
+            except Exception:
+                log.debug("health gates failed", exc_info=True)
+                self.gates = {"status": "UNKNOWN", "research_action": "none", "reasons": [], "error": True}
+        g = self.gates or {}
+        if g.get("research_action") in ("throttle", "pause"):
+            return f"health gate {g['research_action']}: " + "; ".join(g.get("reasons") or [])
         return None
 
     async def note_throttle(self, reason: str, skipped: list[str]) -> None:
@@ -269,6 +305,7 @@ class ResearchWorker:
             "jobs": {j.name: {"enabled": j.enabled(), "runs": j.runs, "skipped": j.skipped, "failures": j.failures,
                               "last_s": j.last_s, "interval_s": j.interval_s} for j in self.jobs},
             "flag_warnings": flag_warnings(self.s),
+            "health_gates": self.gates,
             "resources": {**(getattr(self, "resources", None) or {}),
                           "cpu_budget": (_budget().snapshot() if _budget() else None)},
         }

@@ -610,6 +610,8 @@ class Settings(BaseSettings):
     intel_worker_cpu_affinity: str = ""           # optional, e.g. "1" or "2-3"; validated against usable cores
     intel_worker_mem_soft_mb: int = 640           # above this RSS engine passes are skipped (recorded)
     intel_worker_throttle_backlog: int = 500     # above this backlog the worker skips engine passes (recorded)
+    intel_health_gates_enabled: bool = True      # research-only gates (app.intel.health); never touch trading
+    intel_health_gates_interval_s: float = 60.0
     intel_worker_throttle_db_ms: float = 250.0   # research DB ping slower than this: engine passes skipped (recorded)
     intel_database_url: str | None = None        # least-privilege research role (deploy/postgres/intel_role.sql)
     # Phase 8: Entry Timing + Alpha Scoring V2 (research, shadow only; never reaches live execution)
