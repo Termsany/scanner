@@ -51,6 +51,7 @@ class Ctx:
     regime: dict[str, Any] | None = None
     prior: dict[str, Any] | None = None           # the active research signal for this token, if any
     last_tick_at: datetime | None = None
+    ticks_unknown_availability: int = 0           # pre-Phase-9 ticks without available_at: left out, counted
     coverage: float | None = None                 # share of the last 15 minutes the streams covered
 
 
@@ -289,5 +290,6 @@ def build(ctx: Ctx) -> dict[str, Any]:
     f["curve_status"] = snap.get("curve_status")
     f["missing"] = missing
     f["invalid"] = sorted(set(invalid))
-    f["dropped"] = {"price_points": dropped_px, "liquidity_points": dropped_liq}
+    f["dropped"] = {"price_points": dropped_px, "liquidity_points": dropped_liq,
+                    "ticks_unknown_availability": int(ctx.ticks_unknown_availability or 0)}
     return f

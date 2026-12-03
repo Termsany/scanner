@@ -75,6 +75,12 @@ class Dec(TypeDecorator):
         return value if isinstance(value, Decimal) else Decimal(str(value))
 
 
+def Price() -> Dec:  # noqa: N802 - reads like a type
+    """Tiny per-token prices (pump.fun ~1e-8 SOL): 40 decimal places keep a full 28-digit Decimal on PostgreSQL
+    (the default NUMERIC(38, 18) would keep only ~10 significant digits)."""
+    return Dec(60, 40)
+
+
 def RawUnits() -> Dec:  # noqa: N802 - reads like a type
     """Integer base units (lamports, raw SPL units, wei). 78 digits hold any uint256."""
     return Dec(78, 0)

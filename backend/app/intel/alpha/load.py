@@ -169,14 +169,20 @@ async def load_contexts(session: Any, chain: str, tokens: list[str], as_of: date
                                         "confidence": r.confidence, "coverage": r.coverage,
                                         "observed_at": utc(r.observed_at).isoformat()})
         # ticks: USD path (the tick's own USD price, else its native price x SOL/USD as of that tick), last curve
-        # state. Bounded to 30 minutes. Ticks carry no ingestion time: a tick counts as known at its own timestamp
-        # (the stream's delay is seconds); replays of old as_of values inherit that assumption (documented).
+        # state. Bounded to 30 minutes. Point in time on BOTH the event time and availability (Phase 9): a tick
+        # counts only once research had it (available_at <= as_of). Ticks written before Phase 9 have no
+        # available_at; they are unknown, so they are counted and left out, never assumed available at `ts`.
         if chain == "solana":
+            for tok, n in (await session.execute(select(EdTick.token_address, func.count()).where(
+                    EdTick.chain == chain, EdTick.token_address.in_(part), EdTick.ts <= as_of,
+                    EdTick.ts >= as_of - timedelta(minutes=30), EdTick.available_at.is_(None))
+                    .group_by(EdTick.token_address))).all():
+                ctx[tok].ticks_unknown_availability = int(n)
             for tok, ts, kind, pn, pu, liqraw in (await session.execute(select(
                     EdTick.token_address, EdTick.ts, EdTick.kind, EdTick.price_native, EdTick.price_usd,
                     EdTick.liquidity_native_raw)
                     .where(EdTick.chain == chain, EdTick.token_address.in_(part), EdTick.ts <= as_of,
-                           EdTick.ts >= as_of - timedelta(minutes=30))
+                           EdTick.ts >= as_of - timedelta(minutes=30), EdTick.available_at <= as_of)
                     .order_by(EdTick.ts))).all():
                 c = ctx[tok]
                 ts = utc(ts)

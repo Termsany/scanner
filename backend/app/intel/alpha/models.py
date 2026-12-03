@@ -10,8 +10,7 @@ from typing import Any
 from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Float, Index, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.intel.early.models import Price
-from app.intel.models import BigId, Dec
+from app.intel.models import BigId, Dec, Price
 from app.models import Base, utcnow
 
 

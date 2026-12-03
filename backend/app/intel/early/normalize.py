@@ -32,6 +32,8 @@ KINDS = ("TOKEN_CREATED", "POOL_CREATED", "FIRST_TRADE", "SWAP", "LIQUIDITY_ADDE
 PUMP_DECIMALS = 6
 LAMPORTS = Decimal(10) ** 9
 REAL_TOKENS_START_RAW = 793_100_000 * 10 ** PUMP_DECIMALS
+SKEW_TOLERANCE = timedelta(seconds=5)   # receipt later than ingestion by more than this: clocks disagree
+DELAY_FLAG = timedelta(seconds=30)      # ingestion this long after receipt: a delayed or replayed delivery
 PROGRESS_STEP = 10            # one BONDING_CURVE_PROGRESS event per 10 points crossed (ticks keep every change)
 
 
@@ -82,10 +84,31 @@ class Tk:
     liquidity_native_raw: int | None = None
     pool: str | None = None
     flags: list[str] = field(default_factory=list)
+    chain_time: datetime | None = None       # block time, when the source gives one
+    provider_time: datetime | None = None    # the provider's own timestamp, when it gives one
+    received_at: datetime | None = None      # Sirb's receipt; None for a historical backfill
+    backfill: bool = False                   # fetched later for a past period: available only from ingestion
 
-    def row(self, sol_usd: Decimal | None) -> dict[str, Any]:
+    def times(self, ingested_at: datetime | None) -> tuple[dict[str, Any], list[str]]:
+        """Distinct, UTC timestamps and the availability rule. Never invents a missing time."""
+        flags: list[str] = []
+        rec = None if self.backfill else (self.received_at or (self.ts if self.time_source == "receipt" else None))
+        known = [t for t in (rec, ingested_at) if t is not None]
+        avail = max(known) if known else None
+        if self.backfill:
+            flags.append("backfill")
+            avail = ingested_at                 # never before Sirb actually had it
+        if ingested_at is not None and rec is not None and rec - ingested_at > SKEW_TOLERANCE:
+            flags.append("clock_skew")           # scanner clock ahead of the worker: keep the later time
+        if ingested_at is not None and rec is not None and ingested_at - rec > DELAY_FLAG:
+            flags.append("delayed")
+        return {"chain_time": self.chain_time, "provider_time": self.provider_time, "received_at": rec,
+                "ingested_at": ingested_at, "available_at": avail}, flags
+
+    def row(self, sol_usd: Decimal | None, ingested_at: datetime | None = None) -> dict[str, Any]:
         usd = self.price_native * sol_usd if (self.price_native is not None and sol_usd) else None
-        return {"tick_key": key(EVENT_VERSION, self.chain, self.token, self.kind, self.provider, self.tx or "",
+        times, tflags = self.times(ingested_at)
+        return {**times, "tick_key": key(EVENT_VERSION, self.chain, self.token, self.kind, self.provider, self.tx or "",
                                 str(self.slot or ""), self.ts.isoformat(), str(self.side), self.wallet or ""),
                 "chain": self.chain, "token_address": self.token, "pool_address": self.pool, "kind": self.kind,
                 "ts": self.ts, "time_source": self.time_source, "slot": self.slot, "tx": self.tx, "side": self.side,
@@ -96,8 +119,8 @@ class Tk:
                 "usd_source": "sol_series" if usd is not None else None,
                 "liquidity_native_raw": None if self.liquidity_native_raw is None else
                 Decimal(self.liquidity_native_raw), "provider": self.provider,
-                "flags": (self.flags + ([] if usd is not None or self.price_native is None else ["usd_unavailable"]))
-                or None}
+                "flags": (self.flags + tflags + ([] if usd is not None or self.price_native is None
+                                                 else ["usd_unavailable"])) or None}
 
 
 def _wall(item: dict[str, Any]) -> datetime:

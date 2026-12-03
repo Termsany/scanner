@@ -15,17 +15,13 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import JSON, BigInteger, DateTime, Float, Index, Integer, String, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, DateTime, Float, Index, Integer, String, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.intel.models import BigId, Dec, RawUnits
+from app.intel.models import BigId, Dec, Price, RawUnits  # noqa: F401 (Price re-exported)
 from app.models import Base, utcnow
 
 
-def Price() -> Dec:  # noqa: N802 - reads like a type
-    """Tiny per-token prices (pump.fun ~1e-8 SOL): 40 decimal places keep a full 28-digit Decimal on PostgreSQL
-    (the default NUMERIC(38, 18) would keep only ~10 significant digits)."""
-    return Dec(60, 40)
 
 
 class EdEvent(Base):
@@ -65,7 +61,8 @@ class EdTick(Base):
     __tablename__ = "intel_ed_ticks"
     __table_args__ = (UniqueConstraint("tick_key", name="uq_intel_ed_tick_key"),
                       Index("ix_intel_ed_tick_token_ts", "chain", "token_address", "ts"),
-                      Index("ix_intel_ed_tick_ts", "ts"))
+                      Index("ix_intel_ed_tick_ts", "ts"),
+                      Index("ix_intel_ed_tick_token_avail", "chain", "token_address", "available_at"))
 
     id: Mapped[int] = mapped_column(BigId, primary_key=True, autoincrement=True)
     tick_key: Mapped[str] = mapped_column(String(64))
@@ -88,6 +85,18 @@ class EdTick(Base):
     liquidity_native_raw: Mapped[Decimal | None] = mapped_column(RawUnits(), nullable=True)
     provider: Mapped[str] = mapped_column(String(32))
     flags: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    # Timestamp integrity (Phase 9). `ts` stays the tick's best event time (receipt time for pumpportal, which
+    # carries no block time). Each source of time is kept apart; NULL means unknown, never "same as ts".
+    chain_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)    # block time
+    provider_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)  # provider's own
+    received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)    # scanner receipt
+    ingested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)    # research worker
+    persisted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True,
+                                                          server_default=func.now())                # database
+    # when research may use it: >= received_at and >= ingested_at; a backfilled tick is available only from its
+    # ingestion, whatever its event time. Rows written before Phase 9 have NULL: unknown, excluded from
+    # point-in-time features (app.intel.alpha.load) instead of assumed.
+    available_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class EdTickBar(Base):

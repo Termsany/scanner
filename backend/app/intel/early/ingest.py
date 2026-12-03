@@ -138,7 +138,7 @@ class Ingestor:
         self.stats["duplicates"] += len(rows) - n_ev
         tks = self._tick_budget(tks)
         usd = await self._sol_usd(session, [t.ts for t in tks])
-        n_tk = await insert_ignore(session, EdTick, [t.row(usd(t.ts)) for t in tks], ["tick_key"])
+        n_tk = await insert_ignore(session, EdTick, [t.row(usd(t.ts), now) for t in tks], ["tick_key"])
         # finality: a confirmed source for a transaction upgrades the same transaction's provisional events
         confirmed = sorted({e.tx for e in evs if e.commitment == "confirmed" and e.tx})
         if confirmed:
