@@ -25,7 +25,8 @@ KEYS = [("scanner_cycle_ms_idle", "p95"), ("scanner_cycle_ms_with_research", "p5
 EXTRA = [("max_backlog", None), ("research_wall_s", None), ("worker", "throughput_captures_per_s"),
          ("worker", "cpu_s"), ("worker", "rss_mb"), ("recovery", "restart_to_drained_s"),
          ("recovery", "recovered_pending"), ("recovery", "exactly_once"), ("publisher", "dropped_backlog"),
-         ("publisher", "dropped_local_queue"), ("publisher", "dropped_error")]
+         ("publisher", "dropped_local_queue"), ("publisher", "dropped_error"),
+         ("publisher_metrics", "interval_s"), ("publisher_metrics", "written"), ("publisher_metrics", "report_ms_max")]
 IO = ("blks_read", "blks_hit", "tup_inserted", "tup_fetched", "xact_commit")
 
 

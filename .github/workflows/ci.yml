@@ -96,10 +96,12 @@ jobs:
           echo "== before (3e2105d) vs after, research CPU in a worker process (default)"
           python bench/compare.py "$GITHUB_WORKSPACE"/before_*.json -- "$GITHUB_WORKSPACE"/after_*.json
       - name: Isolation benchmark, in-process vs the research worker under each resource profile (5 runs, medians)
+        # publisher metrics on (Publisher.report_forever every 1 s, 15x production's 15 s: the conservative case);
+        # the acceptance targets in bench/compare_isolation.py are unchanged
         run: |
           nproc; grep -m1 "model name" /proc/cpuinfo || true; free -m
           for i in 1 2 3 4 5; do
-            python -m bench.isolation_bench --db "$TEST_PG_URL" --redis "redis://localhost:6379/14" --profiles full,balanced,lean --out "$GITHUB_WORKSPACE/iso_$i.json" > /dev/null
+            python -m bench.isolation_bench --db "$TEST_PG_URL" --redis "redis://localhost:6379/14" --profiles full,balanced,lean --publisher-metrics-s 1 --out "$GITHUB_WORKSPACE/iso_$i.json" > /dev/null
           done
           python bench/compare_isolation.py "$GITHUB_WORKSPACE"/iso_*.json
       - name: Storage measurement on PostgreSQL (synthetic; per-unit bytes incl. TOAST, indexes and WAL)

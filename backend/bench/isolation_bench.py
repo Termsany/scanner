@@ -228,6 +228,9 @@ def _spawn(url: str, redis: str, prefix: str, out: str, *, expect: int, sm: bool
     return subprocess.Popen(args, cwd=BACKEND, env=env)
 
 
+PUBLISHER_METRICS_S = 1.0     # set by --publisher-metrics-s
+
+
 async def run_isolated(url: str, redis: str, rng, profile: str = "full", with_recovery: bool = True) -> dict:
     from app.intel.bus import Publisher, RedisBus
     from app.intel.capture import RemoteCapture
@@ -243,6 +246,20 @@ async def run_isolated(url: str, redis: str, rng, profile: str = "full", with_re
     pub = Publisher(bus, st)
     rc = RemoteCapture(st, pub)
     pub_task = asyncio.create_task(pub.run_forever())
+    # publisher metrics on, as in the scanner since Stage B prep (report_forever); every report is timed
+    reports: list[tuple[float, bool]] = []
+    rep_task = None
+    if PUBLISHER_METRICS_S > 0:
+        pub.s = pub.s.model_copy(update={"intel_publisher_metrics_s": PUBLISHER_METRICS_S})
+        real_report = pub.report_once
+
+        async def timed_report() -> bool:
+            t = time.perf_counter()
+            ok = await real_report()
+            reports.append(((time.perf_counter() - t) * 1000, ok))
+            return ok
+        pub.report_once = timed_report
+        rep_task = asyncio.create_task(pub.report_forever())
     out = os.path.join(tempfile.mkdtemp(), "worker.json")
     proc = _spawn(url, redis, prefix, out, expect=N_CAPTURES, sm=True, ready_key=f"{prefix}:ready", profile=profile)
     t0 = time.time()
@@ -280,10 +297,20 @@ async def run_isolated(url: str, redis: str, rng, profile: str = "full", with_re
     proc.wait(timeout=60)
     w = json.loads(Path(out).read_text(encoding="utf-8"))
     pub_task.cancel()
+    pm: dict = {"interval_s": PUBLISHER_METRICS_S, "on": rep_task is not None}
+    if rep_task is not None:
+        rep_task.cancel()
+        ms = sorted(r[0] for r in reports)
+        pm.update({"reports": len(reports), "written": sum(1 for r in reports if r[1]),
+                   "report_ms_p50": round(ms[len(ms) // 2], 3) if ms else None,
+                   "report_ms_max": round(ms[-1], 3) if ms else None,
+                   "key_present": await bus.get(f"{prefix}:publisher:metrics") is not None})
+        await bus.delete(f"{prefix}:publisher:metrics")
     res = _result("isolated", idle, busy, sc, hand, w.get("captures_s"), w.get("sm_pass_s"), io0, io1, cpu1 - cpu0,
                   {"captures_written": w.get("cycles_in_db", 0) - 10, "captures_submitted": N_CAPTURES,
                    "publisher": pub.snapshot(), "max_backlog": max(backlog) if backlog else 0,
-                   "worker": w, "research_wall_s": round(wall, 2), "profile": profile})
+                   "worker": w, "research_wall_s": round(wall, 2), "profile": profile,
+                   "publisher_metrics": pm})
     if with_recovery:
         res["recovery"] = await recovery(url, redis, isf, rng, bus)
     await bus.delete(f"{prefix}:capture", f"{prefix}:tap", f"{prefix}:dlq", f"{prefix}:ready", f"{prefix}:done")
@@ -339,9 +366,14 @@ async def main() -> None:
     ap.add_argument("--redis", default=os.environ.get("TEST_REDIS_URL"))
     ap.add_argument("--out", default=None)
     ap.add_argument("--mode", default="both", choices=["both", "inprocess", "isolated"])
+    ap.add_argument("--publisher-metrics-s", type=float, default=1.0,
+                    help="isolated mode: Publisher.report_forever interval (production 15 s; 1 s = 15x as often, "
+                         "the conservative case); 0 turns publisher metrics off")
     ap.add_argument("--profiles", default="full",
                     help="comma-separated research worker profiles to run isolated (app/intel/resources.py)")
     a = ap.parse_args()
+    global PUBLISHER_METRICS_S
+    PUBLISHER_METRICS_S = max(0.0, a.publisher_metrics_s)
     url = a.db or "sqlite+aiosqlite:///" + os.path.join(tempfile.mkdtemp(), "bench.db").replace("\\", "/")
     out = {"synthetic": True, "note": "synthetic workload on this machine; not a production measurement",
            "db": url.split("://")[0], "python": sys.version.split()[0],
