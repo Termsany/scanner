@@ -645,6 +645,12 @@ def test_price_orders_place_list_and_cancel(monkeypatch):
         return {mint: {"symbol": "HUN", "price": 1.3}}
 
     monkeypatch.setattr(live_api, "token_meta", meta)
+    from app import orders as orders_mod
+
+    async def not_blocked(*a, **k):        # this test is about placing / listing / cancelling, not the pause
+        return None                        # (an earlier test may leave the shared global pause on)
+
+    monkeypatch.setattr(orders_mod, "buy_block", not_blocked)
     h = {"X-Live-Password": "pw-ord"}
     body = {"account": "main", "mint": mint, "condition": "below", "trigger_price": 1.0, "amount_usd": 20,
             "target_price": 2.0, "target_share": 0.5, "stop_price": 0.8, "expires_hours": 24}
@@ -690,6 +696,7 @@ def test_price_orders_are_refused_while_buys_are_paused(monkeypatch):
     h = {"X-Live-Password": "pw-ord2"}
     body = {"account": "main", "mint": mint, "condition": "below", "trigger_price": 1.0, "amount_usd": 20}
     with TestClient(app) as c:
+        _a.run(pause(False))                       # start from a known state: other tests share the flag
         r = c.post("/api/live/orders", json=body, headers=h)
         assert r.status_code == 200, r.text
         oid = r.json()["order"]["id"]
