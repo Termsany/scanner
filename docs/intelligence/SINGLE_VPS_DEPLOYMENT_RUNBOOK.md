@@ -58,9 +58,23 @@ sudo install -d -m 755 /var/lib/sirb-research/telemetry
 sudo bash deploy/research/make_secrets.sh             # ./secrets-research, .env.research (profile off)
 grep -E '^INTEL_RESEARCH_PROFILE=off$' .env.research   # must print the line
 $C config > /tmp/research.yml && python3 deploy/research/research_preflight.py /tmp/research.yml   # must print OK
-$C up -d --build --wait
+# build inside the slice with a 0.5 CPU / 1 GB cap (BuildKit would build outside it), then start without building
+DOCKER_BUILDKIT=0 docker build --cgroup-parent sirb-research.slice --cpu-shares 128 --cpu-period 100000   --cpu-quota 50000 --memory 1g --memory-swap 1g -t sirb-research-intel-worker:latest backend
+for s in research-guard research-init; do docker tag sirb-research-intel-worker:latest sirb-research-$s:latest; done
+$C up -d --no-build --wait
 P=sirb-research bash deploy/research/stack_smoke.sh checks
 ```
+
+The research copy needs only the research compose files: remove `docker-compose.yml` and
+`docker-compose.staging.yml` from `$R`, so that no plain `docker compose up` there can start a second scanner.
+
+**Stage A as run on 2026-12-04 (17:12–17:30Z):**
+- The build took 87 s. Even with the caps, host CPU PSI `some` rose from about 11 % to 60 % and memory PSI to
+  4.5 % while it ran, because layer extraction and commits happen in `dockerd`, outside the slice. Build in a
+  quiet hour.
+- At OFF, the slice used 4.7 % of one vCPU, against the < 1 % estimate. The worker's Python health check (every
+  30 s) accounts for about 3.2 points of that. A file heartbeat, as the guard already uses, would remove most of
+  it.
 
 **Gates A** (24 h at OFF; compare with the production-only baseline taken just before the install):
 
