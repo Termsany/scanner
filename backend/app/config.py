@@ -31,6 +31,10 @@ class Settings(BaseSettings):
 
     # --- Scanner loop ------------------------------------------------------
     scan_interval_seconds: int = 60
+    # Graceful stop (app/shutdown.py): trades in flight get this long to finish after SIGTERM, then the tasks are
+    # cancelled and get `cleanup` seconds to close. Keep the sum under the worker's compose stop_grace_period.
+    worker_stop_grace_seconds: float = 20.0
+    worker_stop_cleanup_seconds: float = 10.0
     chains: list[str] = Field(default_factory=lambda: ["solana", "ethereum", "base", "bsc"])
     min_liquidity_usd: float = 10_000.0
     min_volume_1h_usd: float = 5_000.0

@@ -1855,6 +1855,17 @@ class JupiterExecutor:
                     route="pumpportal" if use_pp else "jupiter")
 
 
+def _refused(exc: Exception) -> Fill:
+    raise SwapError(str(exc)) from None
+
+
+# A stopping worker starts no new trade, and waits for one already running (app/shutdown.py).
+from app import shutdown as _shutdown  # noqa: E402
+
+JupiterExecutor.buy = _shutdown.guarded("buy", _refused)(JupiterExecutor.buy)        # type: ignore[method-assign]
+JupiterExecutor.sell = _shutdown.guarded("sell", _refused)(JupiterExecutor.sell)      # type: ignore[method-assign]
+
+
 def _tx_deltas(tx: dict[str, Any], owner: str) -> dict[str, Any]:
     """What one parsed transaction changed for `owner`: SOL (incl. wrapped SOL, net of the fee), stablecoin USD
     and raw token amounts per mint. `order_sol` / `order_usd`: what a Jupiter order paid for tokens it delivered to
