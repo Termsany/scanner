@@ -111,7 +111,8 @@ Drills, research only, each followed by its expected result:
 
 - `$C stop research-guard`: within 60 s the worker status shows `guard.level=PAUSE, fail_safe=true`. Then
   `$C start research-guard`.
-- `docker kill -s KILL $( $C ps -q intel-worker )`: restarted by the restart policy, healthy, guard
+- `sudo kill -9 $(docker inspect -f '{{.State.Pid}}' $($C ps -q intel-worker))` (a crash: `docker kill` would
+  count as a manual stop and suppress the restart policy): restarted, healthy; the guard's
   `research_restarts_delta` causes SHED.
 - Pause and resume (the control key): the worker pauses within 1 s.
 

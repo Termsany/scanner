@@ -95,6 +95,34 @@ No accuracy claim until then.
   no staging or production run; worker CPU-share metric; DLQ replay command; bar-level `available_at`.
 * **Next, in order:** merge PR #2 (owner), review and merge this branch (owner), Stages A–H.
 
+## Single-VPS research stack (implemented on `feature/intel-single-vps`, not deployed)
+
+* Built: an isolated research compose project on the production host:
+  - its own PostgreSQL, Redis, networks, volumes and secrets; no ports, no Docker socket, read-only roots, no swap;
+  - per-container limits plus a 0.75 vCPU / 1,280 MB slice;
+  - a research guard (host PSI, production telemetry from a read-only file, storage, queues, quotas) with
+    hysteresis, cooldowns, flapping hold and fail-safe PAUSE;
+  - profiles OFF (default), MINIMAL, BALANCED and EXTENDED, with workload priorities and every skip recorded;
+  - a one-way hand-over relay; static provider allocations with circuit breakers;
+  - outcome absence confirmation (missing data is never a negative outcome);
+  - a preflight, a smoke test with protection drills, and a 2-vCPU-pinned benchmark with interleaved blocks,
+    all in CI.
+  - [SINGLE_VPS_ARCHITECTURE.md](SINGLE_VPS_ARCHITECTURE.md),
+    [SINGLE_VPS_RESOURCE_BUDGET.md](SINGLE_VPS_RESOURCE_BUDGET.md),
+    [SINGLE_VPS_DEPLOYMENT_RUNBOOK.md](SINGLE_VPS_DEPLOYMENT_RUNBOOK.md),
+    [SINGLE_VPS_PERFORMANCE_REPORT.md](SINGLE_VPS_PERFORMANCE_REPORT.md),
+    [SINGLE_VPS_ROLLBACK_PLAN.md](SINGLE_VPS_ROLLBACK_PLAN.md), [PROVIDER_BUDGETS.md](PROVIDER_BUDGETS.md).
+* **Decision:** no second scanner. Research is fed by a read-only hand-over from production (Stage D, a
+  production change, proposal only).
+* **Not done:**
+  - nothing on the VPS;
+  - the exporter and the hand-over are production-side proposals;
+  - Smart Money and early-discovery table sizes are estimates;
+  - the ≤ 5 % scanner p95 gate is not shown on CI runners (see the performance report);
+  - EXTENDED does not fit the 5 GB budget.
+* **Next, in order:** owner review → Stage A approval → Stages A–G, one approval each
+  ([SINGLE_VPS_DEPLOYMENT_RUNBOOK.md](SINGLE_VPS_DEPLOYMENT_RUNBOOK.md)).
+
 ## Phase 10 candidates (not started)
 
 * Weights fitted on walk-forward development folds with purge and embargo, only after enough outcomes

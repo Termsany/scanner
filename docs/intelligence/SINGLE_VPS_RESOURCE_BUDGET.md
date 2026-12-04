@@ -19,9 +19,9 @@ Host figures are from the read-only inspection on 2026-12-04, 11:29–11:40Z. Re
 | intel-worker | 0.50 (in-process budget 0.25 under `lean`) | 128 | 1–3 % of one vCPU | about 0.3 s of CPU per full capture (benchmark); one full capture every 5 min and small event captures every cycle; one outcome pass a minute |
 | research-postgres | 0.25 | 128 | 1–2 % | writes of the above; autovacuum with 1 worker |
 | research-redis | 0.10 | 128 | < 0.5 % | stream appends and reads |
-| research-guard | 0.10 | 128 | < 0.5 % | one sample every 15 s |
+| research-guard | 0.20 | 128 | < 0.5 % | one sample every 15 s (0.2 so its Python start and health check stay fast; measured in CI) |
 | research-relay (Stage D) | 0.10 | 128 | < 1 % | one blocking read per second |
-| **Sum of caps** | **1.05** | | | |
+| **Sum of caps** | **1.15** | | | |
 | **Aggregate cap (slice)** | **0.75 vCPU** (`CPUQuota=75%`) | `CPUWeight=20` | **about 3–6 % of one vCPU (≈ 2–3 % of the host)** | |
 | Host exporter (Stage B, production side) | `CPUQuota=20%` | `Nice=10` | about 1–2 % of one vCPU (docker exec, psql, one inspect, every 30 s) | to be measured at Stage B |
 

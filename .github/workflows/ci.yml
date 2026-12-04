@@ -219,9 +219,21 @@ jobs:
   # 2-vCPU host; the research containers get the research stack's limits). Synthetic; repeated runs; interleaved
   # idle / busy blocks. Safety gates (no silent loss, bounded queues, no worker crash, RSS under the limit) fail the
   # job; the performance gates (p95 <= 5 %, hand-over < 1 ms, query <= 2x) are printed PASS / FAIL, unchanged.
+  # Two arms, each profile in its own job (parallel): "stress" hands over a full capture every 0.25 s (about 240x
+  # production's full-capture rate) in bursts; "realistic" one every 5 s over longer segments (about 12x). The gates
+  # are the same for both and are reported for both; neither replaces the other.
   single-vps-bench:
+    name: single-vps-bench (${{ matrix.arm }}, ${{ matrix.profile }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arm: stress, profile: minimal, interval: "0.25", cycles: "200"}
+          - {arm: stress, profile: balanced, interval: "0.25", cycles: "200"}
+          - {arm: realistic, profile: minimal, interval: "5", cycles: "1500"}
+          - {arm: realistic, profile: balanced, interval: "5", cycles: "1500"}
     services:
       postgres:
         image: postgres:16
@@ -262,26 +274,19 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Protection and isolation tests (guard, telemetry, relay, worker under the guard, compose invariants)
         run: python -m pytest -q tests/test_single_vps_guard.py tests/test_single_vps_telemetry.py tests/test_single_vps_stack.py
-      - name: Single-VPS benchmark, MINIMAL and BALANCED, 5 runs each (interleaved blocks; medians)
+      - name: Single-VPS benchmark, ${{ matrix.arm }} arm, ${{ matrix.profile }}, 5 runs (interleaved blocks; medians)
         run: |
           nproc; grep -m1 "model name" /proc/cpuinfo || true; free -m; cat /proc/pressure/cpu || true
-          for prof in minimal balanced; do
-            for i in 1 2 3 4 5; do
-              python -m bench.single_vps_bench --profile $prof --cpus 0,1                 --scanner-db postgresql+asyncpg://ci:ci@localhost:5432/scanner                 --research-db postgresql+asyncpg://ci:ci@localhost:5433/research                 --scanner-redis redis://localhost:6379/0 --research-redis redis://localhost:6380/0                 --out "$GITHUB_WORKSPACE/svps_${prof}_$i.json" > /dev/null
-            done
+          for i in 1 2 3 4 5; do
+            python -m bench.single_vps_bench --profile ${{ matrix.profile }} --cpus 0,1               --capture-interval-s ${{ matrix.interval }} --cycles ${{ matrix.cycles }}               --scanner-db postgresql+asyncpg://ci:ci@localhost:5432/scanner               --research-db postgresql+asyncpg://ci:ci@localhost:5433/research               --scanner-redis redis://localhost:6379/0 --research-redis redis://localhost:6380/0               --out "$GITHUB_WORKSPACE/svps_${{ matrix.arm }}_${{ matrix.profile }}_$i.json" > /dev/null
           done
       - name: Acceptance gates (safety gates enforced; performance gates reported)
         run: |
-          status=0
-          for prof in minimal balanced; do
-            echo "== profile $prof"
-            python bench/compare_single_vps.py "$GITHUB_WORKSPACE"/svps_${prof}_*.json --enforce-safety               --json "$GITHUB_WORKSPACE/svps_${prof}_summary.json" || status=1
-          done
-          exit $status
+          python bench/compare_single_vps.py "$GITHUB_WORKSPACE"/svps_${{ matrix.arm }}_${{ matrix.profile }}_*.json             --enforce-safety --json "$GITHUB_WORKSPACE/svps_${{ matrix.arm }}_${{ matrix.profile }}_summary.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: single-vps-bench
+          name: single-vps-bench-${{ matrix.arm }}-${{ matrix.profile }}
           path: svps_*.json
           retention-days: 14
 

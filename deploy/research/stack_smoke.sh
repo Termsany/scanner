@@ -29,12 +29,13 @@ checks() {
   for s in research-postgres research-redis research-guard intel-worker; do
     c=$(cid $s); [ -n "$c" ] || fail "$s not running"
     read -r running restarts ro mem cpus shares oom priv caps <<<"$(docker inspect -f \
-      '{{.State.Running}} {{.RestartCount}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Memory}} {{.HostConfig.NanoCpus}} {{.HostConfig.CpuShares}} {{.HostConfig.OomScoreAdj}} {{.HostConfig.Privileged}} {{len .HostConfig.CapAdd}}' "$c")"
+      '{{.State.Running}} {{.RestartCount}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Memory}} {{.HostConfig.NanoCpus}} {{.HostConfig.CpuShares}} {{.HostConfig.OomScoreAdj}} {{.HostConfig.Privileged}} {{if .HostConfig.CapAdd}}{{len .HostConfig.CapAdd}}{{else}}0{{end}}' "$c")"
     [ "$running" = true ] || fail "$s not running"
     [ "$ro" = true ] || fail "$s root filesystem writable"
     [ "$mem" -gt 0 ] && [ "$cpus" -gt 0 ] || fail "$s without memory / CPU limit"
     [ "$shares" = 128 ] && [ "$oom" = 800 ] || fail "$s cpu_shares=$shares oom_score_adj=$oom"
     [ "$priv" = false ] || fail "$s privileged"
+    case "$s" in research-postgres|research-redis) ;; *) [ "$caps" = 0 ] || fail "$s adds capabilities";; esac
     docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' "$c" | grep -q docker.sock && fail "$s mounts the Docker socket"
     [ -z "$(docker port "$c")" ] || fail "$s publishes a port"
     pass "$s: running, restarts=$restarts, read-only, mem=$((mem/1048576))MB cpus=$(python3 -c "print($cpus/1e9)"), shares=128, oom_score_adj=800, no socket, no port"
@@ -99,8 +100,10 @@ drills() {
   docker compose "${F[@]}" start research-redis >/dev/null
   docker compose "${F[@]}" up -d --wait research-redis research-guard intel-worker >/dev/null
   pass "research Redis outage: worker stayed up (paused), recovered"
-  # 5. crash and recovery: SIGKILL the worker, the restart policy brings it back healthy
-  docker kill -s KILL "$(cid intel-worker)" >/dev/null
+  # 5. crash and recovery: SIGKILL the worker's process from the host (a crash, not a manual stop, so the restart
+  #    policy applies), and it comes back healthy
+  sudo kill -9 "$(docker inspect -f '{{.State.Pid}}' "$(cid intel-worker)")"
+  sleep 3
   for _ in $(seq 1 90); do
     [ "$(docker inspect -f '{{.State.Running}}' "$(cid intel-worker)")" = true ] && break; sleep 1
   done
@@ -108,7 +111,7 @@ drills() {
   pass "worker crash: restarted ($(docker inspect -f '{{.RestartCount}}' "$(cid intel-worker)") restart)"
   # 6. memory limit violation: an allocation beyond the container limit is stopped inside the container
   set +e
-  docker compose "${F[@]}" exec -T intel-worker python -c "x = bytearray(900 * 1024 * 1024); print('allocated')"
+  docker compose "${F[@]}" exec -T intel-worker python -c "x = b'\x01' * (900 << 20); print('allocated', len(x))"
   rc=$?; set -e
   [ $rc -ne 0 ] || fail "900 MB allocated inside a 576 MB container"
   pass "memory limit enforced (allocation failed with exit $rc; host unaffected)"
