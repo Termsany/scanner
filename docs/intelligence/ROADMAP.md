@@ -118,7 +118,9 @@ No accuracy claim until then.
   - nothing on the VPS;
   - the exporter and the hand-over are production-side proposals;
   - Smart Money and early-discovery table sizes are estimates;
-  - the ≤ 5 % scanner p95 gate is not shown on CI runners (see the performance report);
+  - the ≤ 5 % scanner p95 gate is not robustly shown on CI runners: at about 12× production's capture rate the gated
+    figure passes (4.1 % MINIMAL, 2.2 % BALANCED) but the per-block figures are 6–10 %; under 240× bursts it fails
+    (about 65 %). A blocker for Stage D, not for Stages A–C (see the performance report);
   - EXTENDED does not fit the 5 GB budget.
 * **Next, in order:** owner review → Stage A approval → Stages A–G, one approval each
   ([SINGLE_VPS_DEPLOYMENT_RUNBOOK.md](SINGLE_VPS_DEPLOYMENT_RUNBOOK.md)).
