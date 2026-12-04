@@ -98,6 +98,9 @@ async def run(a) -> dict:
                                            "intel_publisher_metrics_s": 15.0})
     pub = Publisher(sbus, st)
     rc = RemoteCapture(st, pub)
+    # built before measuring: in production the scanner already holds the cycle's data; what it pays is the
+    # hand-over (submit) and the publisher task's encode + XADD on its loop, both inside the measurement
+    caps = [cycle(5000 + i, rng) for i in range(expect)]
     pub_task = asyncio.create_task(pub.run_forever())
     sc = Scanner(sf, rng)
     mon = asyncio.create_task(sc.lag_monitor())
@@ -130,7 +133,7 @@ async def run(a) -> dict:
             if time.perf_counter() >= next_sub and in_block < per_block:
                 in_block += 1
                 h = time.perf_counter()
-                rc.submit(cycle(5000 + submitted, rng))
+                rc.submit(caps[submitted])
                 hand.append((time.perf_counter() - h) * 1e6)
                 submitted += 1
                 next_sub += a.capture_interval_s
@@ -146,7 +149,7 @@ async def run(a) -> dict:
                        "idle": idle, "busy": busy})
     # make sure everything submitted arrives (or is accounted for as a drop)
     while submitted < expect:
-        rc.submit(cycle(5000 + submitted, rng))
+        rc.submit(caps[submitted])
         submitted += 1
     await pub.flush()
     io1 = await db_io(eng)

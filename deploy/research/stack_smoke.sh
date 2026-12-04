@@ -9,7 +9,7 @@
 set -euo pipefail
 P=${P:-sirb-research}
 MODE=${1:-checks}
-F=(-p "$P" -f docker-compose.research.yml)
+F=(-p "$P" -f docker-compose.research.yml --env-file "${ENV_FILE:-.env.research}")
 TDIR=${RESEARCH_TELEMETRY_DIR:-/var/lib/sirb-research/telemetry}
 pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; exit 1; }
