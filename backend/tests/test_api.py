@@ -665,6 +665,46 @@ def test_price_orders_place_list_and_cancel(monkeypatch):
     live_api._fails.clear()
 
 
+def test_price_orders_are_refused_while_buys_are_paused(monkeypatch):
+    import asyncio as _a
+
+    from app.api import live as live_api
+    from app.db import SessionLocal
+    from app.live import set_paused
+
+    s = get_settings()
+    live_api._fails.clear()
+    monkeypatch.setattr(s, "live_dashboard_password", "pw-ord2")
+    monkeypatch.setattr(s, "live_mode", "dry")
+    mint = "HuN5y4fJU7LNkaPjV9LhxkY7LUwpynW7yhL4qoVhpump"
+
+    async def meta(http, mints):
+        return {mint: {"symbol": "HUN", "price": 1.3}}
+
+    async def pause(v):
+        async with SessionLocal() as ss:
+            await set_paused(ss, v)
+            await ss.commit()
+
+    monkeypatch.setattr(live_api, "token_meta", meta)
+    h = {"X-Live-Password": "pw-ord2"}
+    body = {"account": "main", "mint": mint, "condition": "below", "trigger_price": 1.0, "amount_usd": 20}
+    with TestClient(app) as c:
+        r = c.post("/api/live/orders", json=body, headers=h)
+        assert r.status_code == 200, r.text
+        oid = r.json()["order"]["id"]
+        _a.run(pause(True))
+        try:
+            r = c.post("/api/live/orders", json=body, headers=h)
+            assert r.status_code == 409 and "paused" in r.json()["detail"]
+            # cancelling still works while paused
+            assert c.post(f"/api/live/orders/{oid}/cancel", headers=h).status_code == 200
+        finally:
+            _a.run(pause(False))
+        assert c.post("/api/live/orders", json=body, headers=h).status_code == 200
+    live_api._fails.clear()
+
+
 def test_scorecard_lists_copied_wallets_and_scores_an_address(monkeypatch):
     from cryptography.fernet import Fernet
 

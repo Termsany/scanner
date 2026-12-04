@@ -748,8 +748,14 @@ async def place_order(body: OrderIn, request: Request, session: Session, _: Auth
     if mode is None:
         raise HTTPException(400, "Copy trading is off on the server")
     st = await live_status(session, s)
-    if not any(a["name"] == body.account for a in st["accounts"]):
+    acct = next((a for a in st["accounts"] if a["name"] == body.account), None)
+    if acct is None:
         raise HTTPException(404, "No such account")
+    from app.orders import buy_block
+
+    why = await buy_block(session, body.account, bool(acct.get("paused")))
+    if why:
+        raise HTTPException(409, f"No new price orders while buys are blocked: {why}")
     http: httpx.AsyncClient = request.app.state.http
     mint = body.mint.strip()
     from app.orders import MINT_RE
