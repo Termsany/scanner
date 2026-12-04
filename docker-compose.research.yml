@@ -185,7 +185,7 @@ services:
     # the heartbeat file's age, checked by the shell: starting Python every 30 s cost about 3 % of a vCPU at OFF
     # (Stage A). The limit is app.intel.worker.health_check's: 3 heartbeats (INTEL_WORKER_HEARTBEAT_S 10) + 5 s.
     healthcheck:
-      test: ["CMD-SHELL", "test $$(( $$(date +%s) - $$(stat -c %Y /tmp/worker.hb) )) -le 35"]
+      test: ["CMD-SHELL", "t=$$(stat -c %Y /tmp/worker.hb) || exit 1; test $$(( $$(date +%s) - t )) -le 35"]
       interval: 30s
       timeout: 5s
       retries: 3
