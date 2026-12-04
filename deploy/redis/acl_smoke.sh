@@ -117,11 +117,12 @@ n=$($DC logs api worker intel-worker 2>&1 | grep -c "NOPERM" || true)
 
 if [ "$FAIL_CLOSED" != 1 ]; then echo "all Redis isolation / ACL checks passed (fail-closed checks skipped)"; exit 0; fi
 
+# (6 and 7 read the result line, not the last line: the limiter's error log can land after it in the pipe)
 # 6. fail closed: with a wrong password the sign-in limiter answers 503 instead of running without limits
 sudo sh -c "printf wrong-password > $SECRETS_DIR/redis_api.pw"
 $DC up -d --no-deps --force-recreate api >/dev/null 2>&1
 sleep 8
-res=$($DC exec -T api python - <<'PY' 2>&1 | tail -1
+res=$($DC exec -T api python - <<'PY' 2>&1 | awk '/^(REFUSED|ALLOWED|DENIED)/{r=$0} {l=$0} END{print (r != "" ? r : l)}'
 import asyncio
 from fastapi import HTTPException
 from app import users
@@ -140,7 +141,7 @@ PY
 
 # 7. fail closed, research: with a wrong password the research worker is refused; with no usable password file it
 #    refuses to start (exit 78) instead of connecting as nobody
-res=$($DC exec -T intel-worker python - <<'PY' 2>&1 | tail -1
+res=$($DC exec -T intel-worker python - <<'PY' 2>&1 | awk '/^(REFUSED|ALLOWED|DENIED)/{r=$0} {l=$0} END{print (r != "" ? r : l)}'
 import asyncio, os, tempfile
 import redis.asyncio as aioredis
 from app.config import redis_dsn
