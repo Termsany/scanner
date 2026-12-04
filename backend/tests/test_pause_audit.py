@@ -89,6 +89,8 @@ def test_dashboard_pause_switch_and_account_pause_are_audited(monkeypatch):
     monkeypatch.setattr(s, "live_key_encryption_key", Fernet.generate_key().decode())
     h = {"X-Live-Password": "pw-audit"}
     with TestClient(app) as c:
+        # start from a known state: other tests share the global flag
+        assert c.post("/api/live/pause", json={"paused": False}, headers=h).status_code == 200
         before = len(asyncio.run(_rows("pause_global")))
         assert c.post("/api/live/pause", json={"paused": True}, headers=h).status_code == 200
         assert c.post("/api/live/pause", json={"paused": False}, headers=h).status_code == 200
