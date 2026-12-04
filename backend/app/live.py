@@ -2000,8 +2000,27 @@ async def is_paused(session: AsyncSession) -> bool:
     return (await _get(session, PAUSED)) == "1"
 
 
-async def set_paused(session: AsyncSession, paused: bool) -> None:
+async def set_paused(session: AsyncSession, paused: bool, *, actor: str = "system", source: str = "internal",
+                     ip: str = "") -> bool:
+    """Set the global buy pause and write who did it to the audit log (same transaction: the caller commits both).
+    Returns the previous state. Every call is recorded, a no-op too, so the log shows each press."""
+    before = await is_paused(session)
     await _put(session, PAUSED, "1" if paused else "0")
+    from app.users import audit
+
+    await audit(session, actor, "pause_global", "live", {"before": before, "after": bool(paused), "source": source}, ip)
+    return before
+
+
+async def audit_account_pause(session: AsyncSession, account: str, before: bool | None, after: bool | None, *,
+                              actor: str, source: str, ip: str = "") -> None:
+    """One audit row when an account's own buy pause changes (no row when it stays the same)."""
+    if after is None or bool(before) == bool(after):
+        return
+    from app.users import audit
+
+    await audit(session, actor, "pause_account", account,
+                {"before": bool(before), "after": bool(after), "source": source}, ip)
 
 
 async def request_manual_sell(session: AsyncSession, position_id: int, share: float) -> tuple[bool, str]:
