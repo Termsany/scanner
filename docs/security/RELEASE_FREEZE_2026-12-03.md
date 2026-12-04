@@ -1,5 +1,12 @@
 # Release freeze (2026-12-03): candidates, blockers, recommendation
 
+> **Final (2026-12-04): the release SHA is `8be7eff22e88659b0e486f173041d5d706c3ac3a`** (`main`): `69f9d72` + the
+> merge of PR #9 (SOL price cache; identical to `1c67dba` on the research branch, same patch-id). PRs #2–#9 are
+> merged; no pull request is open. Main CI run 47163460791: backend, frontend, compose-smoke green. **`9e82392`
+> stays the documented fallback**, with its Redis limitation (no authentication, every container reaches every
+> key). Below, "`69f9d72`" reads as `8be7eff` for everything except PR #9. The next approval is the owner
+> checklist, then Block 1 (OWNER_APPROVAL_8be7eff.md).
+
 **Status: assessment only.** Nothing was deployed and the VPS was not touched. No production database was
 accessed, no real transaction was made, and quote enforcement stays off. No PR was merged into `main` for this
 freeze; the open PRs below wait for the owner.
@@ -41,8 +48,11 @@ freeze; the open PRs below wait for the owner.
 
 **For a production dry deployment of either candidate** (unchanged from the existing runbook, each one the
 owner's approval):
-1. Owner checklist: admin 2FA and a passkey enrolled on production (OWNER_ACCOUNT_CHECKLIST.md). For `69f9d72`,
-   also make a recovery-code set and store it offline.
+1. Owner checklist: admin 2FA and a passkey enrolled on production (OWNER_ACCOUNT_CHECKLIST.md). The
+   recovery-code set is made **after** the deploy (runbook Block 4b): f681301 has no such feature.
+1b. Trading state before dry (runbook Block 1b): buys paused; every open live position closed or knowingly held
+   unmanaged (a dry engine never trades live positions); no queued manual sell; no withdrawal in flight;
+   `ETH_TRADER_MODE=off`.
 2. Block 1: fresh backup, restore test, R2 check.
 3. The deploy itself (Blocks 2–4), in dry mode.
 
@@ -52,18 +62,17 @@ owner's approval):
 5. The runbook's Redis smoke lines use the ACL users (REDIS_ACL.md, Migration).
 
 **Not a blocker, but open:**
-- **PR #9** (`fix/sol-price-cache`): an unset SOL price counted as cached on a host booted less than a minute ago,
+- **PR #9** (`fix/sol-price-cache`), **merged 2026-12-04 (in `8be7eff`)**: an unset SOL price counted as cached on a host booted less than a minute ago,
   and a buy divided by zero. It is present in both candidates. In production it can only hit a buy in the first
   minute after a host reboot (container clocks are the host's uptime), and that buy then fails before anything is
-  signed or sent. It caused the intermittent `test_live` CI failure. Recommended before the live canary; needs the
-  owner's approval to merge.
+  signed or sent. It caused the intermittent `test_live` CI failure. Merged with the owner's approval (`8be7eff`).
 
 **Not in this release (unchanged):** `LIVE_QUOTE_CHECK=enforce`; `rotate-keys --apply`; the research worker
 (nothing from `feature/alpha-intelligence-v2` goes to production).
 
 ## Recommendation
 
-**Production release target: `69f9d72`** (plus PR #9 if the owner approves it first; otherwise `69f9d72` as is).
+**Production release target: `8be7eff`** (= `69f9d72` + PR #9, final).
 
 - **Migration risk is modest and fully reversible.** One manual step (the secrets), one short postgres restart
   from the network change, one additive table. No data migration, nothing altered or dropped.
@@ -78,7 +87,7 @@ owner's approval):
 
 | Decision | Verdict | Why |
 |---|---|---|
-| **Production dry deployment of `69f9d72`** | **GO, pending the owner's approvals 1–5 above** | CI green on `69f9d72` including compose-smoke (the real compose file with every Redis ACL and network check); migration additive; rollback to `9e82392` without a data step. Nothing here deploys it. |
+| **Production dry deployment of `8be7eff`** | **GO, pending the owner's approvals (1, 1b–5 above)** | CI green on `69f9d72` including compose-smoke (the real compose file with every Redis ACL and network check); migration additive; rollback to `9e82392` without a data step. Nothing here deploys it. |
 | Production dry deployment of `9e82392` | GO (fallback) | Unchanged from its runbook. |
 | Live trading after the dry stage | NO-GO for now | Needs 24–48 h of dry, then the one-account live canary (runbook Block 7), each separately approved. |
 | **Research Stage A (staging)** | **GO for staging, pending the owner's approval and provisioning** | The integrated branch passes CI (below), including the full compose stack with the Redis ACLs on and the research worker under its own `intel` user; the Stage A preflight now also enforces the Redis ACL layout and staging's own secrets. Stage A runs with every research flag off. Not provisioned yet: needs a host, `.env.staging`, `secrets-staging` and the owner's approval (STAGE_A_RUNBOOK.md §9). |

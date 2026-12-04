@@ -1,4 +1,4 @@
-# Owner checklist before the security release
+# Owner checklist for the release `8be7eff`
 
 Do this **before** the deploy. After the deploy, every admin endpoint refuses a session without a second factor
 (`ADMIN_REQUIRE_2FA=true`).
@@ -16,8 +16,11 @@ Do this **before** the deploy. After the deploy, every admin endpoint refuses a 
 - [ ] Sign out, then sign in with the passkey alone. It must work.
 - [ ] Optional: a second passkey (a hardware key kept offline).
 
-## 3. Recovery codes: **the app has none** (gap)
-The app does not issue printable recovery codes. Until it does, recovery depends on three things:
+## 3. Recovery codes: only **after** the deploy of `8be7eff`
+Production today (f681301) has no recovery codes, so this cannot be done before the deploy. Right after the deploy
+(runbook Block 4b): Account menu → **Two-step codes** → **Recovery codes** → make a set of 10, shown once, and
+store it offline (not on the TOTP phone). Each code works once, at admin sign-in or to turn two-step codes off. A
+new set replaces the old one. Until then, and as the fallback afterwards, recovery depends on three things:
 
 1. **A second TOTP device** (§1) and **a passkey** (§2). Any one of the three is enough to sign in.
 2. **Shell recovery** on the server, when every factor is lost:
@@ -26,7 +29,7 @@ The app does not issue printable recovery codes. Until it does, recovery depends
 3. Write down where each factor lives (which phone, which key, which password manager entry). **Never** write down
    the TOTP secret or a password in plain text.
 
-Follow-up (separate PR): one-time recovery codes, hashed at rest, shown once, and each usable once.
+Recovery codes arrived in PR #6 (in `8be7eff`): hashed at rest, shown once, each usable once (RECOVERY_CODES.md).
 
 ## 4. Telegram owner
 - [ ] Check `TELEGRAM_CHAT_ID` in `backend/.env`. Look at its **sign** only; do not paste the value anywhere.
@@ -37,6 +40,11 @@ Follow-up (separate PR): one-time recovery codes, hashed at rest, shown once, an
 - [ ] After the deploy: `/live` from the owner chat answers. From another account or chat it is refused.
 
 ## 5. Also before the deploy
+- [ ] **Trading state** (runbook Block 1b): pause buys (`/live off`); decide for every open **live** position
+      whether to close it while still live or hold it unmanaged through the dry stage; no queued manual sell; no
+      withdrawal in flight; tell users that withdrawals pause during the dry stage.
+- [ ] **ETH trader:** it will be set to `off` for the dry deployment. Know whether it is `live` today (check the
+      setting's **name and mode** only), and if so, its open positions follow the same rule.
 - [ ] **`BACKUP_PASSPHRASE`:** you hold a copy **off the server** (password manager). Without it, no backup can
       be opened.
 - [ ] **Old key copies:** `backend/.env.bak-*` files on the server hold older keys. Decide whether to move them
