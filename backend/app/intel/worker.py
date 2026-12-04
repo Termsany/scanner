@@ -45,6 +45,11 @@ log = logging.getLogger("intel.worker")
 
 EX_CONFIG = 78
 
+# research workload of each stream and job (app.intel.guard.WORKLOADS); the guard's level decides which may run
+STREAM_WORKLOAD = {"capture": "capture", "tap": "early"}
+JOB_WORKLOAD = {"outcomes": "outcomes", "daily": "maintenance", "smart_money": "smart_money", "early": "early",
+                "alpha_v2": "alpha_v2"}
+
 
 @dataclass
 class Job:
@@ -107,6 +112,14 @@ class ResearchWorker:
         self._alert_at: dict[str, float] = {}
         self.gates: dict[str, Any] | None = None       # last app.intel.health.evaluate result
         self._gates_at = -1e9
+        # single-VPS research stack: the research guard's decision (app.intel.guard), skips per workload
+        self.guard: dict[str, Any] | None = None
+        self._guard_at = -1e9
+        self.skips: dict[str, int] = {}
+        self._skips_noted: dict[str, int] = {}
+        self._skip_note_at = -1e9
+        self.governors: list[Any] = []
+        self._base_quota: float | None = None
         self.consumers = {
             "capture": Consumer(bus, settings, "capture", self.handle_capture, consumer=self.consumer,
                                 on_gap=self.on_gap, load_cp=self.load_cp, save_cp=self.save_cp),
@@ -210,9 +223,77 @@ class ResearchWorker:
         try:
             v = await self.bus.get(f"{self.prefix}:control")
         except Exception:
-            return self.health.paused
+            v = b"paused" if self.guard_required() else None    # research Redis down: fail safe in the stack
+            if v is None:
+                return self.health.paused
         self.health.paused = (v or b"").decode() == "paused"
+        if not self.health.paused and self.guard_required():
+            g = await self.guard_view()
+            self.health.paused = g.get("level_n") == 3
         return self.health.paused
+
+    # ---- single-VPS guard ---------------------------------------------------------------------------------------
+    def guard_required(self) -> bool:
+        return bool(getattr(self.s, "intel_guard_required", False))
+
+    async def guard_view(self) -> dict[str, Any]:
+        """The guard's decision as this worker applies it (app.intel.guard.worker_view): missing, unreadable or
+        stale means PAUSE. Read at most once a second."""
+        from app.intel.guard import worker_view
+
+        if self.guard is not None and time.monotonic() - self._guard_at < 1.0:
+            return self.guard
+        self._guard_at = time.monotonic()
+        raw = None
+        try:
+            raw = await self.bus.get(f"{self.prefix}:guard")
+            d = json.loads(raw) if raw else None
+        except Exception:
+            d = None
+        self.guard = worker_view(d, time.time(), float(getattr(self.s, "intel_guard_stale_s", 60.0)))
+        self._scale_cpu(float(self.guard.get("cpu_scale") or 0.0))
+        return self.guard
+
+    def _scale_cpu(self, scale: float) -> None:
+        b = _budget()
+        if b is None:
+            return
+        if self._base_quota is None:
+            self._base_quota = b.quota
+        b.quota = max(0.05, self._base_quota * scale) if scale > 0 else max(0.05, self._base_quota * 0.25)
+
+    async def workload_allowed(self, workload: str) -> bool:
+        if not self.guard_required():
+            return True
+        g = await self.guard_view()
+        return workload in (g.get("allowed") or [])
+
+    def note_skip(self, workload: str, n: int = 1) -> None:
+        self.skips[workload] = self.skips.get(workload, 0) + n
+
+    async def flush_skips(self, force: bool = False) -> dict[str, int] | None:
+        """Every skip is counted; the counts since the last note are written once a minute (`research_skipped`)."""
+        if not force and time.monotonic() - self._skip_note_at < 60:
+            return None
+        new = {k: v - self._skips_noted.get(k, 0) for k, v in self.skips.items() if v - self._skips_noted.get(k, 0)}
+        if not new:
+            return None
+        from app.intel.store import dq
+
+        try:
+            async with self.sf() as session:
+                dq(session, "research_skipped", provider="research_worker", count=sum(new.values()),
+                   detail={"skipped": new, "guard_level": (self.guard or {}).get("level"),
+                           "reasons": (self.guard or {}).get("reasons"),
+                           "note": "postponed by the research guard; stream entries wait (bounded) or are "
+                                   "recorded as gaps; nothing is dropped silently"})
+                await session.commit()
+        except Exception:
+            log.debug("could not record skips", exc_info=True)
+            return None
+        self._skip_note_at = time.monotonic()
+        self._skips_noted = dict(self.skips)
+        return new
 
     async def db_ping_ms(self) -> float | None:
         from sqlalchemy import text
@@ -372,7 +453,16 @@ class ResearchWorker:
             "publisher": self.health.publisher,
             "resources": {**(getattr(self, "resources", None) or {}),
                           "cpu_budget": (_budget().snapshot() if _budget() else None)},
+            "guard": {k: (self.guard or {}).get(k) for k in ("level", "allowed", "reasons", "fail_safe", "profile")}
+            if self.guard_required() else None,
+            "skips": dict(self.skips),
+            "providers": self.provider_status(),
         }
+
+    def provider_status(self) -> dict[str, Any]:
+        from app.intel.provider_budget import quota_share
+
+        return {"max_share": quota_share(self.governors), "governors": [g.snapshot() for g in self.governors]}
 
     async def beat(self) -> None:
         self.health.beats += 1
@@ -381,6 +471,7 @@ class ResearchWorker:
         hb = float(self.s.intel_worker_heartbeat_s)
         try:
             await self.bus.set(f"{self.prefix}:worker:hb:{self.consumer}", json.dumps(st).encode(), ttl_s=hb * 3)
+            await self.bus.set(f"{self.prefix}:worker:status", json.dumps(st, default=str).encode(), ttl_s=hb * 3)
         except Exception:
             log.debug("heartbeat to redis failed", exc_info=True)
         try:
@@ -410,6 +501,9 @@ class ResearchWorker:
                 break
             if not self.wants(kind):
                 continue
+            if not await self.workload_allowed(STREAM_WORKLOAD.get(kind, kind)):
+                self.note_skip(STREAM_WORKLOAD.get(kind, kind))
+                continue
             n += await c.poll(count=10, block_ms=block_ms if n == 0 else 0)
         return n
 
@@ -417,12 +511,15 @@ class ResearchWorker:
         while not self.stop_event.is_set():
             try:
                 if await self.paused():
+                    await self.flush_skips()
                     await self._sleep(1.0)
                     continue
                 if not any(self.wants(k) for k in self.consumers):
                     await self._sleep(5.0)
                     continue
-                await self.consume_once()
+                if await self.consume_once() == 0 and self.guard_required():
+                    await self.flush_skips()
+                    await self._sleep(0.5)
                 b = _budget()
                 if b is not None:
                     await b.wait()
@@ -438,7 +535,25 @@ class ResearchWorker:
         if not due:
             return []
         if await self.paused():
+            for j in due:
+                j.skipped += 1
+                j.next_at = now + min(j.interval_s, 30.0)
+                self.note_skip(JOB_WORKLOAD.get(j.name, j.name))
+            await self.flush_skips()
             return []
+        if self.guard_required():
+            keep = []
+            for j in due:
+                if await self.workload_allowed(JOB_WORKLOAD.get(j.name, j.name)):
+                    keep.append(j)
+                else:
+                    j.skipped += 1
+                    j.next_at = now + min(j.interval_s, 30.0)
+                    self.note_skip(JOB_WORKLOAD.get(j.name, j.name))
+            await self.flush_skips()
+            due = keep
+            if not due:
+                return []
         reason = await self.throttle_reason()
         self.health.throttled = reason
         if reason:
@@ -623,6 +738,12 @@ async def _main() -> int:
     s = _isolate_settings()
     from app.intel import resources
 
+    if bool(getattr(s, "intel_guard_required", False)):
+        # single-VPS research stack: the profile decides every research flag and budget (app.intel.guard)
+        from app.intel.guard import profile_settings
+
+        s = s.model_copy(update=profile_settings(s.intel_research_profile))
+        log.info("research profile %s (guard required)", s.intel_research_profile)
     s, res_report = resources.apply(s)
     if res_report["cpu_quota"] > 0 and str(s.intel_offload) == "process":
         # a pool process's CPU is not this process's CPU: run research inline so the budget bounds all of it
@@ -650,6 +771,14 @@ async def _main() -> int:
     cache = Cache(s.redis_url, settings=s)
     http = Http(s)
     worker = ResearchWorker(s, bus, sf, jobs=default_jobs(s, sf, cache, DexScreenerClient(http)))
+    if bool(getattr(s, "intel_guard_required", False)):
+        from app.intel.provider_budget import Governor
+
+        for j in worker.jobs:
+            eng = getattr(j.run, "__self__", None)
+            if j.name == "outcomes" and eng is not None and hasattr(eng, "governor"):
+                eng.governor = Governor.for_provider("dexscreener")
+                worker.governors.append(eng.governor)
     worker.resources = res_report
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):

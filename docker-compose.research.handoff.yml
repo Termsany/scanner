@@ -1,0 +1,50 @@
+# Stage D only (owner approval; needs production to publish research hand-overs, a production change that is a
+# PROPOSAL in SINGLE_VPS_ARCHITECTURE.md). Adds the one-way relay: the only research container on production's
+# internal data network, signed in to production Redis as its research ACL user (keys sirb:intel:*, intel:budget:*,
+# gecko:*; no pub/sub, no admin). It copies the hand-over streams into the research Redis and never writes
+# production data.
+#   docker compose -p sirb-research -f docker-compose.research.yml -f docker-compose.research.slice.yml \
+#     -f docker-compose.research.handoff.yml --env-file .env.research up -d research-relay
+networks:
+  prod-data:
+    external: true
+    name: ${PROD_DATA_NETWORK:-alpha-scanner_data}
+
+secrets:
+  prod_redis_research:
+    file: ./secrets-research/prod_redis_relay.pw
+
+services:
+  research-relay:
+    build: ./backend
+    command: ["python", "-m", "app.intel.relay"]
+    environment:
+      REDIS_URL: redis://research-redis:6379/0
+      REDIS_USERNAME: relay
+      REDIS_PASSWORD_FILE: /run/secrets/redis_password
+      RELAY_SOURCE_REDIS_URL: redis://redis:6379/0
+      RELAY_SOURCE_REDIS_USERNAME: ${PROD_RELAY_REDIS_USER:-intel}
+      RELAY_SOURCE_REDIS_PASSWORD_FILE: /run/secrets/prod_redis_research
+      INTEL_BUS_PREFIX: sirb:intel
+      INTEL_RELAY_MAX_BACKLOG_CAPTURE: "200"
+      INTEL_RELAY_MAX_BACKLOG_TAP: "300"
+      LOG_LEVEL: ${RESEARCH_LOG_LEVEL:-INFO}
+    secrets:
+      - {source: redis_relay, target: redis_password}
+      - {source: prod_redis_research, target: prod_redis_research}
+    networks: [research-data, prod-data]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: ["/tmp:size=8m"]
+    cpus: 0.1
+    mem_limit: 128m
+    memswap_limit: 128m
+    pids_limit: 32
+    cpu_shares: 128
+    oom_score_adj: 800
+    cgroup_parent: sirb-research.slice
+    logging: {driver: local, options: {max-size: "10m", max-file: "3"}}
+    depends_on:
+      research-redis: {condition: service_healthy}
+    restart: unless-stopped

@@ -1,0 +1,11 @@
+# VPS only: every research container in the sirb-research.slice systemd slice (deploy/research/sirb-research.slice),
+# which caps the WHOLE research stack at 0.75 vCPU, 1280 MB (no swap), IO weight 10 and 256 tasks, on top of the
+# per-container limits. CI has no such slice, so this file is not used there.
+#   docker compose -p sirb-research -f docker-compose.research.yml -f docker-compose.research.slice.yml \
+#     --env-file .env.research up -d
+services:
+  research-postgres: {cgroup_parent: sirb-research.slice}
+  research-redis: {cgroup_parent: sirb-research.slice}
+  research-init: {cgroup_parent: sirb-research.slice}
+  research-guard: {cgroup_parent: sirb-research.slice}
+  intel-worker: {cgroup_parent: sirb-research.slice}

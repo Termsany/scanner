@@ -289,6 +289,24 @@ class OutcomeTracker:
         self.session_factory = session_factory
         self.price_fetch = price_fetch
         self.budget = RequestBudget(per_minute=settings.intel_outcome_requests_per_minute)
+        # single-VPS research stack: the static DexScreener allocation and a circuit breaker (provider_budget.py);
+        # None elsewhere (the budget above is then the only bound, as before)
+        self.governor: Any = None
+
+    async def _fetch(self, chain: str, addrs: list[str]) -> dict[str, Any]:
+        """One budgeted price request. Raises on any refusal or error (the caller records it as a gap)."""
+        if self.governor is not None:
+            self.governor.acquire()             # never waits: refused -> BreakerOpen / QuotaRefused
+        await self.budget.take()
+        try:
+            got = await self.price_fetch(chain, addrs)
+        except Exception as e:
+            if self.governor is not None:
+                self.governor.breaker.failure(rate_limited="429" in repr(e) or "RateLimited" in type(e).__name__)
+            raise
+        if self.governor is not None:
+            self.governor.breaker.success()
+        return got
 
     async def run_once(self, now: datetime | None = None) -> dict[str, int]:
         """Three phases, each in short transactions: read what to price; fetch prices with no transaction open
@@ -333,19 +351,37 @@ class OutcomeTracker:
             for i in range(0, len(addrs), 30):
                 batch = addrs[i:i + 30]
                 err = None
+                unconfirmed: list[str] = []
                 try:
-                    await self.budget.take()
-                    got = await self.price_fetch(chain, batch)      # no transaction is open here
+                    got = await self._fetch(chain, batch)           # no transaction is open here
                 except Exception as e:
                     stats["errors"] += 1
                     got, err = None, e
+                if got is not None:
+                    # A batch answer can leave a live token out. "Not present" is only recorded when a second,
+                    # single-purpose ask confirms it; if that ask is refused or fails, nothing is recorded for those
+                    # tokens (a gap, never a vanished market: missing data is not a negative outcome).
+                    missing = [a for a in batch if (got.get(a) or {}).get("price") is None]
+                    if missing:
+                        try:
+                            again = await self._fetch(chain, missing)
+                            got = {**got, **{a: v for a, v in again.items() if v}}
+                        except Exception:
+                            unconfirmed = [a for a in missing if (got.get(a) or {}).get("price") is None]
                 async with intel_slot(self.settings), self.session_factory() as session:
                     if got is None:
                         dq(session, "provider_error", provider="dexscreener", chain=chain,
-                           detail={"error": repr(err)[:200]})
+                           detail={"error": repr(err)[:200], "tokens_unpriced": len(batch)})
                     else:
                         rows = []
+                        if unconfirmed:
+                            stats["unconfirmed"] = stats.get("unconfirmed", 0) + len(unconfirmed)
+                            dq(session, "outcome_unconfirmed_absent", provider="dexscreener", chain=chain,
+                               count=len(unconfirmed), detail={"tokens": unconfirmed[:30],
+                                                               "note": "absence not confirmed; no row written"})
                         for a in batch:
+                            if a in unconfirmed:
+                                continue
                             g = got.get(a)
                             present = g is not None and g.get("price") is not None
                             stats["priced" if present else "absent"] += 1

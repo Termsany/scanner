@@ -213,3 +213,109 @@ jobs:
         run: |
           docker compose -p smoke logs --tail 60 redis api worker intel-worker dashboard || true
           docker compose -p smoke down -v || true
+
+  # Single-VPS research stack (docs/intelligence/SINGLE_VPS_ARCHITECTURE.md): the scanner's PostgreSQL / Redis and
+  # the research stack's OWN PostgreSQL / Redis, all four pinned to cores 0-1 with the benchmark itself (an emulated
+  # 2-vCPU host; the research containers get the research stack's limits). Synthetic; repeated runs; interleaved
+  # idle / busy blocks. Safety gates (no silent loss, bounded queues, no worker crash, RSS under the limit) fail the
+  # job; the performance gates (p95 <= 5 %, hand-over < 1 ms, query <= 2x) are printed PASS / FAIL, unchanged.
+  single-vps-bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env: {POSTGRES_USER: ci, POSTGRES_PASSWORD: ci, POSTGRES_DB: scanner}
+        ports: ["5432:5432"]
+        options: >-
+          --cpuset-cpus 0,1
+          --health-cmd "pg_isready -U ci" --health-interval 5s --health-timeout 5s --health-retries 20
+      research-postgres:
+        image: postgres:16
+        env: {POSTGRES_USER: ci, POSTGRES_PASSWORD: ci, POSTGRES_DB: research}
+        ports: ["5433:5432"]
+        options: >-
+          --cpuset-cpus 0,1 --cpus 0.25 --cpu-shares 128 --memory 320m --memory-swap 320m
+          --health-cmd "pg_isready -U ci" --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --cpuset-cpus 0,1
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 20
+      research-redis:
+        image: redis:7
+        ports: ["6380:6379"]
+        options: >-
+          --cpuset-cpus 0,1 --cpus 0.1 --cpu-shares 128 --memory 96m --memory-swap 96m
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Protection and isolation tests (guard, telemetry, relay, worker under the guard, compose invariants)
+        run: python -m pytest -q tests/test_single_vps_guard.py tests/test_single_vps_telemetry.py tests/test_single_vps_stack.py
+      - name: Single-VPS benchmark, MINIMAL and BALANCED, 5 runs each (interleaved blocks; medians)
+        run: |
+          nproc; grep -m1 "model name" /proc/cpuinfo || true; free -m; cat /proc/pressure/cpu || true
+          for prof in minimal balanced; do
+            for i in 1 2 3 4 5; do
+              python -m bench.single_vps_bench --profile $prof --cpus 0,1                 --scanner-db postgresql+asyncpg://ci:ci@localhost:5432/scanner                 --research-db postgresql+asyncpg://ci:ci@localhost:5433/research                 --scanner-redis redis://localhost:6379/0 --research-redis redis://localhost:6380/0                 --out "$GITHUB_WORKSPACE/svps_${prof}_$i.json" > /dev/null
+            done
+          done
+      - name: Acceptance gates (safety gates enforced; performance gates reported)
+        run: |
+          status=0
+          for prof in minimal balanced; do
+            echo "== profile $prof"
+            python bench/compare_single_vps.py "$GITHUB_WORKSPACE"/svps_${prof}_*.json --enforce-safety               --json "$GITHUB_WORKSPACE/svps_${prof}_summary.json" || status=1
+          done
+          exit $status
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: single-vps-bench
+          path: svps_*.json
+          retention-days: 14
+
+  # The research stack started for real with docker-compose.research.yml: isolation checks, then protection drills
+  # (stale telemetry, guard loss, Redis outage, worker crash, memory and CPU limits). Its own throwaway secrets; no
+  # production file, network or credential exists on the runner.
+  research-stack-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RESEARCH_TELEMETRY_DIR: ${{ github.workspace }}/telemetry
+      RESEARCH_GUARD_COOLDOWN_S: "5"
+      RESEARCH_GUARD_RECOVER_SAMPLES: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Research secrets and env for this run only; preflight on the rendered file
+        run: |
+          sudo bash deploy/research/make_secrets.sh
+          sudo chown "$(id -u)" .env.research
+          sed -i 's/^INTEL_RESEARCH_PROFILE=.*/INTEL_RESEARCH_PROFILE=minimal/' .env.research
+          mkdir -p "$RESEARCH_TELEMETRY_DIR"
+          docker compose -p sirb-research -f docker-compose.research.yml --env-file .env.research config > research.yml
+          python3 -m pip install --quiet pyyaml
+          python3 deploy/research/research_preflight.py research.yml
+          python3 deploy/research/research_preflight.py --raw docker-compose.research.yml             docker-compose.research.slice.yml docker-compose.research.handoff.yml --env-file .env.research --handoff
+      - name: Start the research stack (no slice on CI)
+        run: docker compose -p sirb-research -f docker-compose.research.yml --env-file .env.research up -d --build --wait --wait-timeout 600
+      - name: Isolation checks and protection drills
+        run: P=sirb-research bash deploy/research/stack_smoke.sh drills
+      - name: Logs (tail) and clean up
+        if: always()
+        run: |
+          docker compose -p sirb-research -f docker-compose.research.yml --env-file .env.research ps -a || true
+          docker compose -p sirb-research -f docker-compose.research.yml --env-file .env.research logs --tail 60 || true
+          docker compose -p sirb-research -f docker-compose.research.yml --env-file .env.research down -v || true

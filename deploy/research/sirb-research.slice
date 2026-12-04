@@ -1,0 +1,19 @@
+# Aggregate limit for the whole research stack (docker-compose.research.slice.yml puts every research container in
+# this slice). Install on the host (Stage A, owner approval):
+#   sudo install -m 644 deploy/research/sirb-research.slice /etc/systemd/system/ && sudo systemctl daemon-reload
+# Requires Docker's systemd cgroup driver (default on Ubuntu 22.04+ with cgroup v2: `docker info | grep -i cgroup`).
+[Unit]
+Description=Sirb research stack (research only; production containers are not in this slice)
+
+[Slice]
+CPUAccounting=yes
+CPUQuota=75%
+CPUWeight=20
+MemoryAccounting=yes
+MemoryHigh=1152M
+MemoryMax=1280M
+MemorySwapMax=0
+IOAccounting=yes
+IOWeight=10
+TasksAccounting=yes
+TasksMax=256

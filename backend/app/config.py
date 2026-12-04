@@ -667,6 +667,20 @@ class Settings(BaseSettings):
     intel_quotes_per_pass: int = 5               # Alpha V2 tokens quoted per pass (entry + exit = 2 requests each)
     intel_quotes_url: str = "https://lite-api.jup.ag"   # keyless, read-only; app/intel/quotes.py
     intel_quotes_timeout_s: float = 4.0
+    # Single-VPS research stack (docs/intelligence/SINGLE_VPS_ARCHITECTURE.md). The profile is authoritative there:
+    # off | minimal | balanced | extended (default off). With INTEL_GUARD_REQUIRED the research worker runs only
+    # what the research guard's fresh decision allows; a missing or stale decision means PAUSE.
+    intel_research_profile: str = "off"
+    intel_guard_required: bool = False
+    intel_guard_interval_s: float = 15.0
+    intel_guard_stale_s: float = 60.0            # worker: decision older than this = PAUSE; guard: telemetry age
+    intel_guard_cooldown_s: float = 300.0
+    intel_guard_recover_samples: int = 4
+    intel_guard_telemetry_file: str = "/telemetry/prod.json"
+    intel_guard_disk_path: str = "/"
+    intel_guard_health_file: str = Field(
+        default_factory=lambda: os.path.join(tempfile.gettempdir(), "sirb-intel-guard.hb"))
+    intel_storage_budget_gb: float = 5.0
 
     log_level: str = "INFO"
 

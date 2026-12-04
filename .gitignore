@@ -8,3 +8,5 @@ node_modules/
 .claude/
 secrets/
 secrets-staging/
+secrets-research/
+.env.research

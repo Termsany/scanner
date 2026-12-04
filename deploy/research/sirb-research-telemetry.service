@@ -1,0 +1,13 @@
+# Stage B (owner approval). Read-only production probes for the research guard: deploy/research/prod_telemetry.py
+[Unit]
+Description=Sirb research: production telemetry for the research guard (read-only)
+After=docker.service
+
+[Service]
+Type=oneshot
+Environment=ALPHA_DIR=/opt/alpha-scanner
+ExecStart=/usr/bin/python3 /opt/alpha-scanner/deploy/research/prod_telemetry.py
+Nice=10
+CPUQuota=20%
+MemoryMax=64M
+TimeoutStartSec=25
