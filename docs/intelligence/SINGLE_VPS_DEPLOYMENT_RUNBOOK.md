@@ -73,8 +73,8 @@ The research copy needs only the research compose files: remove `docker-compose.
   4.5 % while it ran, because layer extraction and commits happen in `dockerd`, outside the slice. Build in a
   quiet hour.
 - At OFF, the slice used 4.7 % of one vCPU, against the < 1 % estimate. The worker's Python health check (every
-  30 s) accounts for about 3.2 points of that. A file heartbeat, as the guard already uses, would remove most of
-  it.
+  30 s) accounted for about 3.2 points of that. Fixed afterwards: the research worker's health check now reads the
+  heartbeat file's age with the shell (`stat`, ≤ 35 s, the same limit as `--health`).
 
 **Gates A** (24 h at OFF; compare with the production-only baseline taken just before the install):
 

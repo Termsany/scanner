@@ -278,6 +278,15 @@ def test_research_compose_passes_and_defaults_to_off():
     assert fail == []
 
 
+def test_worker_health_check_reads_the_heartbeat_file_without_starting_python():
+    w = rendered()["services"]["intel-worker"]
+    test = " ".join(w["healthcheck"]["test"])
+    assert "python" not in test and "/tmp/worker.hb" in test
+    assert w["environment"]["INTEL_WORKER_HEALTH_FILE"] == "/tmp/worker.hb"
+    s = Settings(_env_file=None)
+    assert f"-le {int(float(s.intel_worker_heartbeat_s) * 3 + 5)}" in test   # the same limit as --health
+
+
 def test_research_limits_add_up_within_the_budget_and_the_slice():
     c = rendered()
     svc = {k: v for k, v in c["services"].items() if k != "research-init"}
