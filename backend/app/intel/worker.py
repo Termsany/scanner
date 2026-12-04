@@ -535,11 +535,12 @@ class ResearchWorker:
         if not due:
             return []
         if await self.paused():
-            for j in due:
-                j.skipped += 1
-                j.next_at = now + min(j.interval_s, 30.0)
-                self.note_skip(JOB_WORKLOAD.get(j.name, j.name))
-            await self.flush_skips()
+            if self.guard_required():           # research stack: every postponed pass is counted and recorded
+                for j in due:
+                    j.skipped += 1
+                    j.next_at = now + min(j.interval_s, 30.0)
+                    self.note_skip(JOB_WORKLOAD.get(j.name, j.name))
+                await self.flush_skips()
             return []
         if self.guard_required():
             keep = []

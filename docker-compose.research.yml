@@ -146,14 +146,15 @@ services:
     volumes: ["${RESEARCH_TELEMETRY_DIR:-/var/lib/sirb-research/telemetry}:/telemetry:ro"]
     tmpfs: ["/tmp:size=8m"]
     networks: [research-data]           # no internet, no production network
-    cpus: ${RESEARCH_GUARD_CPUS:-0.1}
+    cpus: ${RESEARCH_GUARD_CPUS:-0.2}
     mem_limit: ${RESEARCH_GUARD_MEM:-128m}
     memswap_limit: ${RESEARCH_GUARD_MEM:-128m}
     pids_limit: 32
     healthcheck:
-      test: ["CMD", "python", "-m", "app.intel.guard_service", "--health"]
+      # cheap on a small container: the decision file must be younger than 2 minutes (written every 15 s)
+      test: ["CMD-SHELL", "test -n \"$$(find /tmp/guard.hb -mmin -2)\""]
       interval: 30s
-      timeout: 5s
+      timeout: 10s
       retries: 3
       start_period: 30s
     depends_on:

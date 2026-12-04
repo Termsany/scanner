@@ -104,7 +104,7 @@ class GuardService:
         self.last, self.last_metrics = d, metrics
         return d
 
-    async def publish(self, d: dict[str, Any]) -> None:
+    async def post_decision(self, d: dict[str, Any]) -> None:
         ttl = float(self.s.intel_guard_interval_s) * 3
         await self.bus.set(f"{self.prefix}:guard", json.dumps(d, default=str).encode(), ttl_s=ttl)
 
@@ -130,9 +130,10 @@ class GuardService:
     async def tick(self) -> dict[str, Any]:
         d = await self.sample()
         try:
-            await self.publish(d)
+            await self.post_decision(d)
         except Exception:
-            log.warning("guard decision not published (research Redis unreachable); the worker fails safe")
+            log.warning("guard decision not published (research Redis unreachable); the worker fails safe",
+                        exc_info=True)
         await self.ledger(d)
         try:
             from app.intel.worker import write_health_file
@@ -169,9 +170,17 @@ async def _main() -> int:
         except (NotImplementedError, RuntimeError):
             pass
     log.info("research guard started (profile %s)", svc.guard.profile)
+    first = True
     while not stop.is_set():
         try:
-            await svc.tick()
+            # a tick that hangs must not leave a stale decision looking fresh: bounded, and the worker fails safe
+            async with asyncio.timeout(max(30.0, float(s.intel_guard_interval_s) * 2)):
+                d = await svc.tick()
+            if first:
+                log.info("research guard first decision: %s (%s)", d.get("level"), "; ".join(d.get("reasons") or []))
+                first = False
+        except TimeoutError:
+            log.error("guard tick timed out; no decision published this round (the worker pauses when it is stale)")
         except Exception:
             log.exception("guard tick failed")
         try:

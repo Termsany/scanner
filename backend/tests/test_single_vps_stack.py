@@ -285,7 +285,7 @@ def test_research_limits_add_up_within_the_budget_and_the_slice():
     mem = sum(pf.mb(s["mem_limit"]) for s in svc.values())
     slice_ = (ROOT / "deploy" / "research" / "sirb-research.slice").read_text()
     assert "CPUQuota=75%" in slice_ and "MemoryMax=1280M" in slice_ and "MemorySwapMax=0" in slice_
-    assert cpus <= 1.05 and mem <= 1280, (cpus, mem)          # per-container caps; the slice bounds the sum at 0.75
+    assert cpus <= 1.15 and mem <= 1280, (cpus, mem)          # per-container caps; the slice bounds the sum at 0.75
 
 
 @pytest.mark.parametrize("mutate,needle", [
