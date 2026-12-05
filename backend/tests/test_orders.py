@@ -199,3 +199,208 @@ def test_cancel_and_other_accounts_orders_are_left_alone():
 
     ok, again, bought, other_status = _db(body)
     assert ok and not again and bought == [] and other_status == "open"
+
+
+# ---- buy pauses (global /live off, the account's own pause or billing hold) ------------------------------------
+async def _pause(sess, value="1"):
+    from app.live import PAUSED, _put
+
+    await _put(sess, PAUSED, value)
+    await sess.commit()
+
+
+async def _account(sess, name="main", **kw):
+    from app.models import TradingAccount
+
+    sess.add(TradingAccount(name=name, size_usd=10, max_open_usd=100, max_daily_loss_usd=50, **kw))
+    await sess.commit()
+
+
+def test_global_pause_keeps_orders_open_and_never_buys():
+    x = FakeX([0.5])                                         # far past the trigger on every reading
+
+    async def body(sess):
+        o = await _order(sess)
+        await _pause(sess)
+        e, notes = _eng(x)
+        for _ in range(3):
+            await check_orders(e, sess)
+        await sess.refresh(o)
+        return o, e
+
+    o, e = _db(body)
+    assert x.bought == []
+    assert o.status == "open" and e._orders_blocked.startswith("trading is paused")
+
+
+def test_account_pause_and_billing_hold_block_and_another_account_is_not_affected():
+    for kw in ({"paused": True}, {"billing_hold": True}, {"enabled": False}):
+        x = FakeX([0.5])
+
+        async def body(sess, kw=kw):
+            await _account(sess, **kw)
+            await _account(sess, name="other")
+            o = await _order(sess)
+            o2 = await _order(sess, account="other")
+            e, _ = _eng(x)
+            await check_orders(e, sess)
+            e2, _ = _eng(x)
+            e2.a = SimpleNamespace(name="other")
+            await check_orders(e2, sess)
+            await sess.refresh(o)
+            await sess.refresh(o2)
+            return o, o2
+
+        o, o2 = _db(body)
+        assert o.status == "open", kw
+        assert o2.status == "filled" and len(x.bought) == 1, kw          # only the unpaused account bought
+
+
+def test_account_without_a_row_uses_the_engines_pause():
+    x = FakeX([0.5])
+
+    async def body(sess):
+        o = await _order(sess)
+        e, _ = _eng(x)
+        e.a = SimpleNamespace(name="main", paused=True)
+        await check_orders(e, sess)
+        await sess.refresh(o)
+        return o
+
+    assert _db(body).status == "open" and x.bought == []
+
+
+def test_pause_state_that_cannot_be_read_blocks_the_buy(monkeypatch):
+    from app import orders
+
+    x = FakeX([0.5])
+    real = orders.buy_block
+
+    async def broken(session, account, fallback_paused=False):
+        class Boom:
+            async def execute(self, *a, **k):
+                raise RuntimeError("db gone")
+        return await real(Boom(), account, fallback_paused)
+
+    async def body(sess):
+        o = await _order(sess)
+        monkeypatch.setattr(orders, "buy_block", broken)
+        e, _ = _eng(x)
+        await check_orders(e, sess)
+        await sess.refresh(o)
+        return o, e
+
+    o, e = _db(body)
+    assert x.bought == [] and o.status == "open" and "could not be checked" in e._orders_blocked
+
+
+def test_pause_set_between_the_check_and_the_buy_stops_it(monkeypatch):
+    """The last look right before the buy sees a pause that arrived after the check started."""
+    from app import orders
+
+    x = FakeX([0.5])
+    real, calls = orders.buy_block, []
+
+    async def body(sess):
+        o = await _order(sess)
+
+        async def flip(session, account, fallback_paused=False):
+            calls.append(1)
+            if len(calls) == 2:                       # the pre-buy look: /live off landed in between
+                await _pause(sess)
+            return await real(session, account, fallback_paused)
+
+        monkeypatch.setattr(orders, "buy_block", flip)
+        e, _ = _eng(x)
+        await check_orders(e, sess)
+        await sess.refresh(o)
+        return o
+
+    o = _db(body)
+    assert len(calls) == 2 and x.bought == [] and o.status == "open"
+
+
+def test_order_cancelled_while_the_check_ran_is_not_bought(monkeypatch):
+    from app import orders
+    from sqlalchemy import update
+
+    x = FakeX([0.5])
+    real = orders.buy_block
+
+    async def body(sess):
+        o = await _order(sess)
+        calls = []
+
+        async def cancel_then_check(session, account, fallback_paused=False):
+            calls.append(1)
+            if len(calls) == 2:                       # the owner cancels from another request
+                await sess.execute(update(PriceOrder).where(PriceOrder.id == o.id).values(status="cancelled")
+                                   .execution_options(synchronize_session=False))
+            return await real(session, account, fallback_paused)
+
+        monkeypatch.setattr(orders, "buy_block", cancel_then_check)
+        e, _ = _eng(x)
+        await check_orders(e, sess)
+        await sess.commit()
+        await sess.refresh(o)
+        return o
+
+    o = _db(body)
+    assert x.bought == [] and o.status == "cancelled"
+
+
+def test_after_resume_and_restart_an_order_needs_fresh_readings():
+    """Readings past the trigger during a pause do not count; a restarted worker (a new engine) starts from the
+    database alone, and the order then buys once, after two fresh readings."""
+    x = FakeX([0.99])                                        # just past the trigger (not far): needs two readings
+
+    async def body(sess):
+        o = await _order(sess)
+        e, _ = _eng(x)
+        e._order_seen[o.id] = 1                              # one reading before the pause
+        await _pause(sess)
+        await check_orders(e, sess)
+        assert e._order_seen == {}
+        await _pause(sess, "0")
+        e2, _ = _eng(x)                                      # the worker restarted
+        await check_orders(e2, sess)
+        assert x.bought == []                                # first fresh reading only
+        await check_orders(e2, sess)
+        await check_orders(e2, sess)
+        await sess.refresh(o)
+        return o
+
+    o = _db(body)
+    assert o.status == "filled" and len(x.bought) == 1
+
+
+def test_dry_orders_obey_the_pause_too():
+    x = FakeX([0.5])
+    x.mode = "dry"
+
+    async def body(sess):
+        o = await _order(sess, mode="dry")
+        await _pause(sess)
+        e, _ = _eng(x)
+        await check_orders(e, sess)
+        await sess.refresh(o)
+        return o
+
+    assert _db(body).status == "open" and x.bought == []
+
+
+def test_expiry_still_runs_while_paused():
+    x = FakeX([0.5])
+
+    async def body(sess):
+        o = await _order(sess)
+        o.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        await sess.commit()
+        await _pause(sess)
+        e, notes = _eng(x)
+        await check_orders(e, sess)
+        await sess.refresh(o)
+        return o, notes
+
+    o, notes = _db(body)
+    assert o.status == "expired" and x.bought == [] and any("expired" in n for n in notes)
