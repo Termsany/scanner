@@ -639,6 +639,10 @@ class JupiterExecutor:
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(20.0), headers={"User-Agent": "alpha-scanner/0.1"})
         self._dry_n = 0
         self._tipped: set[str] = set()          # signed transactions carrying a Sender tip
+        # the owner's Jupiter order vaults (learned from fills; kept in tracker_cursors by the engine) and the raw
+        # tokens per mint that sit in an open order (in a vault, not sold yet): see wallet_sales
+        self.order_vaults: set[str] = set()
+        self.in_orders: dict[str, int] = {}
         self.sender_url = sender_url(s) if live else None
 
     async def close(self) -> None:
@@ -922,11 +926,34 @@ class JupiterExecutor:
         Raises SwapError when the history could not be read completely (nothing must be booked then).
         """
         out: dict[str, list[dict[str, Any]]] = {m: [] for m in mints}
-        for sig, d in await self._wallet_history(mints, since):
-            sold = [m for m in mints if d["tokens"].get(m, 0) < 0]
+        history = await self._wallet_history(mints, since)
+        # a sell-order fill counts only from a wallet the OWNER put that mint into (a deposit the owner signed, in
+        # this history): anyone can send the owner dust in a transaction that lists a Jupiter program and moves
+        # their own tokens of the mint, which must never be booked as a sale of ours or teach us a "vault"
+        deposited = {(to, m) for _, d in history for m, (to, _) in d.get("moved_out", {}).items()}
+        vaults = self.order_vaults | {v for _, d in history for m, (v, _) in d.get("order_sales", {}).items()
+                                      if (v, m) in deposited}
+        vaults |= {d["vault"] for _, d in history if d.get("vault")}
+        self.order_vaults |= vaults
+        self.in_orders = {}
+        for sig, d in history:
+            parked = {m for m, (to, _) in d.get("moved_out", {}).items() if to in vaults}
+            for m in parked & mints:    # placed in a Jupiter order: not sold until the order fills
+                self.in_orders[m] = self.in_orders.get(m, 0) + d["moved_out"][m][1]
+            for m, (frm, raw) in d.get("moved_in", {}).items():
+                if frm in vaults and m in mints:                 # order cancelled: the tokens came back
+                    self.in_orders[m] = self.in_orders.get(m, 0) - raw
+            sold = [m for m in mints if d["tokens"].get(m, 0) < 0 and m not in parked]
             for m in sold:              # one tx selling several tokens at once: split what came in evenly
                 out[m].append({"sig": sig, "at": d["at"], "tokens_raw": -d["tokens"][m],
                                "sol": max(d["sol"], 0.0) / len(sold), "usd": max(d["usd"], 0.0) / len(sold)})
+            filled = [m for m in mints if m in d.get("order_sales", {}) and (d["order_sales"][m][0], m) in deposited]
+            for m in filled:            # a keeper filled the owner's sell order: the vault's tokens, our proceeds
+                raw = d["order_sales"][m][1]
+                out[m].append({"sig": sig, "at": d["at"], "tokens_raw": raw, "order": True,
+                               "sol": max(d["sol"], 0.0) / len(filled), "usd": max(d["usd"], 0.0) / len(filled)})
+                self.in_orders[m] = self.in_orders.get(m, 0) - raw
+        self.in_orders = {m: v for m, v in self.in_orders.items() if v > 0}
         return out
 
     async def wallet_buys(self, mints: set[str], since: datetime) -> dict[str, list[dict[str, Any]]]:
@@ -1873,8 +1900,17 @@ JupiterExecutor.sell = _shutdown.guarded("sell", _refused)(JupiterExecutor.sell)
 
 def _tx_deltas(tx: dict[str, Any], owner: str) -> dict[str, Any]:
     """What one parsed transaction changed for `owner`: SOL (incl. wrapped SOL, net of the fee), stablecoin USD
-    and raw token amounts per mint. `order_sol` / `order_usd`: what a Jupiter order paid for tokens it delivered to
-    `owner` (see _order_paid); 0 otherwise."""
+    and raw token amounts per mint. `order_sol` / `order_usd` / `vault`: what a Jupiter order paid for tokens it
+    delivered to `owner`, and from which wallet (see _order_payer); 0 / None otherwise.
+
+    Jupiter limit (trigger) orders also move tokens without a swap by the owner (2026-12-04, #1067): placing a sell
+    order is a plain transfer of the tokens into the order's vault, a cancel brings them back, and a fill is signed
+    by Jupiter's keeper, takes the tokens from the vault and pays the owner. So:
+      `moved_out`  {mint: (to, raw)}     the owner signed and the tokens went to one other wallet, nothing came back
+      `moved_in`   {mint: (from, raw)}   the owner signed and tokens came back from one other wallet, nothing paid
+      `order_sales` {mint: (vault, raw)} someone else signed, a Jupiter program ran, one other wallet lost `raw` of
+                                          the mint and the owner received SOL / stablecoins: a fill of a sell order
+    A deposit is not a sale: what the owner received is booked when the fill happens (see wallet_sales)."""
     meta = tx.get("meta") or {}
     keys = [k["pubkey"] if isinstance(k, dict) else k for k in tx["transaction"]["message"]["accountKeys"]]
     sol = 0.0
@@ -1882,17 +1918,41 @@ def _tx_deltas(tx: dict[str, Any], owner: str) -> dict[str, Any]:
         i = keys.index(owner)
         sol = (meta["postBalances"][i] - meta["preBalances"][i]) / LAMPORTS
     tokens: dict[str, int] = {}
+    others: dict[tuple[str, str], int] = {}          # (owner, mint) -> raw change, for every other wallet
     for sign, field in ((-1, "preTokenBalances"), (1, "postTokenBalances")):
         for b in meta.get(field) or []:
+            raw = sign * int(b["uiTokenAmount"]["amount"])
             if b.get("owner") == owner:
-                tokens[b["mint"]] = tokens.get(b["mint"], 0) + sign * int(b["uiTokenAmount"]["amount"])
+                tokens[b["mint"]] = tokens.get(b["mint"], 0) + raw
+            elif b.get("owner"):
+                others[(b["owner"], b["mint"])] = others.get((b["owner"], b["mint"]), 0) + raw
     sol += tokens.pop(SOL_MINT, 0) / LAMPORTS
     usd = sum(tokens.pop(m, 0) / 10 ** dec for m, dec in STABLES.items())
+    tokens = {m: v for m, v in tokens.items() if v}
     at = datetime.fromtimestamp(tx["blockTime"], timezone.utc) if tx.get("blockTime") else _now()
+    signer = keys[0] if keys else None
+    jupiter = bool(JUPITER_PROGRAMS & set(keys))
     order_sol = order_usd = 0.0
+    vault = None
     if any(v > 0 for v in tokens.values()) and abs(sol) < 1e-6 and abs(usd) < 1e-6:
-        order_sol, order_usd = _order_paid(meta, keys, owner)
-    return {"sol": sol, "usd": usd, "tokens": tokens, "at": at, "order_sol": order_sol, "order_usd": order_usd}
+        vault, order_sol, order_usd = _order_payer(meta, keys, owner)
+    moved_out: dict[str, tuple[str, int]] = {}
+    moved_in: dict[str, tuple[str, int]] = {}
+    order_sales: dict[str, tuple[str, int]] = {}
+    if signer == owner and usd == 0 and sol > -0.05:          # fees and rent only, nothing bought or sold
+        for m, v in tokens.items():
+            peers = [w for (w, mm), d in others.items() if mm == m and d == -v]
+            if len(peers) == 1:
+                (moved_out if v < 0 else moved_in)[m] = (peers[0], abs(v))
+    elif signer != owner and jupiter and not tokens and (sol > 1e-9 or usd > 0):
+        losers = {mm: [(w, -d) for (w, m2), d in others.items() if m2 == mm and d < 0]
+                  for (_, mm) in others if mm != SOL_MINT and mm not in STABLES}
+        for m, ls in losers.items():
+            if len(ls) == 1:
+                order_sales[m] = ls[0]
+    return {"sol": sol, "usd": usd, "tokens": tokens, "at": at, "order_sol": order_sol, "order_usd": order_usd,
+            "vault": vault, "signer": signer, "moved_out": moved_out, "moved_in": moved_in,
+            "order_sales": order_sales}
 
 
 # Jupiter programs that fill an order the owner placed earlier: a keeper signs, and the SOL / stablecoins come out of
@@ -1906,30 +1966,44 @@ JUPITER_PROGRAMS = {
 }
 
 
-def _order_paid(meta: dict[str, Any], keys: list[str], owner: str) -> tuple[float, float]:
-    """(SOL, USD) an order paid in a transaction someone else signed that sent `owner` tokens through Jupiter: the
-    wrapped SOL and stablecoins that left one other wallet's accounts (the order vault). Nothing when the owner
-    signed it (its own swap shows in its own balances), when no Jupiter program ran, or when more than one wallet
-    paid (not one order of ours)."""
+def _order_payer(meta: dict[str, Any], keys: list[str], owner: str) -> tuple[str | None, float, float]:
+    """(vault, SOL, USD) an order paid in a transaction someone else signed that sent `owner` tokens through Jupiter.
+
+    The vault is the one other wallet whose wrapped SOL / stablecoins only went down. A multi-hop route has more
+    wallets that pay something, but they also receive (2026-12-04, #1039: the vault paid 45 USDC, an intermediate
+    account took the USDC and paid wrapped SOL into the pool, the fee account took 0.09 USDC); the old rule, "exactly
+    one wallet paid", saw two payers and booked nothing. What the vault paid includes Jupiter's fee: that is the
+    owner's cost. Nothing when the owner signed (its own swap shows in its own balances), when no Jupiter program
+    ran, or when no single wallet only paid."""
     if not keys or keys[0] == owner or not JUPITER_PROGRAMS & set(keys):
-        return 0.0, 0.0
+        return None, 0.0, 0.0
     pre = {b.get("accountIndex"): b for b in meta.get("preTokenBalances") or []}
-    paid: dict[str, list[float]] = {}
-    for b in meta.get("postTokenBalances") or []:
+    post = {b.get("accountIndex"): b for b in meta.get("postTokenBalances") or []}
+    flows: dict[str, list[float]] = {}                # wallet -> [sol paid, usd paid, value received]
+    for idx in set(pre) | set(post):
+        b = post.get(idx) or pre.get(idx) or {}
         mint, who = b.get("mint"), b.get("owner")
-        if who == owner or (mint != SOL_MINT and mint not in STABLES):
+        if who == owner or not who or (mint != SOL_MINT and mint not in STABLES):
             continue
-        before = int(((pre.get(b.get("accountIndex")) or {}).get("uiTokenAmount") or {}).get("amount") or 0)
-        drop = before - int(b["uiTokenAmount"]["amount"])
-        if drop > 0:
-            got = paid.setdefault(who, [0.0, 0.0])
+        before = int(((pre.get(idx) or {}).get("uiTokenAmount") or {}).get("amount") or 0)
+        after = int(((post.get(idx) or {}).get("uiTokenAmount") or {}).get("amount") or 0)
+        f = flows.setdefault(who, [0.0, 0.0, 0.0])
+        if before > after:
             if mint == SOL_MINT:
-                got[0] += drop / LAMPORTS
+                f[0] += (before - after) / LAMPORTS
             else:
-                got[1] += drop / 10 ** STABLES[mint]
-    if len(paid) != 1:
-        return 0.0, 0.0
-    sol, usd = next(iter(paid.values()))
+                f[1] += (before - after) / 10 ** STABLES[mint]
+        elif after > before:
+            f[2] += after - before
+    payers = [(w, f) for w, f in flows.items() if (f[0] > 0 or f[1] > 0) and f[2] == 0]
+    if len(payers) != 1:
+        return None, 0.0, 0.0
+    w, f = payers[0]
+    return w, f[0], f[1]
+
+
+def _order_paid(meta: dict[str, Any], keys: list[str], owner: str) -> tuple[float, float]:
+    _, sol, usd = _order_payer(meta, keys, owner)
     return sol, usd
 
 
@@ -2777,19 +2851,32 @@ class CopyEngine:
             for f in p.fills or []:
                 known.update(s for s in [f.get("sig"), *(f.get("sigs") or [])] if s)
         since = min(utc(p.opened_at) for m in short for p in by_mint[m]) - timedelta(minutes=2)
+        vkey = f"jupvaults:{self.x.pubkey}"
         try:
+            if hasattr(self.x, "order_vaults"):
+                self.x.order_vaults |= set(json.loads(await _get(session, vkey) or "[]"))
             sales = await self.x.wallet_sales(set(short), since)
             px = await self.x.sol_price()
         except Exception as exc:
             log.warning("live: reconcile history failed: %s", exc)
             return
+        vaults = sorted(getattr(self.x, "order_vaults", None) or ())
+        if vaults and json.dumps(vaults) != (await _get(session, vkey) or "[]"):
+            await _put(session, vkey, json.dumps(vaults))
         lines = []
         for mint, missing in short.items():
             hs = [h for h in sales.get(mint, []) if h["sig"] not in known]
             sold = sum(h["tokens_raw"] for h in hs)
+            parked = (getattr(self.x, "in_orders", None) or {}).get(mint, 0)
             if sold <= 0:
-                log.warning("live: %s: wallet holds %d fewer tokens than open positions but no sale was found",
-                            mint[:8], missing)
+                if parked >= missing:
+                    log.info("live: %s: %d raw in an open Jupiter order, booked when it fills", mint[:8], parked)
+                else:
+                    log.warning("live: %s: wallet holds %d fewer tokens than open positions but no sale was found",
+                                mint[:8], missing)
+                continue
+            missing = max(missing - parked, 0)     # tokens still in an open order are not sold yet
+            if missing <= 0:
                 continue
             booked = min(missing, sold)
             k = booked / sold                   # share of those sales that were the bot's tokens
