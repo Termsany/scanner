@@ -16,8 +16,8 @@ x-backend-env: &backend-env
   REDIS_PASSWORD_FILE: /run/secrets/redis_password
 
 # Networks (docs/security/REDIS_ACL.md):
-#   data: internal (no route out). PostgreSQL and Redis live only here, with the two services that use them.
-#   edge: the default bridge. Published ports and internet access for api, worker and the dashboard.
+#   data: internal (no route out). PostgreSQL and Redis live only here, with the three services that use them.
+#   edge: the default bridge. Published ports and internet access for api, worker, intel-worker and the dashboard.
 # The dashboard is on edge only: it cannot reach Redis or PostgreSQL. Redis and PostgreSQL cannot reach the internet.
 networks:
   data:
@@ -30,6 +30,8 @@ secrets:
     file: ./secrets/redis_api.pw
   redis_worker:
     file: ./secrets/redis_worker.pw
+  redis_intel:
+    file: ./secrets/redis_intel.pw
   redis_health:
     file: ./secrets/redis_health.pw
 
@@ -58,7 +60,7 @@ services:
     # user. Fail closed: a client without valid credentials gets NOAUTH / WRONGPASS (sign-in then answers 503).
     entrypoint: ["/bin/sh", "/opt/redis/start.sh"]
     volumes: ["./deploy/redis/start.sh:/opt/redis/start.sh:ro"]
-    secrets: [redis_api, redis_worker, redis_health]
+    secrets: [redis_api, redis_worker, redis_intel, redis_health]
     networks: [data]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
@@ -106,6 +108,58 @@ services:
     depends_on:
       # The API creates the tables on startup; waiting for it avoids a create_all race on a fresh database.
       api: {condition: service_healthy}
+    restart: unless-stopped
+
+  # Research worker (Phase 7): all research (capture writes, outcomes, Smart Money, early discovery, Alpha V2) in its
+  # own process and event loop. The scanner only hands bounded batches to Redis Streams (INTEL_WORKER_MODE=remote).
+  # NO env_file: the trading secrets in backend/.env never reach this container (app.intel.worker_env also refuses
+  # to start if any are present). Its failure cannot stop the scanner or the live trader (separate container).
+  # Idle unless an INTEL_* research flag is on. Research flags for this service come from ./.env; the scanner's
+  # hand-over flags (INTEL_CAPTURE_ENABLED, INTEL_DISCOVERY_ENABLED) from backend/.env: set both (the research
+  # dashboard warns when they disagree). Least-privilege database role: deploy/postgres/intel_role.sql, then set
+  # INTEL_DATABASE_URL in ./.env (until then the worker uses the application role).
+  intel-worker:
+    <<: *hardening
+    build: ./backend
+    command: ["python", "-m", "app.intel.worker"]
+    environment:
+      DATABASE_URL: ${INTEL_DATABASE_URL:-postgresql+asyncpg://alpha:${POSTGRES_PASSWORD:-alpha}@postgres:5432/alpha}
+      REDIS_URL: redis://redis:6379/0
+      # its own least-privilege ACL user (research bus and provider budgets only; deploy/redis/start.sh)
+      REDIS_USERNAME: intel
+      REDIS_PASSWORD_FILE: /run/secrets/redis_password
+      SOLANA_RPC_URL: ${INTEL_SOLANA_RPC_URL:-https://api.mainnet-beta.solana.com}
+      LOG_LEVEL: ${INTEL_LOG_LEVEL:-INFO}
+      INTEL_WORKER_MODE: remote
+      INTEL_CAPTURE_ENABLED: ${INTEL_CAPTURE_ENABLED:-false}
+      INTEL_OUTCOMES_ENABLED: ${INTEL_OUTCOMES_ENABLED:-false}
+      INTEL_SHADOW_ENABLED: ${INTEL_SHADOW_ENABLED:-false}
+      INTEL_SM_ENABLED: ${INTEL_SM_ENABLED:-false}
+      INTEL_SM_SYNC_ENABLED: ${INTEL_SM_SYNC_ENABLED:-false}
+      INTEL_DISCOVERY_ENABLED: ${INTEL_DISCOVERY_ENABLED:-false}
+      INTEL_EARLY_ENABLED: ${INTEL_EARLY_ENABLED:-false}
+      INTEL_ALPHA_V2_ENABLED: ${INTEL_ALPHA_V2_ENABLED:-false}
+      INTEL_QUOTES_ENABLED: ${INTEL_QUOTES_ENABLED:-false}
+      INTEL_OFFLOAD: ${INTEL_WORKER_OFFLOAD:-inline}   # already its own process; "process" adds one CPU helper
+      # resource profile (docs/intelligence/RESOURCE_PROFILES.md): full | balanced | lean; affinity is optional
+      INTEL_WORKER_PROFILE: ${INTEL_WORKER_PROFILE:-full}
+      INTEL_WORKER_CPU_AFFINITY: ${INTEL_WORKER_CPU_AFFINITY:-}
+    secrets: [{source: redis_intel, target: redis_password}]
+    networks: [data, edge]          # data: Redis and PostgreSQL; edge: the market-data providers (no published port)
+    cpus: ${INTEL_WORKER_CPUS:-1.0}
+    mem_limit: ${INTEL_WORKER_MEM:-768m}
+    pids_limit: 128
+    read_only: true
+    tmpfs: ["/tmp:size=16m"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.intel.worker", "--health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      api: {condition: service_healthy}
+      redis: {condition: service_healthy}
     restart: unless-stopped
 
   dashboard:

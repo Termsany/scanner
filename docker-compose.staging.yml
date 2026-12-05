@@ -1,0 +1,58 @@
+# Staging override (Phase 9). NOT provisioned by anyone yet; see docs/intelligence/STAGING_CHECKLIST.md.
+#
+#   docker compose -p alpha-staging -f docker-compose.yml -f docker-compose.staging.yml --env-file .env.staging up -d
+#
+# What it changes against docker-compose.yml:
+#   * a separate project name (-p alpha-staging) => its own containers, network and volumes: never the production
+#     database or Redis;
+#   * no real-money path: LIVE_MODE and ETH_TRADER_MODE are forced to "off" here (dry at most, set in .env.staging)
+#     and no key variable is passed; the research worker refuses keys anyway (app.intel.worker_env);
+#   * the research worker runs the "balanced" profile with a container quota of 0.5 CPU (RESOURCE_PROFILES.md);
+#   * ports bind to loopback only on other ports, so staging and production can share a host for a test;
+#   * the app reads backend/.env.staging, never backend/.env;
+#   * Redis ACLs as in production (docs/security/REDIS_ACL.md: users api, worker, intel, health; the internal data
+#     network), with staging's OWN passwords in ./secrets-staging (SECRETS_DIR=secrets-staging bash
+#     deploy/redis/make_secrets.sh), never production's ./secrets. deploy/staging/stage_a_preflight.py checks it.
+# Needs Docker Compose v2.24+ (`!override`).
+name: alpha-staging
+
+secrets:
+  redis_api:
+    file: ./secrets-staging/redis_api.pw
+  redis_worker:
+    file: ./secrets-staging/redis_worker.pw
+  redis_intel:
+    file: ./secrets-staging/redis_intel.pw
+  redis_health:
+    file: ./secrets-staging/redis_health.pw
+
+services:
+  api:
+    env_file: !override [./backend/.env.staging]
+    environment:
+      LIVE_MODE: ${STAGING_LIVE_MODE:-off}          # off | dry. Never "live" in staging
+      ETH_TRADER_MODE: "off"
+      LIVE_PRIVATE_KEY: ""
+      ETH_PRIVATE_KEY: ""
+      TELEGRAM_BOT_TOKEN: ""                        # no alerts from staging
+    ports: !override ["127.0.0.1:18000:8000"]
+
+  worker:
+    env_file: !override [./backend/.env.staging]
+    environment:
+      LIVE_MODE: ${STAGING_LIVE_MODE:-off}
+      ETH_TRADER_MODE: "off"
+      LIVE_PRIVATE_KEY: ""
+      ETH_PRIVATE_KEY: ""
+      TELEGRAM_BOT_TOKEN: ""
+
+  intel-worker:
+    environment:
+      INTEL_WORKER_PROFILE: ${INTEL_WORKER_PROFILE:-balanced}
+      INTEL_WORKER_CPU_AFFINITY: ${INTEL_WORKER_CPU_AFFINITY:-}
+      INTEL_HEALTH_GATES_ENABLED: "true"
+    cpus: ${INTEL_WORKER_CPUS:-0.5}
+    mem_limit: ${INTEL_WORKER_MEM:-768m}
+
+  dashboard:
+    ports: !override ["127.0.0.1:13000:3000"]

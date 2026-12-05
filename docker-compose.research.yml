@@ -1,0 +1,199 @@
+# Single-VPS research stack (docs/intelligence/SINGLE_VPS_ARCHITECTURE.md). A SEPARATE compose project on the
+# production host: its own PostgreSQL, Redis, networks, volumes and credentials. Nothing here is published, holds a
+# production key or user record, or can trade. Default profile OFF.
+#
+#   docker compose -p sirb-research -f docker-compose.research.yml --env-file .env.research up -d
+#   (on the VPS also -f docker-compose.research.slice.yml: the aggregate CPU / memory / IO limit, see
+#    deploy/research/sirb-research.slice; the production hand-over is -f docker-compose.research.handoff.yml)
+#
+# Never combined with docker-compose.yml: no service, network, volume or secret is shared with production.
+name: sirb-research
+
+x-hardening: &hardening
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  read_only: true
+  # production wins every CPU contention (default weight 1024 there), the kernel kills research first on OOM,
+  # and research never swaps (memswap_limit = mem_limit below)
+  cpu_shares: 128
+  oom_score_adj: 800
+  logging: &logging
+    driver: local
+    options: {max-size: "10m", max-file: "3"}
+
+x-research-env: &research-env
+  DATABASE_URL: postgresql+asyncpg://research:${RESEARCH_PG_PASSWORD:?set RESEARCH_PG_PASSWORD in .env.research}@research-postgres:5432/research
+  REDIS_URL: redis://research-redis:6379/0
+  REDIS_PASSWORD_FILE: /run/secrets/redis_password
+  LOG_LEVEL: ${RESEARCH_LOG_LEVEL:-INFO}
+  INTEL_BUS_PREFIX: sirb:intel
+  INTEL_RESEARCH_PROFILE: "${INTEL_RESEARCH_PROFILE:-off}"
+  INTEL_GUARD_REQUIRED: "true"
+  INTEL_GUARD_INTERVAL_S: "15"
+  INTEL_GUARD_STALE_S: "60"
+  INTEL_GUARD_COOLDOWN_S: ${RESEARCH_GUARD_COOLDOWN_S:-300}
+  INTEL_GUARD_RECOVER_SAMPLES: ${RESEARCH_GUARD_RECOVER_SAMPLES:-4}
+  INTEL_STORAGE_BUDGET_GB: ${RESEARCH_STORAGE_BUDGET_GB:-5}
+  INTEL_DB_POOL_SIZE: "1"
+  INTEL_MAX_DB_SESSIONS: "1"
+
+networks:
+  research-data:
+    internal: true          # PostgreSQL and Redis: no route out, no route to production
+  research-egress: {}       # the worker's provider calls only (no published port)
+
+secrets:
+  redis_intel:
+    file: ./secrets-research/redis_intel.pw
+  redis_guard:
+    file: ./secrets-research/redis_guard.pw
+  redis_relay:
+    file: ./secrets-research/redis_relay.pw
+  redis_health:
+    file: ./secrets-research/redis_health.pw
+
+services:
+  research-postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: research
+      POSTGRES_PASSWORD: ${RESEARCH_PG_PASSWORD:?set RESEARCH_PG_PASSWORD in .env.research}
+      POSTGRES_DB: research
+    # small and predictable: 64 MB buffers, few connections, bounded WAL and temp files; durability unchanged
+    # (synchronous_commit stays on: an acknowledged hand-over must survive a crash)
+    command: >-
+      postgres -c shared_buffers=64MB -c effective_cache_size=192MB -c work_mem=2MB -c maintenance_work_mem=32MB
+      -c max_connections=16 -c max_wal_size=256MB -c min_wal_size=64MB -c wal_compression=on
+      -c checkpoint_timeout=15min -c checkpoint_completion_target=0.9 -c temp_file_limit=256MB -c jit=off
+      -c autovacuum_max_workers=1 -c autovacuum_vacuum_cost_limit=100 -c max_parallel_workers_per_gather=0
+      -c statement_timeout=60000 -c idle_in_transaction_session_timeout=60000
+    volumes: [research-pgdata:/var/lib/postgresql/data]
+    tmpfs: ["/var/run/postgresql:size=4m", "/tmp:size=64m"]
+    networks: [research-data]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]   # the image's entrypoint fixes ownership, then drops to postgres
+    read_only: true
+    cpus: ${RESEARCH_PG_CPUS:-0.25}
+    mem_limit: ${RESEARCH_PG_MEM:-320m}
+    memswap_limit: ${RESEARCH_PG_MEM:-320m}
+    shm_size: 64m
+    pids_limit: 64
+    cpu_shares: 128
+    oom_score_adj: 800
+    logging: *logging
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U research -d research"]
+      interval: 10s
+      retries: 10
+    restart: unless-stopped
+
+  research-redis:
+    image: redis:7-alpine
+    entrypoint: ["/bin/sh", "/opt/redis/start.sh"]
+    volumes: ["./deploy/research/redis_start.sh:/opt/redis/start.sh:ro"]
+    secrets: [redis_intel, redis_guard, redis_relay, redis_health]
+    tmpfs: ["/data:size=8m"]
+    networks: [research-data]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, SETGID, SETUID]   # read the secrets (owned by uid 10001) as root, then drop to redis
+    read_only: true
+    cpus: ${RESEARCH_REDIS_CPUS:-0.1}
+    mem_limit: ${RESEARCH_REDIS_MEM:-96m}
+    memswap_limit: ${RESEARCH_REDIS_MEM:-96m}
+    pids_limit: 32
+    cpu_shares: 128
+    oom_score_adj: 800
+    logging: *logging
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_health)\" redis-cli --no-auth-warning --user health ping | grep -q PONG"]
+      interval: 10s
+      retries: 10
+    restart: unless-stopped
+
+  # one-shot: creates the research tables in the EMPTY research database (refuses one with user / trading rows)
+  research-init:
+    <<: *hardening
+    build: ./backend
+    command: ["python", "-m", "app.intel.research_init"]
+    environment:
+      <<: *research-env
+      REDIS_USERNAME: intel
+    secrets: [{source: redis_intel, target: redis_password}]
+    networks: [research-data]
+    cpus: 0.25
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 32
+    tmpfs: ["/tmp:size=8m"]
+    depends_on:
+      research-postgres: {condition: service_healthy}
+    restart: "no"
+
+  # samples host pressure, production telemetry (read-only file) and research storage; publishes the research level
+  research-guard:
+    <<: *hardening
+    build: ./backend
+    command: ["python", "-m", "app.intel.guard_service"]
+    environment:
+      <<: *research-env
+      REDIS_USERNAME: guard
+      INTEL_GUARD_TELEMETRY_FILE: /telemetry/prod.json
+      INTEL_GUARD_HEALTH_FILE: /tmp/guard.hb
+    secrets: [{source: redis_guard, target: redis_password}]
+    # the host exporter's output, read-only; no Docker socket, no /var/run, no capability
+    volumes: ["${RESEARCH_TELEMETRY_DIR:-/var/lib/sirb-research/telemetry}:/telemetry:ro"]
+    tmpfs: ["/tmp:size=8m"]
+    networks: [research-data]           # no internet, no production network
+    cpus: ${RESEARCH_GUARD_CPUS:-0.2}
+    mem_limit: ${RESEARCH_GUARD_MEM:-128m}
+    memswap_limit: ${RESEARCH_GUARD_MEM:-128m}
+    pids_limit: 32
+    healthcheck:
+      # cheap on a small container: the decision file must be younger than 2 minutes (written every 15 s)
+      test: ["CMD-SHELL", "test -n \"$$(find /tmp/guard.hb -mmin -2)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      research-redis: {condition: service_healthy}
+      research-init: {condition: service_completed_successfully}
+    restart: unless-stopped
+
+  # the research worker: everything research does, gated by the guard; idle under profile OFF
+  intel-worker:
+    <<: *hardening
+    build: ./backend
+    command: ["python", "-m", "app.intel.worker"]
+    environment:
+      <<: *research-env
+      REDIS_USERNAME: intel
+      INTEL_WORKER_MODE: remote
+      INTEL_OFFLOAD: inline
+      INTEL_HEALTH_GATES_ENABLED: "true"
+      INTEL_WORKER_HEALTH_FILE: /tmp/worker.hb
+      SOLANA_RPC_URL: ${INTEL_SOLANA_RPC_URL:-https://api.mainnet-beta.solana.com}
+    secrets: [{source: redis_intel, target: redis_password}]
+    tmpfs: ["/tmp:size=16m"]
+    networks: [research-data, research-egress]
+    cpus: ${INTEL_WORKER_CPUS:-0.5}
+    mem_limit: ${INTEL_WORKER_MEM:-576m}
+    memswap_limit: ${INTEL_WORKER_MEM:-576m}
+    pids_limit: 64
+    # the heartbeat file's age, checked by the shell: starting Python every 30 s cost about 3 % of a vCPU at OFF
+    # (Stage A). The limit is app.intel.worker.health_check's: 3 heartbeats (INTEL_WORKER_HEARTBEAT_S 10) + 5 s.
+    healthcheck:
+      test: ["CMD-SHELL", "t=$$(stat -c %Y /tmp/worker.hb) || exit 1; test $$(( $$(date +%s) - t )) -le 35"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      research-redis: {condition: service_healthy}
+      research-init: {condition: service_completed_successfully}
+    restart: unless-stopped
+
+volumes:
+  research-pgdata:

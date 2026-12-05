@@ -46,6 +46,7 @@ from typing import Any
 from sqlalchemy import select
 
 from app import curve_live, paper_switches
+from app import discovery_tap
 from app.config import Settings, get_settings
 from app.models import Chain, GradPrice, PaperPosition
 
@@ -1053,6 +1054,9 @@ class PaperCurve:
                     if self.feed == "pumpportal":
                         await pp.send(json.dumps({"method": "subscribeMigration"}))
                     log.info("curve (paper): connected (feed %s)", self.feed)
+                    discovery_tap.connected("pumpportal")
+                    if hl is not None:
+                        discovery_tap.connected("helius_curve")
                     backoff = 2.0
                     self.pp_subbed = set()             # a new connection starts with no subscriptions
                     self._req: dict[int, str] = {}
@@ -1068,6 +1072,8 @@ class PaperCurve:
                 raise
             except Exception as exc:
                 log.warning("curve (paper): feed error %s; reconnecting in %.0fs", exc, backoff)
+                discovery_tap.disconnected("pumpportal", str(exc))
+                discovery_tap.disconnected("helius_curve", str(exc))
                 self.on_feed_lost(time.monotonic())     # open trades wait for the reconnect (up to a limit)
                 try:
                     async with SessionLocal() as session:
@@ -1129,6 +1135,8 @@ class PaperCurve:
                 log.warning("curve (paper): PumpPortal %s", str(msg)[:200])
                 continue
             now = time.monotonic()
+            if msg.get("txType") in ("create", "buy", "sell", "migrate"):
+                discovery_tap.emit("pumpportal", str(msg.get("txType")), msg=msg)   # research copy (no-op if off)
             if msg.get("txType") == "create":
                 mint = self.on_create(msg, now)
                 if mint and hl is not None:
@@ -1149,6 +1157,8 @@ class PaperCurve:
             mint = self._sub.get(p.get("subscription"))
             data = (((p.get("result") or {}).get("value") or {}).get("data") or [None])[0]
             if mint and data:
+                discovery_tap.emit("helius_curve", "curve_account", mint=mint, data=data,
+                                   slot=((p.get("result") or {}).get("context") or {}).get("slot"))
                 self.on_curve(mint, data, time.monotonic())
 
     async def _housekeep(self, pp, hl, SessionLocal) -> None:

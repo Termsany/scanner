@@ -4,8 +4,9 @@ name: ci
 
 on:
   push:
-    branches: [main, development-v2]
+    branches: [main, development-v2, "feature/**"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -36,6 +37,77 @@ jobs:
       - name: Static security scan (medium and high)
         run: pip install bandit && bandit -q -r app -ll
 
+  # Research (intel) layer against real PostgreSQL 16 and Redis 7 service containers: upserts, transactions,
+  # SKIP LOCKED / leases, NUMERIC precision, additive migration, retention, the shared Redis budget, and a
+  # synthetic benchmark (labelled synthetic; not a production measurement). Throw-away databases, no secrets.
+  intel-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: intel_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ci" --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      TEST_PG_URL: postgresql+asyncpg://ci:ci@localhost:5432/intel_test
+      TEST_REDIS_URL: redis://localhost:6379/15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: PostgreSQL and Redis integration tests
+        run: python -m pytest -q -rs tests/test_intel_pg.py
+      - name: Recovery-code concurrency on real PostgreSQL (row locks under READ COMMITTED)
+        run: python -m pytest -q -rs tests/test_recovery_codes_pg.py
+      - name: Synthetic benchmark on PostgreSQL (not a production measurement)
+        run: python -m bench.intel_bench --db "$TEST_PG_URL" --cycles 60
+      - name: Checkout the pre-optimisation code (3e2105d) for the contention comparison
+        uses: actions/checkout@v4
+        with:
+          ref: 3e2105d18d37adbe832099ec6333d94e6ad1bbc0
+          path: before
+          persist-credentials: false
+      - name: Contention benchmark, before vs after, same synthetic workload (3 runs each, medians)
+        run: |
+          cp bench/intel_bench.py ../before/backend/bench/
+          for i in 1 2 3; do
+            (cd ../before/backend && python -m bench.intel_bench --db "$TEST_PG_URL" --only contention --out "$GITHUB_WORKSPACE/before_$i.json" > /dev/null)
+            INTEL_OFFLOAD=thread python -m bench.intel_bench --db "$TEST_PG_URL" --only contention --out "$GITHUB_WORKSPACE/thread_$i.json" > /dev/null
+            INTEL_OFFLOAD=process python -m bench.intel_bench --db "$TEST_PG_URL" --only contention --out "$GITHUB_WORKSPACE/after_$i.json" > /dev/null
+          done
+          echo "== before (3e2105d) vs after, research CPU in a worker thread"
+          python bench/compare.py "$GITHUB_WORKSPACE"/before_*.json -- "$GITHUB_WORKSPACE"/thread_*.json
+          echo "== before (3e2105d) vs after, research CPU in a worker process (default)"
+          python bench/compare.py "$GITHUB_WORKSPACE"/before_*.json -- "$GITHUB_WORKSPACE"/after_*.json
+      - name: Isolation benchmark, in-process vs the research worker under each resource profile (5 runs, medians)
+        # publisher metrics on (Publisher.report_forever every 1 s, 15x production's 15 s: the conservative case);
+        # the acceptance targets in bench/compare_isolation.py are unchanged
+        run: |
+          nproc; grep -m1 "model name" /proc/cpuinfo || true; free -m
+          for i in 1 2 3 4 5; do
+            python -m bench.isolation_bench --db "$TEST_PG_URL" --redis "redis://localhost:6379/14" --profiles full,balanced,lean --publisher-metrics-s 1 --out "$GITHUB_WORKSPACE/iso_$i.json" > /dev/null
+          done
+          python bench/compare_isolation.py "$GITHUB_WORKSPACE"/iso_*.json
+      - name: Storage measurement on PostgreSQL (synthetic; per-unit bytes incl. TOAST, indexes and WAL)
+        run: python -m bench.storage_bench --db "$TEST_PG_URL" --out "$GITHUB_WORKSPACE/storage.json"
+
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -54,6 +126,44 @@ jobs:
       - run: npm run build
         env:
           NEXT_PUBLIC_API_URL: ""
+
+  staging-config:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Staging compose file resolves (no containers are started)
+        run: |
+          docker compose version
+          # staging's own Redis ACL passwords (throwaway, this runner only), never production's ./secrets
+          sudo SECRETS_DIR=secrets-staging bash deploy/redis/make_secrets.sh
+          cp backend/.env.example backend/.env
+          cp backend/.env.example backend/.env.staging
+          docker compose -p alpha-staging -f docker-compose.yml -f docker-compose.staging.yml \
+            --env-file .env.staging.example config > staged.yml
+          # staging must never carry a live mode or a key, and the research worker gets the bounded profile
+          python3 - <<'PY'
+          import yaml
+          c = yaml.safe_load(open("staged.yml"))
+          s = c["services"]
+          for name in ("api", "worker"):
+              env = s[name]["environment"]
+              assert env["LIVE_MODE"] in ("off", "dry"), env["LIVE_MODE"]
+              assert env["ETH_TRADER_MODE"] == "off"
+              assert not env.get("LIVE_PRIVATE_KEY") and not env.get("ETH_PRIVATE_KEY")
+          iw = s["intel-worker"]
+          assert iw["environment"]["INTEL_WORKER_PROFILE"] == "balanced"
+          assert float(iw["cpus"]) == 0.5, iw["cpus"]
+          assert all(p["host_ip"] == "127.0.0.1" for n in ("api", "dashboard") for p in s[n]["ports"])
+          assert c["name"] == "alpha-staging"
+          print("staging config OK")
+          PY
+          # Stage A invariants (deploy/staging/stage_a_preflight.py): no key, no live, every research flag off,
+          # staging-only database / Redis / volumes / ports, Redis ACL users with staging's own secrets
+          python3 -m pip install --quiet pyyaml
+          python3 deploy/staging/stage_a_preflight.py staged.yml --stage A
 
   compose-smoke:
     # The production docker-compose.yml, started for real: its hardening (cap_drop ALL, no-new-privileges, the
@@ -75,17 +185,18 @@ jobs:
           cp backend/.env.example backend/.env
           printf '\nLIVE_MODE=off\nETH_TRADER_MODE=off\n' >> backend/.env
           docker compose -p smoke up -d --build --wait --wait-timeout 600 postgres redis api dashboard
-      - name: The worker stays up with cap_drop ALL
+      - name: The worker and the research worker stay up with cap_drop ALL
         run: |
-          docker compose -p smoke up -d worker
+          docker compose -p smoke up -d worker intel-worker
           sleep 45
           docker compose -p smoke ps
-          docker inspect -f '{{.Name}} capdrop={{.HostConfig.CapDrop}} secopt={{.HostConfig.SecurityOpt}} running={{.State.Running}} restarts={{.RestartCount}}' smoke-api-1 smoke-worker-1
+          docker inspect -f '{{.Name}} capdrop={{.HostConfig.CapDrop}} secopt={{.HostConfig.SecurityOpt}} running={{.State.Running}} restarts={{.RestartCount}}' smoke-api-1 smoke-worker-1 smoke-intel-worker-1
           [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' smoke-worker-1)" = "true 0" ]
+          [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' smoke-intel-worker-1)" = "true 0" ]
       - name: No Redis password in any container's environment or Redis command line
         run: |
-          for c in smoke-api-1 smoke-worker-1 smoke-redis-1; do
-            for name in redis_api redis_worker redis_health; do
+          for c in smoke-api-1 smoke-worker-1 smoke-intel-worker-1 smoke-redis-1; do
+            for name in redis_api redis_worker redis_intel redis_health; do
               pw=$(sudo cat secrets/$name.pw)
               if docker inspect "$c" | grep -qF "$pw"; then echo "FAIL $name visible in $c's config"; exit 1; fi
             done
@@ -94,6 +205,8 @@ jobs:
             echo "FAIL plaintext password on the redis-server command line"; exit 1
           fi
           echo "PASS no plaintext Redis password in container config or the server command line"
+      - name: Research bus end to end with the ACLs on (publish, consume, crash recovery, ack, metrics, heartbeat)
+        run: P=smoke bash deploy/redis/intel_bus_smoke.sh
       - name: Redis isolation and ACL checks (deploy/redis/acl_smoke.sh)
         run: P=smoke bash deploy/redis/acl_smoke.sh
       - name: The worker stops cleanly on SIGTERM (app/shutdown.py)
@@ -110,5 +223,116 @@ jobs:
       - name: Logs (tail) and clean up
         if: always()
         run: |
-          docker compose -p smoke logs --tail 60 redis api worker dashboard || true
+          docker compose -p smoke logs --tail 60 redis api worker intel-worker dashboard || true
           docker compose -p smoke down -v || true
+
+  # Single-VPS research stack (docs/intelligence/SINGLE_VPS_ARCHITECTURE.md): the scanner's PostgreSQL / Redis and
+  # the research stack's OWN PostgreSQL / Redis, all four pinned to cores 0-1 with the benchmark itself (an emulated
+  # 2-vCPU host; the research containers get the research stack's limits). Synthetic; repeated runs; interleaved
+  # idle / busy blocks. Safety gates (no silent loss, bounded queues, no worker crash, RSS under the limit) fail the
+  # job; the performance gates (p95 <= 5 %, hand-over < 1 ms, query <= 2x) are printed PASS / FAIL, unchanged.
+  # Two arms, each profile in its own job (parallel): "stress" hands over a full capture every 0.25 s (about 240x
+  # production's full-capture rate) in bursts; "realistic" one every 5 s over longer segments (about 12x). The gates
+  # are the same for both and are reported for both; neither replaces the other.
+  single-vps-bench:
+    name: single-vps-bench (${{ matrix.arm }}, ${{ matrix.profile }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arm: stress, profile: minimal, interval: "0.25", cycles: "200"}
+          - {arm: stress, profile: balanced, interval: "0.25", cycles: "200"}
+          - {arm: realistic, profile: minimal, interval: "5", cycles: "1500"}
+          - {arm: realistic, profile: balanced, interval: "5", cycles: "1500"}
+    services:
+      postgres:
+        image: postgres:16
+        env: {POSTGRES_USER: ci, POSTGRES_PASSWORD: ci, POSTGRES_DB: scanner}
+        ports: ["5432:5432"]
+        options: >-
+          --cpuset-cpus 0,1
+          --health-cmd "pg_isready -U ci" --health-interval 5s --health-timeout 5s --health-retries 20
+      research-postgres:
+        image: postgres:16
+        env: {POSTGRES_USER: ci, POSTGRES_PASSWORD: ci, POSTGRES_DB: research}
+        ports: ["5433:5432"]
+        options: >-
+          --cpuset-cpus 0,1 --cpus 0.25 --cpu-shares 128 --memory 320m --memory-swap 320m
+          --health-cmd "pg_isready -U ci" --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --cpuset-cpus 0,1
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 20
+      research-redis:
+        image: redis:7
+        ports: ["6380:6379"]
+        options: >-
+          --cpuset-cpus 0,1 --cpus 0.1 --cpu-shares 128 --memory 96m --memory-swap 96m
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Protection and isolation tests (guard, telemetry, relay, worker under the guard, compose invariants)
+        run: python -m pytest -q tests/test_single_vps_guard.py tests/test_single_vps_telemetry.py tests/test_single_vps_stack.py
+      - name: Single-VPS benchmark, ${{ matrix.arm }} arm, ${{ matrix.profile }}, 5 runs (interleaved blocks; medians)
+        run: |
+          nproc; grep -m1 "model name" /proc/cpuinfo || true; free -m; cat /proc/pressure/cpu || true
+          for i in 1 2 3 4 5; do
+            python -m bench.single_vps_bench --profile ${{ matrix.profile }} --cpus 0,1               --capture-interval-s ${{ matrix.interval }} --cycles ${{ matrix.cycles }}               --scanner-db postgresql+asyncpg://ci:ci@localhost:5432/scanner               --research-db postgresql+asyncpg://ci:ci@localhost:5433/research               --scanner-redis redis://localhost:6379/0 --research-redis redis://localhost:6380/0               --out "$GITHUB_WORKSPACE/svps_${{ matrix.arm }}_${{ matrix.profile }}_$i.json" > /dev/null
+          done
+      - name: Acceptance gates (safety gates enforced; performance gates reported)
+        run: |
+          python bench/compare_single_vps.py "$GITHUB_WORKSPACE"/svps_${{ matrix.arm }}_${{ matrix.profile }}_*.json             --enforce-safety --json "$GITHUB_WORKSPACE/svps_${{ matrix.arm }}_${{ matrix.profile }}_summary.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: single-vps-bench-${{ matrix.arm }}-${{ matrix.profile }}
+          path: svps_*.json
+          retention-days: 14
+
+  # The research stack started for real with docker-compose.research.yml: isolation checks, then protection drills
+  # (stale telemetry, guard loss, Redis outage, worker crash, memory and CPU limits). Its own throwaway secrets; no
+  # production file, network or credential exists on the runner.
+  research-stack-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RESEARCH_TELEMETRY_DIR: ${{ github.workspace }}/telemetry
+      RESEARCH_GUARD_COOLDOWN_S: "5"
+      RESEARCH_GUARD_RECOVER_SAMPLES: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Research secrets and env for this run only; preflight on the rendered file
+        run: |
+          sudo bash deploy/research/make_secrets.sh
+          sudo chown "$(id -u)" .env.research
+          sed -i 's/^INTEL_RESEARCH_PROFILE=.*/INTEL_RESEARCH_PROFILE=minimal/' .env.research
+          mkdir -p "$RESEARCH_TELEMETRY_DIR"
+          docker compose -p sirb-research -f docker-compose.research.yml --env-file .env.research config > research.yml
+          python3 -m pip install --quiet pyyaml
+          python3 deploy/research/research_preflight.py research.yml
+          python3 deploy/research/research_preflight.py --raw docker-compose.research.yml             docker-compose.research.slice.yml docker-compose.research.handoff.yml --env-file .env.research --handoff
+      - name: Start the research stack (no slice on CI)
+        run: docker compose -p sirb-research -f docker-compose.research.yml --env-file .env.research up -d --build --wait --wait-timeout 600
+      - name: Isolation checks and protection drills
+        run: P=sirb-research bash deploy/research/stack_smoke.sh drills
+      - name: Logs (tail) and clean up
+        if: always()
+        run: |
+          docker compose -p sirb-research -f docker-compose.research.yml --env-file .env.research ps -a || true
+          docker compose -p sirb-research -f docker-compose.research.yml --env-file .env.research logs --tail 60 || true
+          docker compose -p sirb-research -f docker-compose.research.yml --env-file .env.research down -v || true

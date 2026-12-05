@@ -37,6 +37,18 @@ import type {
   CurveBotIn,
   CurveRuleIn,
   CurveRuleOut,
+  ResearchBaseline,
+  SmClusterList,
+  SmCopyLatency,
+  SmOverview,
+  SmTokenRows,
+  SmValidation,
+  SmWalletDetail,
+  SmWalletList,
+  ResearchHealth,
+  ResearchPipeline,
+  BacktestRunOut,
+  BacktestDetail,
 } from "./types";
 
 // Empty string = same origin (production behind nginx: /api and /ws are proxied to the backend).
@@ -482,4 +494,39 @@ export const api = {
       body: JSON.stringify({ chain, address }),
       signal,
     }),
+
+  // ---- research (admin + second factor; simulated results are labelled as such) ----
+  researchHealth: (password: string, signal?: AbortSignal) =>
+    request<ResearchHealth>("/api/research/health", { ...adm(password), signal }),
+  researchPipeline: (password: string, signal?: AbortSignal) =>
+    request<ResearchPipeline>("/api/research/pipeline", { ...adm(password), signal }),
+  researchBaseline: (password: string, horizon: string, signal?: AbortSignal) =>
+    request<ResearchBaseline>(`/api/research/baseline${qs({ horizon })}`, { ...adm(password), signal }),
+  researchBacktests: (password: string, signal?: AbortSignal) =>
+    request<{ items: BacktestRunOut[] }>("/api/research/backtests", { ...adm(password), signal }),
+  researchBacktest: (password: string, runId: string, signal?: AbortSignal) =>
+    request<BacktestDetail>(`/api/research/backtests/${encodeURIComponent(runId)}?trades=0`, { ...adm(password), signal }),
+  smOverview: (password: string, signal?: AbortSignal) =>
+    request<SmOverview>("/api/research/sm/overview", { ...adm(password), signal }),
+  smWallets: (password: string, params: { state?: string; sort?: string; page?: number }, signal?: AbortSignal) =>
+    request<SmWalletList>(`/api/research/sm/wallets${qs(params)}`, { ...adm(password), signal }),
+  smWallet: (password: string, chain: string, address: string, signal?: AbortSignal) =>
+    request<SmWalletDetail>(`/api/research/sm/wallets/${encodeURIComponent(chain)}/${encodeURIComponent(address)}`,
+      { ...adm(password), signal }),
+  smClusters: (password: string, signal?: AbortSignal) =>
+    request<SmClusterList>("/api/research/sm/clusters", { ...adm(password), signal }),
+  smCopyLatency: (password: string, signal?: AbortSignal) =>
+    request<SmCopyLatency>("/api/research/sm/copy-latency", { ...adm(password), signal }),
+  smTokens: (password: string, signal?: AbortSignal) =>
+    request<SmTokenRows>("/api/research/sm/tokens", { ...adm(password), signal }),
+  smValidation: (password: string, horizon: string, signal?: AbortSignal) =>
+    request<SmValidation>(`/api/research/sm/validation${qs({ horizon })}`, { ...adm(password), signal }),
+  // Early Discovery / Anti-Manipulation research (admin + second factor; read-only)
+  early: <T,>(password: string, path: string, params: Record<string, string | number | undefined> = {}, signal?: AbortSignal) =>
+    request<T>(`/api/research/early/${path}${qs(params)}`, { ...adm(password), signal }),
+  // Entry Timing / Alpha Scoring V2 research (admin + second factor; read-only, experimental, simulated)
+  alpha: <T,>(password: string, path: string, params: Record<string, string | number | undefined> = {}, signal?: AbortSignal) =>
+    request<T>(`/api/research/alpha/${path}${qs(params)}`, { ...adm(password), signal }),
+  researchRunBacktest: (password: string, body: Record<string, unknown>) =>
+    request<BacktestRunOut>("/api/research/backtests", { method: "POST", body: JSON.stringify(body), ...adm(password) }),
 };

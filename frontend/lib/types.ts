@@ -1013,3 +1013,237 @@ export interface CurveBotIn {
   exit_at: number | null;
   tp_pct: number | null;
 }
+
+// ---- Research (Intelligence V2, admin only) ----------------------------------------------------------------
+export interface ResearchGroup {
+  n_events: number;
+  n_complete: number;
+  n_unavailable: number;
+  n_pending: number;
+  insufficient: boolean;
+  gross_mean_pct: number | null;
+  net_mean_pct: number | null;
+  net_mean_ci: [number, number] | null;
+  net_median_pct: number | null;
+  net_win_rate: number | null;
+  net_win_rate_ci: [number, number] | null;
+  target_before_stop_rate: number | null;
+  target_before_stop_ci: [number, number] | null;
+  n_ambiguous: number;
+  rug_rate: number | null;
+}
+
+export interface ResearchBaseline {
+  measured: boolean;
+  simulated: boolean;
+  horizon: string;
+  label: string;
+  period: [string | null, string | null];
+  n_events: number;
+  n_v1_signals: number;
+  enough_data: boolean;
+  note: string;
+  overall_v1: ResearchGroup;
+  signal_level: {
+    n_labelled: number;
+    n_unknown_label: number;
+    precision: number | null;
+    precision_ci: [number, number] | null;
+    recall: number | null;
+    fpr: number | null;
+    recall_valid: boolean;
+    insufficient: boolean;
+  };
+  breakdowns: Record<string, Record<string, ResearchGroup>>;
+}
+
+export interface Pctl { n: number; p50: number | null; p95: number | null; p99: number | null; max: number | null }
+
+/** /api/research/pipeline: the research hand-over measured on real traffic (not a benchmark). */
+export interface ResearchPipeline {
+  status: "OK" | "WARN" | "FAIL" | "UNKNOWN" | "OFF";
+  research_enabled: boolean;
+  publisher: {
+    heartbeat_age_s: number | null; metrics_age_s: number | null; epoch: string | null;
+    handover_us: Pctl | null; publish_ms: Pctl | null;
+    queue: { depth: number; max: number; oldest_age_ms: number } | null;
+    drops: { local_queue_overflow: number; stream_backlog_overflow: number; publish_failures: number;
+      build_errors: number; total: number } | null;
+    window: { seconds: number; submitted: number; dropped: number; drop_share: number } | null;
+    counters: Record<string, number> | null; bus_down: boolean | null;
+  } | null;
+  worker: {
+    heartbeat_age_s: number | null; consumer: string | null; paused: boolean | null; throttled: string | null;
+    backlog: Record<string, number> | null; oldest_age_s: number | null; db_ping_ms: number | null;
+    rss_mb: number | null; gates_status: string | null;
+  } | null;
+  streams: Record<string, Record<string, number | boolean | null>>;
+  last_24h: Record<string, number>;
+  alerts: { check: string; severity: "WARN" | "FAIL"; text: string; value?: number | null }[];
+  alert_log: { check: string; at: string | null; value: number | null; fail: number | null }[];
+}
+
+export interface ResearchHealth {
+  flags: Record<string, boolean | number>;
+  throughput: { observations_1h: number; observations_24h: number; events_24h_by_mode: Record<string, number> };
+  freshness: { last_observation_age_s: number | null; last_outcome_age_s: number | null };
+  missing_feature_rate_24h: number | null;
+  provider_failures_24h: Record<string, number>;
+  rate_limited_24h: Record<string, number>;
+  duplicates_24h: number;
+  captures_dropped_24h: number;
+  outcome_backlog: { tracking: number; overdue: number };
+  backtests: { queued: number; running: number; failed_recent: number; duration_s_avg: number | null; duration_s_max: number | null };
+  storage_rows: Record<string, number>;
+  workers: Record<string, { status: string; heartbeat_age_s: number | null; cursor: string | null }>;
+}
+
+export interface BacktestRunOut {
+  run_id: string;
+  status: "queued" | "running" | "done" | "failed";
+  simulated: true;
+  strategy_id: string;
+  strategy_version: string;
+  dataset_version: string | null;
+  config_hash: string;
+  seed: number;
+  git_commit: string | null;
+  split: string | null;
+  n_events: number | null;
+  n_trades: number | null;
+  error: string | null;
+  created_at: string;
+  duration_s: number | null;
+}
+
+export interface TradeStats {
+  n: number;
+  insufficient: boolean;
+  win_rate: number | null;
+  mean_pct: number | null;
+  mean_pct_ci: [number, number] | null;
+  total_usd: number;
+  profit_factor: number | null;
+  max_drawdown_usd: number;
+}
+
+export interface BacktestDetail extends BacktestRunOut {
+  assumptions: Record<string, string>;
+  metrics: {
+    gross: TradeStats;
+    net: TradeStats & { failed_tx_fees_usd: number };
+    n_filled: number;
+    n_failed: number;
+    n_partial: number;
+    skipped: Record<string, number>;
+    exit_reasons: Record<string, number>;
+    baseline_random_same_count?: { net: TradeStats };
+    sensitivity?: { cost: { multiplier: number; net_mean_pct: number | null; n: number }[] };
+  } | null;
+}
+
+// ---- Smart Money Intelligence V2 (admin research, experimental shadow mode) ------------------------------------
+export interface SmLabelled {
+  experimental: true;
+  calibrated: false;
+  note: string;
+}
+export interface SmOverview extends SmLabelled {
+  flags: Record<string, boolean>;
+  lifecycle: Record<string, number>;
+  discovery_sources: Record<string, number>;
+  counts: Record<string, number>;
+  clusters_latest: { as_of: string | null; clusters: number };
+  entries_with_research_event: number;
+  engine: { heartbeat_at: string | null; last: Record<string, unknown> | null };
+}
+export interface SmWalletRow {
+  chain: string;
+  address: string;
+  state: string;
+  state_since: string | null;
+  first_observed_at: string | null;
+  first_source: string | null;
+  outcome_conditioned: boolean;
+  first_eligible_at: string | null;
+  score: number | null;
+  confidence: number | null;
+  copyability: number | null;
+  closed_trades: number;
+  realized_net_pnl_usd: number | null;
+  unknown_cost_positions: number | null;
+  open_positions: number | null;
+  realized_pnl_lamports: number | string | null;
+  expectancy_pct: number | null;
+  win_rate: number | null;
+  labels: { label: string; confidence: string }[];
+}
+export interface SmWalletList extends SmLabelled {
+  total: number;
+  page: number;
+  page_size: number;
+  wallets: SmWalletRow[];
+}
+export interface SmWalletDetail extends SmLabelled {
+  chain: string;
+  address: string;
+  state: string;
+  registry_events: { from: string | null; to: string; effective_at: string; evidence_until: string | null; source: string;
+    reason: string | null; criteria_version: string }[];
+  history: { as_of: string; score: number | null; confidence: number | null; copyability: number | null; closed_trades: number }[];
+  metrics: Record<string, unknown> | null;
+  dimensions: Record<string, unknown> | null;
+  classification: { labels?: { label: string; confidence: string; evidence?: Record<string, unknown> }[] } | null;
+  edges: { src: string; dst: string; kind: string; confidence: number; event_time: string; available_at: string; source: string }[];
+}
+export interface SmClusterList extends SmLabelled {
+  as_of: string | null;
+  clusters: { cluster_key: string; size: number; confidence: number; members: string[];
+    evidence: { links?: number; kinds?: Record<string, number> } | null; change: { change?: string } | null }[];
+  uncertain: { a: string; b: string; p: number; kinds: string[] }[];
+}
+export interface SmCopyLatency extends SmLabelled {
+  simulated: true;
+  state: string | null;
+  curve: { delay_s: number; entries: number; wallets: number; unavailable: number; mean_pct: number | null }[];
+}
+export interface SmTokenRows extends SmLabelled {
+  rows: { chain: string; token: string; observed_at: string; v1_points: number | null; v1_hits: number | null;
+    v2_score: number | null; components: Record<string, number> | null; independent_buyers: number | null;
+    qualified_buyers: number | null; net_flow_usd: number | null }[];
+}
+export interface SmGroup {
+  n_entries: number;
+  n_measured: number;
+  n_tokens: number;
+  insufficient: boolean;
+  precision_net_positive: number | null;
+  net_expectancy_pct: number | null;
+  net_expectancy_ci_token_bootstrap: [number, number] | null;
+  coverage: number | null;
+}
+export interface SmCompare {
+  groups: Record<string, SmGroup>;
+  difference_pct_points: number | null;
+  verdict: string;
+}
+export interface SmRanking {
+  n: number;
+  insufficient: boolean;
+  auc_net_positive: number | null;
+  spearman: number | null;
+}
+export interface SmValidation extends SmLabelled {
+  horizon: string;
+  n_entries: number;
+  n_candidates: number;
+  enough_data: boolean;
+  v1_vs_v2_selection: SmCompare;
+  quality_high_vs_low: SmCompare;
+  early_vs_late: SmCompare;
+  first_vs_repeat: SmCompare;
+  single_vs_multi: SmCompare;
+  sm_v2_vs_v1: { sm_v2: SmRanking; v1_component: SmRanking };
+  cluster_adjusted: { independent_buyers: SmRanking; raw_buyer_count: SmRanking };
+  walk_forward_v2_eligible: { n_folds: number; folds_with_data: number };
+}

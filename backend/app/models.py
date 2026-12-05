@@ -857,3 +857,7 @@ class WithdrawAddress(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     active_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+# Intelligence V2 research tables (additive `intel_*` tables) register on the same Base so init_db creates them.
+from app.intel import models as _intel_models  # noqa: E402,F401

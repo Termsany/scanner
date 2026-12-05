@@ -7,3 +7,6 @@ node_modules/
 .next/
 .claude/
 secrets/
+secrets-staging/
+secrets-research/
+.env.research

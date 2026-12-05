@@ -1,0 +1,10 @@
+[Unit]
+Description=Sirb research: production telemetry every 30 s
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=30
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

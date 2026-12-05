@@ -19,9 +19,22 @@ existing is altered, so rolling back needs no data migration.
 | Real client IPs show as the proxy | Add the proxy's address range to `TRUSTED_PROXIES` |
 | Admin locked out (lost phone) | `docker compose exec api python -m app.admin_tools reset-2fa <email>`, sign in, enroll again |
 | Every Jupiter trade "transaction refused" | Pause trading (`/live off`), send the log line for review. Do not add programs to `LIVE_TX_EXTRA_PROGRAMS` without understanding them |
+| `NOPERM` / `WRONGPASS` / `NOAUTH` in api or worker logs, or sign-in 503 right after deploying `8be7eff` (Redis ACLs) | The containers and Redis read different secret files: `docker compose up -d --force-recreate redis api worker` (after `make_secrets.sh --rotate` if a file was damaged). A `NOPERM` that persists is a missing ACL rule: roll back to `9e82392`; never widen a user's rights on the server |
+| Dry Jupiter trades fail with `swap build failed` (`8be7eff`) | That is the dry rehearsal showing what live would refuse; to turn it off: `LIVE_DRY_REHEARSE_JUPITER=false` |
+| Admin lost the phone and has recovery codes (`8be7eff`) | Sign in with a recovery code instead of the authenticator code, then enrol again; `reset-2fa` stays the fallback |
 | Jupiter trades fail with "simulation unavailable" | RPC problem: fix the RPC; `LIVE_TX_SIMULATE_JUPITER=false` only as a reviewed, temporary step (the static check stays on) |
 
 ## Full rollback (owner's OK)
+
+The final release is **`8be7eff`** (RELEASE_FREEZE_2026-12-03.md). Rollback targets, in order:
+1. **`9e82392`** (PRODUCTION_RELEASE_RUNBOOK.md, "Final release `8be7eff`", Block 6): no data step; `./secrets`
+   and the `recovery_codes` table stay and are ignored. **Its Redis limitation returns:** no authentication,
+   `protected-mode no`, every container on the compose network (the dashboard included) can read and write every
+   key, including the security cache, live prices and the sign-in counters. Keep that window short.
+2. **f681301** (the steps below): also reopens SEC-01..SEC-30.
+
+Rolling back during the **dry** stage changes no money: dry positions are `mode = 'dry'` rows that live code never
+trades. Keep `LIVE_MODE=dry` in `.env` across the rollback; going back to live is its own approval.
 1. `/live off` (pause new buys).
 2. `docker compose stop worker` (clean stop releases the lease).
 3. `git checkout <previous main commit>` (the commit before the merge; `git log --first-parent main`).

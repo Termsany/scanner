@@ -4,8 +4,9 @@
 Telegram the operator when something stops or runs low, once per problem (repeated every REPEAT_HOURS while it
 lasts) and again when it is fixed. Standard library only: it must keep working when the app's containers don't.
 
-Checks: containers up and healthy, copy-trading engines stepping (heartbeat), scanner cycles, the public site,
-the Solana RPC, SOL left in each active trading wallet, disk space, and how old the last backup is.
+Checks: containers up and healthy, copy-trading engines stepping (heartbeat), scanner cycles, the research
+pipeline (worker heartbeat, the scanner publisher's metrics, pipeline alerts; only where research is deployed),
+the public site, the Solana RPC, SOL left in each active trading wallet, disk space, and how old the last backup is.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ SITE = os.environ.get("WATCHDOG_SITE", "https://scanner.da3m.io/healthz")
 SERVICES = ("api", "worker", "postgres", "redis", "dashboard")
 HEARTBEAT_MAX_MIN = 6           # engines write every minute
 SCANNER_MAX_MIN = 20
+RESEARCH_WORKER_MAX_MIN = 5     # the research worker writes its database heartbeat about once a minute
+RESEARCH_PUBLISHER_MAX_MIN = 8  # the scanner publisher's metrics, copied by the worker with that heartbeat
 LOW_SOL = float(os.environ.get("WATCHDOG_LOW_SOL", "0.03"))
 DISK_MAX_PCT = 85
 BACKUP_MAX_HOURS = 27
@@ -144,6 +147,9 @@ def checks() -> dict[str, str]:
         except Exception as e:  # noqa: BLE001
             bad["db"] = f"Can't query the database: {type(e).__name__}"
 
+    if db_ok:
+        bad.update(research_checks())
+
     # public site
     code, _ = http(SITE)
     if code != 200:
@@ -174,6 +180,35 @@ def checks() -> dict[str, str]:
         bad["backup"] = "No database backup has run yet"
     except Exception as e:  # noqa: BLE001
         bad["backup"] = f"Can't read the backup status: {type(e).__name__}"
+    return bad
+
+
+def research_checks() -> dict[str, str]:
+    """Research hand-over (app.intel): silent where research is not deployed (no table, no worker row)."""
+    try:
+        rows = sql("select job, coalesce(heartbeat_at::text,'') from intel_job_checkpoints "
+                   "where job in ('worker:research','publisher:scanner')")
+    except Exception:  # noqa: BLE001 - no research tables on this host
+        return {}
+    return research_problems({job: at for job, at in rows},
+                             sql("select provider, count(*) from intel_data_quality_events where kind='pipeline_alert' "
+                                 "and observed_at > now() - interval '15 minutes' group by provider"))
+
+
+def research_problems(beats: dict[str, str], alerts: list[list[str]]) -> dict[str, str]:
+    bad: dict[str, str] = {}
+    if "worker:research" not in beats:
+        return bad                                   # research worker never ran here: nothing to watch
+    w = beats.get("worker:research") or ""
+    if not w or age_min(w) > RESEARCH_WORKER_MAX_MIN:
+        bad["research:worker"] = f"Research worker stopped (last heartbeat {age_min(w):.0f} min ago)" if w else             "Research worker has no heartbeat"
+        return bad
+    p = beats.get("publisher:scanner") or ""
+    if not p or age_min(p) > RESEARCH_PUBLISHER_MAX_MIN:
+        bad["research:publisher"] = ("The scanner stopped reporting research hand-over metrics"
+                                     + (f" ({age_min(p):.0f} min ago)" if p else ""))
+    for check, n in alerts:
+        bad[f"research:{check}"] = f"Research pipeline alert: {check} ({n}x in 15 min)"
     return bad
 
 

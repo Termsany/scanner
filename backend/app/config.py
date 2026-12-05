@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 
@@ -543,6 +545,155 @@ class Settings(BaseSettings):
     assistant_daily_limit: int = 200          # questions a day, all chats
     assistant_memory_minutes: float = 30.0    # a chat's conversation is kept this long after its last question
     public_dashboard_url: str | None = None  # deep links in alerts, e.g. https://scanner.example.com
+
+    # --- Alpha Intelligence V2 (research only; docs/intelligence) ------------------------------------
+    # Everything here is OFF by default. Nothing in app/intel is read by the live trader, the paper engine or
+    # the V1 score: it records point-in-time snapshots, measures outcomes and runs simulations, nothing else.
+    intel_capture_enabled: bool = False          # snapshot every scanner candidate (rejected ones too)
+    intel_capture_timeout_seconds: float = 20.0  # a capture batch that takes longer is dropped (scanner unaffected)
+    intel_capture_max_per_cycle: int = 2_000     # candidates written per cycle at most
+    intel_capture_every_n_cycles: int = 5        # all candidates every Nth cycle; event-producing ones every cycle
+    intel_research_min_score: int = 50           # evaluated candidates at/above this get a tracked research event
+    intel_negative_sample_rate: float = 0.05     # share of lower-scored candidates tracked too (recall estimates)
+    intel_research_cooldown_seconds: int = 3_600 # one research event per token per hour (duplicate suppression)
+    intel_outcomes_enabled: bool = False         # price follow-up of tracked events (DexScreener, budgeted)
+    intel_outcome_interval_seconds: float = 60.0
+    intel_outcome_max_tokens: int = 600          # tracked tokens priced per pass at most
+    intel_outcome_requests_per_minute: int = 60  # DexScreener budget for this loop (their limit is 300/min)
+    intel_shadow_enabled: bool = False           # experimental scores computed and stored, never acted on
+    intel_retention_days: int = 90               # candidate observations / feature snapshots / price points
+    intel_retention_signal_days: int = 365       # signal events, outcomes, backtests
+    intel_backtest_max_events: int = 200_000     # bound on a single backtest's input
+    intel_backtest_timeout_seconds: float = 300.0
+    intel_backtest_max_concurrent: int = 1
+
+    # Smart Money Intelligence V2 (Phase 3/4): shadow only, off by default (docs/intelligence/SMART_MONEY_V2.md).
+    intel_sm_enabled: bool = False               # the shadow engine (registry, scores, graph, clusters, attribution)
+    intel_sm_interval_seconds: int = 900
+    intel_sm_run_timeout_seconds: float = 600.0
+    intel_sm_rows_per_step: int = 2000           # rows read per step per pass (tracker trades, snapshots, entries)
+    intel_sm_wallets_per_run: int = 200          # wallets evaluated per pass (least recently evaluated first)
+    intel_sm_discovery_interval_minutes: int = 360
+    intel_sm_discovery_max_per_run: int = 200    # new wallets per discovery run
+    intel_sm_discovery_per_token: int = 10       # wallets taken per sampled token
+    intel_sm_discovery_token_rate: float = 0.1   # outcome-blind hash sample of observed candidates
+    intel_sm_discovery_max_tokens: int = 100
+    intel_sm_early_fetch_tokens: int = 5         # tokens per run whose first buyers are fetched on chain
+    intel_sm_sync_enabled: bool = False          # Solana RPC history sync of registry wallets
+    intel_sm_sync_wallets_per_run: int = 20
+    intel_sm_sync_max_calls: int = 400           # RPC calls per pass
+    intel_sm_rpc_per_minute: int = 60            # shared RPC window (Redis) ...
+    intel_sm_rpc_scanner_reserve: int = 30       # ... of which research may never take the last N
+    intel_sm_history_days: int = 30              # history depth on the first sync
+    intel_sm_history_pages: int = 5              # x 100 signatures
+    intel_sm_max_tx_per_day: int = 500           # above this a wallet is not synced further (bot)
+    intel_sm_graph_days: int = 30
+    intel_sm_graph_max_moves: int = 200_000
+    intel_sm_graph_max_edges: int = 50_000
+    intel_sm_attribution_events: bool = True     # tracked wallet buys become research events (priced by outcomes)
+    intel_sm_infra_addresses: list[str] = Field(default_factory=list)  # extra exchange / bridge / router addresses (never clustered)
+    intel_sm_retention_days: int = 180           # wallet movements, edges, metrics, cluster snapshots
+    intel_max_db_sessions: int = 2               # concurrent DB sessions all intel background work may hold
+    # Research database pool (Phase 5): intel work uses its own small pool, never the scanner's, with server-side
+    # limits so a slow research query is cancelled instead of holding locks or connections.
+    intel_db_pool_size: int = 2                  # research connections (no overflow)
+    intel_db_pool_timeout_s: float = 10.0        # wait for a research connection, then skip the step
+    intel_db_statement_timeout_ms: int = 15_000  # PostgreSQL: cancel a research statement after this
+    intel_db_lock_timeout_ms: int = 2_000        # PostgreSQL: never wait long on a lock the scanner holds
+    intel_db_idle_tx_timeout_ms: int = 60_000    # PostgreSQL: end a research transaction left idle
+    intel_batch_rows: int = 250                  # rows per research transaction (short transactions)
+    intel_yield_ms: float = 4.0                  # research CPU slice before yielding the event loop
+    intel_pause_ms: float = 20.0                 # pause between research batches (scanner goes first)
+    # Early Discovery and Anti-Manipulation (Phase 5/6): research only, shadow, off by default
+    intel_discovery_enabled: bool = False        # install the read-only tap on the curve / graduation feeds
+    intel_early_enabled: bool = False            # run the early-discovery research engine
+    intel_discovery_tap_max: int = 20_000        # bounded tap queue (oldest dropped and counted as a gap)
+    intel_discovery_drain_max: int = 5_000       # items normalized per drain
+    intel_discovery_drain_seconds: float = 2.0
+    intel_early_interval_seconds: int = 30       # scoring / manipulation / lifecycle pass
+    intel_early_tokens_per_pass: int = 300
+    intel_early_first_buyers: int = 20           # first N observed buyers analysed
+    intel_early_first_window_s: int = 300        # ... within this long of the first trade
+    intel_early_signal_min_score: float = 65.0   # research signal threshold (shadow only)
+    intel_early_max_risk: float = 60.0           # research signals above this manipulation risk are rejected
+    intel_tick_max_per_minute: int = 3_000       # stored ticks per minute (the rest counted as a coverage gap)
+    intel_tick_retention_hours: int = 48         # raw ticks; older ones are downsampled to one-minute bars
+    intel_tick_bar_retention_days: int = 30
+    intel_discovery_rpc_sample_rate: float = 0.05   # share of new tokens whose creation block time is looked up
+    intel_discovery_rpc_per_minute: int = 20     # budget for those lookups (public RPC, shared budget)
+    intel_offload: str = "process"               # process | thread | inline: where CPU-heavy research runs
+    intel_offload_workers: int = 1               # research CPU processes (one core at most by default)
+    # Phase 7: research runs in its own process (python -m app.intel.worker, compose service intel-worker).
+    # remote: the scanner only hands capture / tap batches to Redis Streams; outcomes, Smart Money, early discovery
+    # and Alpha V2 run in the research worker. inprocess: the Phase 1-6 behaviour (tests, single-box development).
+    intel_worker_mode: str = "remote"
+    intel_bus_prefix: str = "sirb:intel"         # Redis key prefix of the research streams
+    intel_bus_max_backlog: int = 2_000           # per stream; above it the producer drops and counts (never blocks)
+    intel_bus_local_queue: int = 64              # scanner-side hand-over queue (messages); full -> dropped, counted
+    intel_bus_max_retries: int = 5               # deliveries before a message goes to the dead-letter stream
+    intel_bus_claim_idle_ms: int = 60_000        # a pending message idle this long is reclaimed (dead consumer)
+    intel_bus_dlq_max: int = 1_000               # dead-letter stream length bound
+    intel_bus_tap_batch: int = 500               # discovery-tap items per message
+    intel_bus_tap_seconds: float = 1.0           # scanner side: forward the tap this often
+    # Tracker-trade hand-over (single-VPS Stage D', docs/intelligence/V1_V2_PAPER_SHADOW.md): the scanner process
+    # forwards new V1 tracker trades (wallet_trades) to the research bus so Smart Money V2 has an input in the
+    # isolated research stack. Off by default. Sirb's own trading wallets are removed before publishing and wallet
+    # labels are never sent. One primary-key range read of at most `batch` rows every `seconds`, on research's own
+    # small pool (never the scanner's connections).
+    intel_trades_handover_enabled: bool = False
+    intel_bus_trades_seconds: float = 30.0
+    intel_bus_trades_batch: int = 200
+    intel_bus_trades_backfill_hours: float = 6.0   # on start, re-send this much history (the research side dedupes)
+    intel_worker_heartbeat_s: float = 10.0
+    # the scanner's research publisher writes its own metrics (hand-over p50/p95/p99, queue depth and age, drops,
+    # publish failures) to Redis this often; the worker stores them with its heartbeat and alerts on them
+    intel_publisher_metrics_s: float = 15.0
+    # heartbeat file for the container healthcheck; written atomically (never through a planted symlink)
+    intel_worker_health_file: str = Field(
+        default_factory=lambda: os.path.join(tempfile.gettempdir(), "sirb-intel-worker.hb"))
+    # Resource profile (Phase 9, app/intel/resources.py): full | balanced | lean, applied only in the worker process
+    intel_worker_profile: str = "full"
+    intel_worker_cpu_quota: float | None = None   # cores; overrides the profile (0 = unbounded)
+    intel_worker_nice: int | None = None          # 0..19; overrides the profile
+    intel_worker_cpu_affinity: str = ""           # optional, e.g. "1" or "2-3"; validated against usable cores
+    intel_worker_mem_soft_mb: int = 640           # above this RSS engine passes are skipped (recorded)
+    intel_worker_throttle_backlog: int = 500     # above this backlog the worker skips engine passes (recorded)
+    intel_health_gates_enabled: bool = True      # research-only gates (app.intel.health); never touch trading
+    intel_health_gates_interval_s: float = 60.0
+    intel_pipeline_alert_repeat_s: float = 600.0  # a FAILing research pipeline check is recorded again after this
+    intel_worker_throttle_db_ms: float = 250.0   # research DB ping slower than this: engine passes skipped (recorded)
+    intel_database_url: str | None = None        # least-privilege research role (deploy/postgres/intel_role.sql)
+    # Phase 8: Entry Timing + Alpha Scoring V2 (research, shadow only; never reaches live execution)
+    intel_alpha_v2_enabled: bool = False
+    intel_alpha_v2_interval_seconds: int = 300   # one bounded pass; unchanged tokens are skipped (storage, CPU)
+    intel_alpha_v2_tokens_per_pass: int = 100
+    intel_alpha_v2_lookback_minutes: int = 120   # candidates seen by V1 capture / early discovery this recently
+    intel_alpha_v2_position_sol: float = 0.5     # research position size for execution feasibility
+    intel_alpha_v2_position_usd: float = 100.0   # same, for EVM chains
+    intel_alpha_v2_config: str = "av2-prior-2"   # experimental prior config id (app/intel/alpha/config.py)
+    intel_alpha_v2_sample_rate: float = 0.25     # share of non-candidate decisions tracked as shadow outcome events
+    intel_alpha_v2_retention_days: int = 30      # evaluations not linked to a signal or an outcome event
+    # Read-only research quotes (Phase 9, app/intel/quotes.py): a keyless GET of Jupiter's quote endpoint from the
+    # research worker for Alpha V2 execution feasibility; no key, no signer, never /swap. Off by default.
+    intel_quotes_enabled: bool = False
+    intel_quotes_per_minute: int = 6             # shared Redis budget "jupiter_quote"; the live trader shares the host
+    intel_quotes_per_pass: int = 5               # Alpha V2 tokens quoted per pass (entry + exit = 2 requests each)
+    intel_quotes_url: str = "https://lite-api.jup.ag"   # keyless, read-only; app/intel/quotes.py
+    intel_quotes_timeout_s: float = 4.0
+    # Single-VPS research stack (docs/intelligence/SINGLE_VPS_ARCHITECTURE.md). The profile is authoritative there:
+    # off | minimal | balanced | extended (default off). With INTEL_GUARD_REQUIRED the research worker runs only
+    # what the research guard's fresh decision allows; a missing or stale decision means PAUSE.
+    intel_research_profile: str = "off"
+    intel_guard_required: bool = False
+    intel_guard_interval_s: float = 15.0
+    intel_guard_stale_s: float = 60.0            # worker: decision older than this = PAUSE; guard: telemetry age
+    intel_guard_cooldown_s: float = 300.0
+    intel_guard_recover_samples: int = 4
+    intel_guard_telemetry_file: str = "/telemetry/prod.json"
+    intel_guard_disk_path: str = "/"
+    intel_guard_health_file: str = Field(
+        default_factory=lambda: os.path.join(tempfile.gettempdir(), "sirb-intel-guard.hb"))
+    intel_storage_budget_gb: float = 5.0
 
     log_level: str = "INFO"
 

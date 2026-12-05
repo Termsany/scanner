@@ -29,7 +29,8 @@ This change closes those gaps.
 | `default` | none | none | off: an anonymous client gets `NOAUTH` |
 | `health` | none | none | `PING` only (container healthcheck) |
 | `api` | `rl:*` `chart:*` `ai:*` `gecko:*`, **read-only** `livepx:*` | subscribe `alpha:signals` (no PUBLISH) | sign-in limiter, chart / AI caches, GeckoTerminal budget, live prices for the UI, WebSocket fan-out |
-| `worker` | `sec:*` `sig:*` `gecko:*` `livepx:*` | `alpha:signals` | security cache, signal de-duplication, GeckoTerminal budget, live prices, announcing signals |
+| `worker` | `sec:*` `sig:*` `gecko:*` `livepx:*` `sirb:intel:*` | `alpha:signals` | security cache, signal de-duplication, GeckoTerminal budget, live prices, announcing signals, the research hand-over (XADD, XLEN) and the publisher metrics key |
+| `intel` | `sirb:intel:*` `intel:budget:*` `gecko:calls:*` `gecko:blocked` | **none** | the research worker: Redis Streams consumer groups (XREADGROUP, XACK, XAUTOCLAIM, XPENDING, XGROUP), its heartbeat, the publisher metrics, the research control key, the provider call budgets. Own command set `INTEL_CMDS`: no pub/sub, no SCAN / RANDOMKEY, no dangerous or admin commands |
 
 So:
 - **The api cannot read or forge the security cache.** A compromise of the internet-facing process cannot make the
@@ -37,6 +38,10 @@ So:
 - **The api cannot forge live prices.**
 - **The worker cannot reset sign-in counters.**
 - **Nobody can wipe or reconfigure Redis.**
+- **The research worker reaches nothing outside research.** It cannot read or write the security cache, the
+  sign-in counters, signal de-duplication, live prices, the chart / AI caches or the API's GeckoTerminal share; it
+  cannot listen to or announce signals, and it cannot list key names. The api cannot read or forge the research
+  bus.
 
 ## Client inventory (every Redis client in the code)
 
@@ -48,6 +53,10 @@ So:
 | `ws.SignalHub._redis_loop` | api | api | SUBSCRIBE `alpha:signals` |
 | `Cache` (`scanner_worker.py`) | worker | worker | GET/SET `sec:v2:*`; SET NX `sig:*`; `gecko:*`; PUBLISH `alpha:signals` |
 | `live_prices.publish` | worker | worker | SET EX `livepx:*` |
+| `Publisher` (`intel/remote.make_publisher` → `bus_from_settings`) | worker | worker | XADD / XLEN / XRANGE on `sirb:intel:capture`, `sirb:intel:tap`; GET `sirb:intel:control`; SET EX `sirb:intel:publisher:metrics` |
+| `RedisBus` (`intel/worker._main`) | intel-worker | intel | XGROUP CREATE, XREADGROUP, XAUTOCLAIM, XPENDING, MULTI/XACK/XDEL/EXEC, XLEN, XRANGE, XREVRANGE on `sirb:intel:*`; SET EX heartbeat `sirb:intel:worker:hb:*`; GET / SET / DEL `sirb:intel:control`, GET `sirb:intel:publisher:metrics` |
+| `Cache` (`intel/worker._main`): `SharedBudget` | intel-worker | intel | INCR, EXPIRE, GET on `intel:budget:<provider>:<minute>` |
+| `Cache` (`intel/cli.py backfill-candles`): GeckoTerminal budget | intel-worker (one-off `docker compose run`) | intel | INCR, EXPIRE on `gecko:calls:*`; GET / SET EX `gecko:blocked` |
 | redis healthcheck | redis | health | PING |
 
 **Every client builds its URL with `Settings.redis_dsn()`.** When `REDIS_PASSWORD_FILE` is set, it puts
@@ -61,14 +70,20 @@ So:
 **A wrong password** gives Redis `WRONGPASS`, with the same results. **A missing ACL rule** shows up as `NOPERM`
 in the logs, and CI checks that there are none.
 
-**Not on this branch:** `feature/alpha-intelligence-v2` adds the RedisBus streams, `intel-worker` and the intel
-CLI. When that branch is synced, they need:
-- an `intel` ACL user with their stream keys;
-- the same `redis_dsn()` call;
-- their own secret.
-
-Until then, a merge of that branch must not ship with this compose file unchanged. The intel clients would be
-refused, and that is fail closed, not a leak.
+**Research clients** (`feature/alpha-intelligence-v2`, after the merge of main at `69f9d72`):
+- `bus_from_settings` and the research worker's bus use `Settings.redis_dsn()`; the worker's and the CLI's caches
+  use `Cache(..., settings=s)`;
+- the research worker gets its own secret (`redis_intel`, mounted as `/run/secrets/redis_password`) and
+  `REDIS_USERNAME=intel`; `app.intel.worker_env` allows these two names and still refuses a plaintext
+  `REDIS_PASSWORD`;
+- unusable credentials: the **research worker refuses to start** (exit 78, `EX_CONFIG`, "refuses to start: Redis
+  password file is empty / unreadable"); the **scanner turns the research hand-over off** (logged) and keeps
+  scanning; the research caches would fall back to memory, but the worker has already stopped by then;
+- a wrong password: every bus call gets `WRONGPASS`, nothing is consumed, and the worker keeps retrying. Its local
+  health file is still written, so the **container** health check stays green. What does catch it: the Redis
+  heartbeat key and the `publisher:scanner` row stop updating, so the host watchdog alerts after 8 minutes (where
+  research is deployed); the scanner's stream backlog grows until the backlog cap drops (counted in its publisher
+  metrics). The deploy check is `deploy/redis/intel_bus_smoke.sh`, which fails on the first missing heartbeat.
 
 ## Tests
 
@@ -88,6 +103,18 @@ refused, and that is fail closed, not a leak.
   - Redis cannot reach the internet;
   - there is no NOPERM in the logs;
   - a wrong api password makes the limiter answer 503.
+- `backend/tests/test_intel_redis_acl.py` (unit and static): the `intel` user's exact key patterns, no channel,
+  `INTEL_CMDS` deny rules after the grants, only `worker` and `intel` on `sirb:intel:*`; the intel-worker's secret,
+  user and networks; `make_secrets.sh`; `worker_env`; the bus DSN; fail closed in the bus, the scanner's publisher
+  and the research worker.
+- `deploy/redis/acl_smoke.sh` also checks the `intel` user: its consumer-group commands, heartbeat and budgets are
+  allowed; `sec:*`, `rl:*`, `sig:*`, `livepx:*`, `chart:*`, `gecko:api:*`, PUBLISH, PUBSUB, SCAN, KEYS, FLUSHALL,
+  CONFIG and ACL are refused; the api cannot read or write `sirb:intel:*`; a wrong intel password is refused and an
+  empty intel password file stops the research worker with exit 78.
+- `deploy/redis/intel_bus_smoke.sh` (live, CI compose-smoke): the scanner (user `worker`) publishes and writes its
+  metrics; the research worker (user `intel`) consumes with a consumer group, survives a consumer crash (XAUTOCLAIM
+  by another consumer, delivery count 2), acknowledges (nothing pending, the stream empty), reads the publisher
+  metrics and finds its own live heartbeat; `--health` passes and its log has no NOPERM / WRONGPASS / refusal.
 - CI also checks that no plaintext password appears in any container's config (`docker inspect`) or on the
   redis-server command line.
 
@@ -96,7 +123,7 @@ refused, and that is fail closed, not a leak.
 On the server, as root, in the checkout. **Run the backup block of the release runbook first.**
 
 ```bash
-bash deploy/redis/make_secrets.sh          # ./secrets/redis_{api,worker,health}.pw (0400; dir 0711); prints names only
+bash deploy/redis/make_secrets.sh          # ./secrets/redis_{api,worker,intel,health}.pw (0400; dir 0711); prints names only
 git merge --ff-only <merge commit of this PR>
 docker compose build api worker
 docker compose stop worker                 # hands back the trading lease
@@ -125,7 +152,7 @@ docker compose logs --since 5m api worker | grep -E 'NOPERM|WRONGPASS|NOAUTH|cre
 
 ```bash
 bash deploy/redis/make_secrets.sh --rotate
-docker compose up -d --force-recreate redis api worker
+docker compose up -d --force-recreate redis api worker intel-worker
 ```
 
 - This takes a few seconds without the cache.

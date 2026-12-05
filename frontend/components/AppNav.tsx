@@ -1,6 +1,6 @@
 "use client";
 
-import { Activity, BarChart3, FlaskConical, LayoutDashboard, Radar, Users } from "lucide-react";
+import { Activity, BarChart3, FlaskConical, LayoutDashboard, Microscope, Radar, Users } from "lucide-react";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 
@@ -16,8 +16,9 @@ const ADMIN = [
   { href: "/scanner", label: "Scanner", icon: <Radar /> },
   { href: "/performance", label: "Performance", short: "Stats", icon: <BarChart3 /> },
   { href: "/paper", label: "Paper", icon: <FlaskConical /> },
+  { href: "/research", label: "Research", icon: <Microscope /> },   // admin only (Intelligence V2)
 ];
-const PUBLIC = ADMIN.slice(3);
+const PUBLIC = ADMIN.slice(3, 6);
 const SEEN = "sirb-admin-nav"; // remembered for the tab, so the admin bar does not flicker between pages
 
 function rememberedAdmin(): boolean {
