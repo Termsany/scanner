@@ -46,9 +46,35 @@ log = logging.getLogger("intel.worker")
 EX_CONFIG = 78
 
 # research workload of each stream and job (app.intel.guard.WORKLOADS); the guard's level decides which may run
-STREAM_WORKLOAD = {"capture": "capture", "tap": "early"}
+STREAM_WORKLOAD = {"capture": "capture", "tap": "early", "trades": "smart_money"}
 JOB_WORKLOAD = {"outcomes": "outcomes", "daily": "maintenance", "smart_money": "smart_money", "early": "early",
                 "alpha_v2": "alpha_v2"}
+
+
+def _ts(v: Any) -> datetime | None:
+    if v is None or isinstance(v, datetime):
+        return v
+    d = datetime.fromisoformat(str(v))
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def trade_row(t: dict[str, Any]) -> Any:
+    """A handed-over trade (remote.TRADE_FIELDS) as the row shape reconstruct.from_wallet_trade reads; None when a
+    required field is missing (never filled in)."""
+    from types import SimpleNamespace
+
+    try:
+        if not (t.get("wallet") and t.get("token_address") and t.get("tx_hash") and t.get("detected_at")):
+            return None
+        return SimpleNamespace(
+            id=t.get("id"), chain=str(t.get("chain") or "solana"), wallet=str(t["wallet"]),
+            token_address=str(t["token_address"]), tx_hash=str(t["tx_hash"]),
+            amount=float(t["amount"]) if t.get("amount") is not None else None,
+            usd_value=float(t["usd_value"]) if t.get("usd_value") is not None else None,
+            side=t.get("side"), kind=t.get("kind"), block_time=_ts(t.get("block_time")),
+            detected_at=_ts(t["detected_at"]), source=str(t.get("source") or "tracked"))
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass
@@ -125,6 +151,8 @@ class ResearchWorker:
                                 on_gap=self.on_gap, load_cp=self.load_cp, save_cp=self.save_cp),
             "tap": Consumer(bus, settings, "tap", self.handle_tap, consumer=self.consumer,
                             on_gap=self.on_gap, load_cp=self.load_cp, save_cp=self.save_cp),
+            "trades": Consumer(bus, settings, "trades", self.handle_trades, consumer=self.consumer,
+                               on_gap=self.on_gap, load_cp=self.load_cp, save_cp=self.save_cp),
         }
 
     # ---- what each stream needs --------------------------------------------------------------------------------
@@ -134,6 +162,8 @@ class ResearchWorker:
             return bool(self.s.intel_capture_enabled)
         if kind == "tap":
             return bool(self.s.intel_discovery_enabled)
+        if kind == "trades":
+            return bool(self.s.intel_sm_enabled)
         return False
 
     async def handle_capture(self, m: Any) -> None:
@@ -173,6 +203,22 @@ class ResearchWorker:
 
             await heartbeat(session, "early:ingest", last_drain_at=datetime.now(timezone.utc).isoformat(),
                             transport="bus", emitted=body.get("tap_emitted"))
+            await session.commit()
+
+    async def handle_trades(self, m: Any) -> None:
+        """V1 tracker trades handed over by the scanner (remote.TradeForwarder) -> Smart Money V2 movements.
+        Writes only research tables (sm_wallets / sm_wallet_txs); never the tracker's own wallet_trades table."""
+        from app.intel.sm.engine import import_trade_rows
+
+        body = m.body or {}
+        rows = [r for r in (trade_row(t) for t in (body.get("trades") or [])) if r is not None]
+        sources = {(r.chain, r.wallet): r.source for r in rows}
+        async with self.sf() as session:
+            n = await import_trade_rows(session, rows, sources, datetime.now(timezone.utc)) if rows else 0
+            from app.intel.store import heartbeat
+
+            await heartbeat(session, "sm:handover", last_id=body.get("last_id"), trades=len(rows), movements=n,
+                            excluded_own=body.get("excluded_own"))
             await session.commit()
 
     async def on_gap(self, kind: str, detail: dict[str, Any]) -> None:

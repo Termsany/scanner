@@ -126,10 +126,7 @@ class SmartMoneyEngine:
 
     # ---- steps -------------------------------------------------------------------------------------------------
     async def import_tracker(self, session: AsyncSession, now: datetime) -> dict[str, int]:
-        from app.intel.sm.models import SmWalletTx
-        from app.intel.sm.reconstruct import from_wallet_trade, movement_rows
-        from app.intel.sm.registry import ensure_wallet
-        from app.intel.store import checkpoint, insert_ignore
+        from app.intel.store import checkpoint
         from app.models import SmartWallet, WalletTrade
 
         cp = await checkpoint(session, "sm:import:wallet_trades")
@@ -140,15 +137,7 @@ class SmartMoneyEngine:
             return {"trades": 0}
         src = {(str(getattr(w.chain, "value", w.chain)), w.address): getattr(w.source, "value", w.source)
                for w in (await session.execute(select(SmartWallet))).scalars().all()}
-        from app.intel.sm.discovery import own_wallets
-
-        mine = await own_wallets(session)      # Sirb's own trading wallets are never research subjects
-        moves = [m for m in (from_wallet_trade(r) for r in rows) if m is not None and m.wallet not in mine]
-        for chain, w in {(m.chain, m.wallet) for m in moves}:
-            first = min(m.detected_at for m in moves if m.wallet == w)
-            await ensure_wallet(session, chain, w, source=f"v1_{src.get((chain, w), 'tracked')}",
-                                observed_at=min(first, now), outcome_conditioned=True)
-        n = await insert_ignore(session, SmWalletTx, movement_rows(moves), ["tx_key"])
+        n = await import_trade_rows(session, rows, src, now)
         cp.cursor = str(rows[-1].id)
         return {"trades": len(rows), "movements": n}
 
@@ -560,3 +549,23 @@ def from_settings(settings: Any, session_factory: Any, cache: Any = None) -> Sma
 
     return SmartMoneyEngine(settings, session_factory, rpc=rpc if settings.intel_sm_sync_enabled else None,
                             sol_price=sol_price, cache=cache)
+
+
+async def import_trade_rows(session: AsyncSession, rows: list[Any], sources: dict[tuple[str, str], str],
+                            now: datetime) -> int:
+    """V1 tracker trades -> Smart Money V2 movements (approximate, flagged), shared by the in-database import and the
+    research-bus hand-over (`trades` stream). Idempotent: movements are keyed by tx_key, so a resent row adds nothing.
+    Sirb's own trading wallets are removed again here (production already removes them before publishing)."""
+    from app.intel.sm.discovery import own_wallets
+    from app.intel.sm.models import SmWalletTx
+    from app.intel.sm.reconstruct import from_wallet_trade, movement_rows
+    from app.intel.sm.registry import ensure_wallet
+    from app.intel.store import insert_ignore
+
+    mine = await own_wallets(session)      # Sirb's own trading wallets are never research subjects
+    moves = [m for m in (from_wallet_trade(r) for r in rows) if m is not None and m.wallet not in mine]
+    for chain, w in {(m.chain, m.wallet) for m in moves}:
+        first = min(m.detected_at for m in moves if m.wallet == w)
+        await ensure_wallet(session, chain, w, source=f"v1_{sources.get((chain, w), 'tracked')}",
+                            observed_at=min(first, now), outcome_conditioned=True)
+    return await insert_ignore(session, SmWalletTx, movement_rows(moves), ["tx_key"])

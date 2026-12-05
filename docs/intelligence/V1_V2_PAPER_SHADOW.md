@@ -138,12 +138,51 @@ The report is a CLI run on demand: a few seconds of CPU for thousands of events.
    - RPC sync is off: it would need a provider and a budget approval.
    - Until one of the two below exists, the smart-money dimension measures as `unavailable`.
    - That's why `balanced_v2` is labelled **partial** (`PARTIAL_PROFILES`).
-   - **To fix (proposal, not implemented):**
-     - a third hand-over stream of V1 tracker trades: production publisher → relay → research. This is a production
-       change and belongs with the Stage D publisher release; or
-     - a bounded, approved RPC sync.
+   - **Fix implemented on this branch, off by default: the tracker-trade hand-over** (below). It's a production
+     change, released with or after the Stage D publisher release. The alternative stays a bounded, approved RPC sync.
 2. **Early Discovery needs the discovery tap.** This is the Stage F production change (`INTEL_DISCOVERY_ENABLED=true`).
 3. **Capture needs the hand-over** (Stage D). Without it there is neither a V1 nor a V2 signal in the research database.
+
+## Tracker-trade hand-over (gap 1)
+
+**Flow:** scanner `TradeForwarder` (`app/intel/remote.py`) → production stream `sirb:intel:trades` → relay → research
+stream → `ResearchWorker.handle_trades` → Smart Money V2 (`intel_sm_wallets`, `intel_sm_wallet_txs`).
+
+**Production side** (`INTEL_TRADES_HANDOVER_ENABLED`, default **false**):
+
+- Every 30 s (`INTEL_BUS_TRADES_SECONDS`) one primary-key range read: `wallet_trades.id > cursor`, at most 200 rows
+  (`INTEL_BUS_TRADES_BATCH`), 5 batches at most per pass. Read-only, on research's own small pool, never the scanner's
+  connections. Publishing is the usual deque append; a full stream drops and counts, and the worker records the gap.
+- **Sirb's own trading wallets** (`trading_accounts.pubkey`, refreshed every 10 min) are removed before anything is
+  published, and counted (`excluded_own`). The research side removes them again.
+- Only these columns leave production: id, chain, wallet, token, tx hash, amount, USD value, price, liquidity, side,
+  kind, block time, detection time, plus the tracked wallet's source (`manual` / `auto` / …). **No wallet labels, no
+  PnL, no Telegram state.**
+- The cursor is in memory. After a restart the last 6 h (`INTEL_BUS_TRADES_BACKFILL_HOURS`) are sent again; the
+  research side ignores duplicates (unique movement keys).
+- A failure is logged and counted; it never reaches the scanner loop.
+- The production Redis ACL already covers `sirb:intel:*`: no ACL change.
+
+**Research side:**
+
+- The relay copies `trades` like the other streams (backlog 200, `INTEL_RELAY_MAX_BACKLOG_TRADES`). The research
+  guard counts it in the queue depth.
+- The worker consumes it only when `intel_sm_enabled` and the guard allows `smart_money` (priority 4). Under SHED the
+  entries wait in the bounded stream; anything lost becomes a recorded gap.
+- The import is the same adapter as the in-database import (`import_trade_rows`): approximate movements, flagged
+  `tracker_float_amount` / `priced_at_detection`, wallets registered as `v1_<source>`, outcome-conditioned
+  (forward-only evidence). It writes only Smart Money V2's tables, never `wallet_trades`.
+- A row missing a required field is dropped, never filled in.
+
+**Load:** the V1 tracker writes tens to a few hundred rows an hour; one indexed range read every 30 s costs far less
+than the capture hand-over. It still counts toward the Stage D ≤ 5 % scanner gate and is measured there, unchanged.
+
+**Tests:** `backend/tests/test_trades_handover.py`:
+
+- own wallets and labels never published; the batch bound; the backfill window;
+- a failure never reaches the scanner; off by default;
+- end to end through the relay, with idempotent re-sends;
+- the guard holding the stream under SHED; no fill-in; no trading imports.
 
 ## Warm-up per engine
 
@@ -153,7 +192,7 @@ The report is a CLI run on demand: a few seconds of CPU for thousands of events.
 | Entry Timing | 120 min of captures, plus microstructure from early discovery | hours |
 | Market regime | V1 capture buckets; launches and survival over 24 h; SOL/USD (from Smart Money's SOL series) | about 24 h |
 | Early Discovery, Anti-Manipulation | the discovery tap (Stage F) | hours (deployer reputation: days) |
-| Smart Money V2, Wallet Clustering | tracker-trade hand-over or RPC sync (gap 1) | days to weeks of wallet history |
+| Smart Money V2, Wallet Clustering | tracker-trade hand-over (once released) or RPC sync (gap 1) | days to weeks of wallet history |
 
 ## Order of approvals
 
@@ -167,7 +206,8 @@ Each approval is separate.
    - Its gate is scanner p95 ≤ 5 % worse over 7 days, unchanged.
    - The CI pre-check of that gate is not robust (per-block 6–10 %). It must be resolved, or the owner must accept the
      real-host 7-day measurement with automatic rollback as the evidence. **The 5 % threshold itself does not change.**
-6. **Tracker-trade hand-over** (gap 1): implementation, review, then release with or after Stage D.
+6. **Tracker-trade hand-over** (gap 1): implemented here, off by default. Review, then release with or after
+   Stage D by setting `INTEL_TRADES_HANDOVER_ENABLED=true` in production (a production change, its own approval).
 7. **Stage E:** 14 days of MINIMAL observation.
 8. **Stage F:** discovery tap (production change).
    - **Proposal:** run F with `balanced_v2` instead of BALANCED. It's bounded below SHED, and the guard sheds V2 first.

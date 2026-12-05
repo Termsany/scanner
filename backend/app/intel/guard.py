@@ -50,8 +50,9 @@ PROFILE_MAX_PRIORITY = {"off": 0, "minimal": 3, "balanced": 5, "balanced_v2": 6,
 PROFILE_EXCLUDED: dict[str, frozenset[str]] = {"balanced_v2": frozenset({"backtest"})}
 # Profiles whose Alpha V2 runs with some inputs known to be missing: the worker says so at start, and reports label it.
 PARTIAL_PROFILES: dict[str, str] = {
-    "balanced_v2": "partial V2: Smart Money V2 only sees the data the research stack receives (no RPC sync, no "
-                   "tracker-trade hand-over yet); dimensions without data are reported unavailable, never filled in",
+    "balanced_v2": "partial V2: Smart Money V2 only sees the data the research stack receives (no RPC sync; V1 "
+                   "tracker trades only once INTEL_TRADES_HANDOVER_ENABLED is released in production); dimensions "
+                   "without data are reported unavailable, never filled in",
 }
 
 # Settings a profile imposes on the research worker (research stack only). Flags not listed stay off. Budgets are
