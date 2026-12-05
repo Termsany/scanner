@@ -922,7 +922,12 @@ class JupiterExecutor:
         """
         out: dict[str, list[dict[str, Any]]] = {m: [] for m in mints}
         history = await self._wallet_history(mints, since)
-        vaults = self.order_vaults | {v for _, d in history for v, _ in d.get("order_sales", {}).values()}
+        # a sell-order fill counts only from a wallet the OWNER put that mint into (a deposit the owner signed, in
+        # this history): anyone can send the owner dust in a transaction that lists a Jupiter program and moves
+        # their own tokens of the mint, which must never be booked as a sale of ours or teach us a "vault"
+        deposited = {(to, m) for _, d in history for m, (to, _) in d.get("moved_out", {}).items()}
+        vaults = self.order_vaults | {v for _, d in history for m, (v, _) in d.get("order_sales", {}).items()
+                                      if (v, m) in deposited}
         vaults |= {d["vault"] for _, d in history if d.get("vault")}
         self.order_vaults |= vaults
         self.in_orders = {}
@@ -937,7 +942,7 @@ class JupiterExecutor:
             for m in sold:              # one tx selling several tokens at once: split what came in evenly
                 out[m].append({"sig": sig, "at": d["at"], "tokens_raw": -d["tokens"][m],
                                "sol": max(d["sol"], 0.0) / len(sold), "usd": max(d["usd"], 0.0) / len(sold)})
-            filled = [m for m in mints if m in d.get("order_sales", {})]
+            filled = [m for m in mints if m in d.get("order_sales", {}) and (d["order_sales"][m][0], m) in deposited]
             for m in filled:            # a keeper filled the owner's sell order: the vault's tokens, our proceeds
                 raw = d["order_sales"][m][1]
                 out[m].append({"sig": sig, "at": d["at"], "tokens_raw": raw, "order": True,

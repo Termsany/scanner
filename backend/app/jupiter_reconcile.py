@@ -52,15 +52,18 @@ class Report:
 
 def ledger(history: list[tuple[str, dict[str, Any]]], mint: str, vaults: set[str]) -> list[Entry]:
     """Sort one token's transactions. `vaults`: known order vaults; more are learned from the fills seen here."""
+    deposited = {(to, m) for _, d in history for m, (to, _) in (d.get("moved_out") or {}).items()}
     vaults = set(vaults) | {d["vault"] for _, d in history if d.get("vault")}
-    vaults |= {v for _, d in history for v, _ in (d.get("order_sales") or {}).values()}
+    vaults |= {v for _, d in history for m, (v, _) in (d.get("order_sales") or {}).items() if (v, m) in deposited}
     out: list[Entry] = []
     for sig, d in history:
         at = d["at"].isoformat() if hasattr(d["at"], "isoformat") else str(d["at"])
         raw = d["tokens"].get(mint, 0)
         if mint in (d.get("order_sales") or {}):
             v, n = d["order_sales"][mint]
-            out.append(Entry(sig, at, "fill_sell", n, max(d["sol"], 0.0), max(d["usd"], 0.0), v))
+            # only from a wallet the owner deposited this mint into; otherwise shown, never counted as ours
+            kind = "fill_sell" if (v, mint) in deposited else "unverified_fill"
+            out.append(Entry(sig, at, kind, n, max(d["sol"], 0.0), max(d["usd"], 0.0), v))
         elif mint in (d.get("moved_out") or {}):
             v, n = d["moved_out"][mint]
             out.append(Entry(sig, at, "deposit" if v in vaults else "transfer_out", -n, peer=v))
@@ -113,6 +116,10 @@ def compare(p: Any, entries: list[Entry], balance: int | None, sol_usd: float) -
                                  f"${float(f.get('usd') or 0):,.2f}")
             r.proposed.append({"op": "remove_sale", "sig": e.sig, "booked": f,
                                "why": "tokens moved into the order vault; the sale happens when the order fills"})
+    for e in entries:
+        if e.kind == "unverified_fill":
+            r.differences.append(f"order-like fill {e.sig[:12]}… from {(e.peer or '?')[:8]}…: the owner never deposited "
+                                 f"this token there, so it is not counted (possible spoof)")
     for e in sold:
         if e.sig not in sigs_booked:
             r.differences.append(f"{e.kind} {e.sig[:12]}… -{e.tokens_raw} raw for ${usd(e):,.2f} is not booked")

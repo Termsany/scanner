@@ -246,3 +246,26 @@ def test_report_module_never_writes():
     for w in ("session.add", "session.commit", ".flush(", "update(", "insert(", "delete(", "_set(", ".buy(", ".sell("):
         assert w not in src, w
     assert "SET TRANSACTION READ ONLY" in src and "live=False" in src
+
+
+# ---- review hardening: a fill only counts from a vault the owner deposited the token into --------------------------
+def test_fill_from_a_wallet_the_owner_never_deposited_into_is_not_a_sale():
+    """Anyone can send the owner dust in a transaction that lists a Jupiter program and moves their own tokens of
+    the mint. Without the owner's own deposit into that wallet it is not booked and the wallet is not learned."""
+    sales, x = _sales(["patrick_sell_fill_1"])
+    assert sales == [] and VAULT not in x.order_vaults
+
+
+def test_a_remembered_vault_does_not_vouch_for_a_fill_without_a_deposit():
+    sales, x = _sales(["patrick_sell_fill_1"], vaults=[VAULT])
+    assert sales == []
+
+
+def test_reconcile_report_flags_an_unverified_fill_and_does_not_count_it():
+    from app.jupiter_reconcile import ledger
+
+    hist = [(sig(n), _tx_deltas(FX[n], OWNER)) for n in ["patrick_sell_fill_1"]]
+    entries = ledger(hist, PATRICK, set())
+    assert [e.kind for e in entries] == ["unverified_fill"]
+    full = [(sig(n), _tx_deltas(FX[n], OWNER)) for n in PATRICK_SEQ]
+    assert "unverified_fill" not in [e.kind for e in ledger(full, PATRICK, set())]
