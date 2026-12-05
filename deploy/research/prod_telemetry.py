@@ -32,7 +32,7 @@ APP = os.environ.get("ALPHA_DIR", "/opt/alpha-scanner")
 PROD_PROJECT = os.environ.get("PROD_PROJECT", "alpha-scanner")
 RESEARCH_PROJECT = os.environ.get("RESEARCH_PROJECT", "sirb-research")
 OUT = os.environ.get("RESEARCH_TELEMETRY_FILE", "/var/lib/sirb-research/telemetry/prod.json")
-API = os.environ.get("PROD_API_HEALTH", "http://127.0.0.1:8000/healthz")
+API = os.environ.get("PROD_API_HEALTH", "")   # empty: found from the api container's published port (docker port)
 TIMEOUT = 20
 
 
@@ -98,12 +98,26 @@ def redis_metrics(m: dict) -> None:
                 pass
 
 
+def api_url() -> str:
+    """PROD_API_HEALTH, or the loopback address production publishes its api on (API_BIND differs per host, so it
+    is read from Docker, not assumed): `docker port <api> 8000/tcp` -> 127.0.0.1:NNNN."""
+    if API:
+        return API
+    ids = run(["docker", "ps", "-q", "--filter", f"label=com.docker.compose.project={PROD_PROJECT}",
+               "--filter", "label=com.docker.compose.service=api"]).split()
+    if not ids:
+        raise RuntimeError("no running production api container")
+    bind = run(["docker", "port", ids[0], "8000/tcp"]).split()[0]
+    return f"http://{bind}/healthz"
+
+
 def api_metrics(m: dict) -> None:
+    url = api_url()
     ts = []
     for _ in range(3):
         t = time.perf_counter()
         try:
-            with urllib.request.urlopen(urllib.request.Request(API, headers={"User-Agent": "sirb-research-telemetry"}),
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "sirb-research-telemetry"}),
                                         timeout=5) as r:
                 r.read()
                 if r.status != 200:
@@ -114,9 +128,11 @@ def api_metrics(m: dict) -> None:
     m["prod_api_latency_ms"] = round(statistics.median(ts), 1)
 
 
-def oom_kills(cid: str) -> int:
+def oom_kills(cid: str) -> int | None:
+    """oom_kill count of one running container, or None when its cgroup was not found (unknown, never 0).
+    systemd nests a dashed slice name: sirb-research.slice lives under sirb.slice."""
     for path in (f"/sys/fs/cgroup/system.slice/docker-{cid}.scope/memory.events",
-                 f"/sys/fs/cgroup/sirb-research.slice/docker-{cid}.scope/memory.events"):
+                 f"/sys/fs/cgroup/sirb.slice/sirb-research.slice/docker-{cid}.scope/memory.events"):
         try:
             for line in open(path, encoding="ascii"):
                 k, v = line.split()
@@ -124,20 +140,22 @@ def oom_kills(cid: str) -> int:
                     return int(v)
         except OSError:
             continue
-    return 0
+    return None
 
 
 def restart_metrics(m: dict) -> None:
     for project, key in ((PROD_PROJECT, "prod"), (RESEARCH_PROJECT, "research")):
         ids = run(["docker", "ps", "-aq", "--no-trunc", "--filter", f"label=com.docker.compose.project={project}"]).split()
-        restarts = oom = 0
+        restarts = 0
         if ids:            # one inspect call for all containers (each docker call costs the host CPU)
             for line in run(["docker", "inspect", "-f", "{{.RestartCount}}", *ids]).split():
                 restarts += int(line or 0)
-        for cid in ids:
-            oom += oom_kills(cid)
         m[f"{key}_restarts_total"] = restarts
-        m[f"{key}_oom_total"] = oom
+        # OOM kills: running containers only (an exited one, research-init, has no cgroup left). One unknown
+        # container makes the total unknown (null), which the guard treats as stale, never as "no OOM".
+        running = run(["docker", "ps", "-q", "--no-trunc", "--filter", f"label=com.docker.compose.project={project}"]).split()
+        counts = [oom_kills(cid) for cid in running]
+        m[f"{key}_oom_total"] = None if any(c is None for c in counts) else sum(counts)
 
 
 def write(doc: dict) -> None:

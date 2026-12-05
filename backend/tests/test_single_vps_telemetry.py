@@ -247,3 +247,54 @@ def test_exporter_is_stdlib_only_and_never_writes_production():
     for verb in ("insert ", "update ", "delete ", "drop ", "alter ", "truncate ", "flushall", "config set"):
         assert verb not in low, verb
     assert "os.replace" in src
+
+
+def _exporter():
+    import importlib.util
+    from pathlib import Path
+
+    p = Path(__file__).resolve().parents[2] / "deploy" / "research" / "prod_telemetry.py"
+    spec = importlib.util.spec_from_file_location("prod_telemetry_under_test", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_exporter_finds_the_api_port_from_docker_not_a_fixed_8000(monkeypatch):
+    E = _exporter()
+    monkeypatch.setattr(E, "API", "")
+    calls = []
+
+    def fake_run(args, timeout=20):
+        calls.append(args)
+        if args[:2] == ["docker", "ps"]:
+            return "abc123\n"
+        if args[:2] == ["docker", "port"]:
+            return "127.0.0.1:8300\n"
+        raise AssertionError(args)
+    monkeypatch.setattr(E, "run", fake_run)
+    assert E.api_url() == "http://127.0.0.1:8300/healthz"
+    monkeypatch.setattr(E, "API", "http://127.0.0.1:9999/healthz")
+    assert E.api_url() == "http://127.0.0.1:9999/healthz"
+
+
+def test_exporter_oom_unknown_is_null_never_zero(monkeypatch, tmp_path):
+    E = _exporter()
+    monkeypatch.setattr(E, "oom_kills", lambda cid: {"a": 0, "b": None}[cid])
+
+    def fake_run(args, timeout=20):
+        if args[:3] == ["docker", "ps", "-aq"]:
+            return "a\nb\ninit\n"
+        if args[:2] == ["docker", "inspect"]:
+            return "0\n0\n0\n"
+        if args[:3] == ["docker", "ps", "-q"]:
+            return "a\nb\n"
+        raise AssertionError(args)
+    monkeypatch.setattr(E, "run", fake_run)
+    m: dict = {}
+    E.restart_metrics(m)
+    assert m["prod_restarts_total"] == 0 and m["prod_oom_total"] is None
+    monkeypatch.setattr(E, "oom_kills", lambda cid: 0)
+    m = {}
+    E.restart_metrics(m)
+    assert m["prod_oom_total"] == 0 and m["research_oom_total"] == 0
