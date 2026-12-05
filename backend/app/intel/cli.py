@@ -6,6 +6,7 @@
   python -m app.intel.cli backtest [--config cfg.json] [--split all|train|validation|test] [--final]
   python -m app.intel.cli baseline [--horizon 24h] [--legacy]
   python -m app.intel.cli coverage | health | retention | wallets
+  python -m app.intel.cli paper-compare [--start ISO --end ISO | --days 7] [--markdown] [--trades]
 
 All of it is read-only towards trading: no order, no signal, no executor.
 """
@@ -102,6 +103,24 @@ async def _main(a: argparse.Namespace) -> None:
                 n = await snapshot_wallets(session)
                 await session.commit()
                 _dump({"wallet_snapshots": n})
+            elif a.cmd == "paper-compare":
+                # V1 vs Alpha V2 shadow paper portfolios (read-only: no row is written, nothing can trade)
+                from datetime import datetime, timedelta, timezone
+
+                from app.intel import paper_compare as pc
+
+                end = datetime.fromisoformat(a.end) if a.end else datetime.now(timezone.utc)
+                start = datetime.fromisoformat(a.start) if a.start else end - timedelta(days=a.days)
+                if start.tzinfo is None or end.tzinfo is None:
+                    raise SystemExit("--start / --end need a UTC offset, e.g. 2026-12-06T00:00:00+00:00")
+                rep = await pc.report(session, start, end, profile=s.intel_research_profile)
+                await session.rollback()
+                if a.markdown:
+                    print(pc.markdown(rep), end="")
+                else:
+                    if not a.trades:
+                        rep.pop("trades", None)
+                    _dump(rep)
             elif a.cmd == "retention":
                 from app.intel.retention import apply_retention
 
@@ -128,6 +147,12 @@ def main() -> None:
     r = sub.add_parser("baseline")
     r.add_argument("--horizon", default="24h")
     r.add_argument("--legacy", action="store_true")
+    pc = sub.add_parser("paper-compare", help="V1 vs Alpha V2 shadow paper portfolios (read-only report)")
+    pc.add_argument("--start", help="window start, ISO with offset (default: --days before --end)")
+    pc.add_argument("--end", help="window end, ISO with offset (default: now)")
+    pc.add_argument("--days", type=float, default=7.0)
+    pc.add_argument("--markdown", action="store_true", help="the fixed-template daily report instead of JSON")
+    pc.add_argument("--trades", action="store_true", help="include every simulated trade row in the JSON")
     for name in ("coverage", "health", "retention", "wallets"):
         sub.add_parser(name)
     asyncio.run(_main(p.parse_args()))

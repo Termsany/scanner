@@ -48,7 +48,7 @@ from typing import Any, Awaitable, Callable
 log = logging.getLogger("intel.bus")
 
 ENVELOPE_VERSION = "1"
-STREAMS = ("capture", "tap")
+STREAMS = ("capture", "tap", "trades")
 GROUP = "intel-workers"
 
 

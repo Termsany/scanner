@@ -3,7 +3,7 @@
     python -m app.intel.relay        (compose service `research-relay`, profile "handoff"; off by default)
 
 Production's scanner already hands research a bounded copy of what it holds (app.intel.bus.Publisher on the
-production Redis, streams `<prefix>:capture` and `<prefix>:tap`). This relay is the only research process that
+production Redis, streams `<prefix>:capture`, `<prefix>:tap` and `<prefix>:trades`). This relay is the only research process that
 touches production Redis, as an ACL user restricted to the research keys (`intel` today; a narrower `relay` user is
 proposed in SINGLE_VPS_ARCHITECTURE.md). It:
 
@@ -32,11 +32,11 @@ from typing import Any
 log = logging.getLogger("intel.relay")
 
 RELAY_GROUP = "research-relay"
-DEFAULT_MAX = {"capture": 200, "tap": 300}
+DEFAULT_MAX = {"capture": 200, "tap": 300, "trades": 200}
 
 
 class Relay:
-    def __init__(self, src: Any, dst: Any, *, prefix: str = "sirb:intel", streams: tuple[str, ...] = ("capture", "tap"),
+    def __init__(self, src: Any, dst: Any, *, prefix: str = "sirb:intel", streams: tuple[str, ...] = ("capture", "tap", "trades"),
                  max_backlog: dict[str, int] | None = None, consumer: str = "relay-1", batch: int = 20) -> None:
         self.src, self.dst = src, dst
         self.prefix = prefix

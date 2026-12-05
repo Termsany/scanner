@@ -28,6 +28,7 @@ services:
       INTEL_BUS_PREFIX: sirb:intel
       INTEL_RELAY_MAX_BACKLOG_CAPTURE: "200"
       INTEL_RELAY_MAX_BACKLOG_TAP: "300"
+      INTEL_RELAY_MAX_BACKLOG_TRADES: "200"
       LOG_LEVEL: ${RESEARCH_LOG_LEVEL:-INFO}
     secrets:
       - {source: redis_relay, target: redis_password}
