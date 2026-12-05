@@ -247,6 +247,12 @@ async def _fill(eng, session: AsyncSession, o: PriceOrder, px: float, ChaseError
         log.info("orders: #%s %s: %s", o.id, sym, o.note)
         return
     except Exception as exc:
+        from app.live import StopRefused
+
+        if isinstance(exc, StopRefused):    # the worker is stopping: the order stays open for the next worker
+            eng._order_seen.pop(o.id, None)
+            log.info("orders: #%s %s not bought, order stays open (%s)", o.id, sym, exc)
+            return
         o.status, o.done_at, o.note = "failed", _now(), str(exc)[:300]
         log.warning("orders: #%s %s buy failed: %s", o.id, sym, exc)
         await eng.notify(f"{eng._tag()} ❌ Price order #{o.id} for ${sym}: buy failed: {str(exc)[:160]}")

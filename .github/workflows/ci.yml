@@ -95,6 +95,17 @@ jobs:
           echo "PASS no plaintext Redis password in container config or the server command line"
       - name: Redis isolation and ACL checks (deploy/redis/acl_smoke.sh)
         run: P=smoke bash deploy/redis/acl_smoke.sh
+      - name: The worker stops cleanly on SIGTERM (app/shutdown.py)
+        run: |
+          # before the fix the worker (PID 1) ignored SIGTERM and Docker killed it at the timeout: exit 137
+          t0=$(date +%s)
+          docker compose -p smoke stop worker
+          took=$(( $(date +%s) - t0 ))
+          code=$(docker inspect -f '{{.State.ExitCode}}' smoke-worker-1)
+          echo "worker stopped in ${took}s, exit ${code}"
+          docker compose -p smoke logs --tail 20 worker | grep -E "worker stopp" || true
+          [ "$code" = "0" ] && [ "$took" -lt 35 ]
+          docker compose -p smoke logs worker | grep -q "worker stopped cleanly"
       - name: Logs (tail) and clean up
         if: always()
         run: |

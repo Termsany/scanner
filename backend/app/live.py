@@ -166,6 +166,11 @@ class Dropped(SwapError):
     """The transaction's blockhash expired without it landing: nothing happened on-chain, safe to retry."""
 
 
+class StopRefused(SwapError):
+    """The worker is stopping (app/shutdown.py): this trade was not started, nothing was built or sent. Not a failed
+    trade: no failed row, no sell_failed, no alert; the work stays for the next worker where it can."""
+
+
 class SlippageError(Dropped):
     """Price moved past the allowed slippage (Jupiter error 6001 / 0x1771): nothing was swapped, retry."""
 
@@ -1855,6 +1860,17 @@ class JupiterExecutor:
                     route="pumpportal" if use_pp else "jupiter")
 
 
+def _refused(exc: Exception) -> Fill:
+    raise StopRefused(str(exc)) from None
+
+
+# A stopping worker starts no new trade, and waits for one already running (app/shutdown.py).
+from app import shutdown as _shutdown  # noqa: E402
+
+JupiterExecutor.buy = _shutdown.guarded("buy", _refused)(JupiterExecutor.buy)        # type: ignore[method-assign]
+JupiterExecutor.sell = _shutdown.guarded("sell", _refused)(JupiterExecutor.sell)      # type: ignore[method-assign]
+
+
 def _tx_deltas(tx: dict[str, Any], owner: str) -> dict[str, Any]:
     """What one parsed transaction changed for `owner`: SOL (incl. wrapped SOL, net of the fee), stablecoin USD
     and raw token amounts per mint. `order_sol` / `order_usd`: what a Jupiter order paid for tokens it delivered to
@@ -2437,6 +2453,10 @@ class CopyEngine:
             await self.notify(f"{self._tag()} ⏭ Skipped ${sym}: price already +{over:.0f}% above where "
                               f"{self._who(t.wallet, t.wallet_label)} bought (limit +{chase:.0f}%){_ca(t.token_address)}")
             return
+        except StopRefused as exc:
+            # the cursor already moved past this trade (at most once): a buy refused while stopping is not copied
+            log.info("live: skip buy %s (%s)", sym, exc)
+            return
         except Exception as exc:
             log.warning("live: buy %s failed: %s", sym, exc)
             session.add(LivePosition(mode=self.x.mode, account=self.a.name, token_address=t.token_address, symbol=t.symbol or "",
@@ -2652,6 +2672,13 @@ class CopyEngine:
         fast = _FAST.set(self.s.live_curve_fast and (pos.leader_wallet or "").startswith("curve:"))
         try:
             f = await self.x.sell(pos.token_address, amount)
+        except StopRefused as exc:
+            # not a failed sell: nothing was sent. The position keeps its targets and stops, and the next worker
+            # sells it on its own checks; an owner's manual sell request is put back so it is not lost.
+            if reason == "manual":
+                pos.manual_sell_frac = share
+            log.info("live: sell %s not started (%s)", sym, exc)
+            return False
         except Exception as exc:
             attempts = sum(1 for x in (pos.fills or []) if x.get("side") == "sell_failed") + 1
             pos.fills = [*(pos.fills or []), {"side": "sell_failed", "share": share, "reason": reason,
@@ -3326,7 +3353,7 @@ class CopyEngine:
             fast = _FAST.set(self.s.live_curve_fast)
             try:
                 f = await self.x.buy(sig.mint, size, max_price=max_price)
-            except ChaseError as exc:
+            except (ChaseError, StopRefused) as exc:
                 log.info("live[%s]: curve %s skip %s (%s)", self.a.name, strat, sym, exc)
                 sec.cancel()
                 continue
