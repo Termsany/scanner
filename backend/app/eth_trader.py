@@ -427,3 +427,11 @@ def _utc(dt):
     from app.repository import utc
 
     return utc(dt)
+
+
+# A stopping worker starts no new trade, and waits for one already running (app/shutdown.py). A refused buy is just
+# not made; a refused sell leaves the position open for the next worker.
+from app import shutdown as _shutdown  # noqa: E402
+
+EthSignalTrader.buy = _shutdown.guarded("eth buy", lambda exc: False)(EthSignalTrader.buy)    # type: ignore[method-assign]
+EthSignalTrader.sell = _shutdown.guarded("eth sell", lambda exc: None)(EthSignalTrader.sell)  # type: ignore[method-assign]

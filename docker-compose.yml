@@ -96,6 +96,8 @@ services:
     <<: *hardening
     build: ./backend
     command: ["python", "-m", "app.scanner_worker"]
+    # SIGTERM: no new trades, up to 20 s for one in flight, 10 s to close (app/shutdown.py); then Docker kills.
+    stop_grace_period: 40s
     env_file: [./backend/.env]
     environment:
       <<: *backend-env
