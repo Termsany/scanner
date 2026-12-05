@@ -38,7 +38,7 @@ WORKER_MEM_MB = (512, 768)
 FORBIDDEN_ENV = re.compile(r"(PRIVATE_KEY|ENCRYPTION_KEY|MNEMONIC|SEED_PHRASE|SECRET|TELEGRAM_BOT_TOKEN|RESEND_API_KEY|"
                            r"JUPITER_API_KEY|PUMPPORTAL_API_KEY|BIRDEYE_API_KEY|LIVE_RPC_URL|ETH_RPC_URL|HELIUS|"
                            r"ANTHROPIC_API_KEY|LLM_API_KEY|NOWPAYMENTS|STRIPE|LIVE_MODE|ETH_TRADER_MODE)", re.I)
-PROFILES = ("off", "minimal", "balanced", "extended")
+PROFILES = ("off", "minimal", "balanced", "balanced_v2", "extended")
 
 
 def mb(v) -> float | None:

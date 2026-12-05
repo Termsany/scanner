@@ -635,6 +635,15 @@ class Settings(BaseSettings):
     intel_bus_dlq_max: int = 1_000               # dead-letter stream length bound
     intel_bus_tap_batch: int = 500               # discovery-tap items per message
     intel_bus_tap_seconds: float = 1.0           # scanner side: forward the tap this often
+    # Tracker-trade hand-over (single-VPS Stage D', docs/intelligence/V1_V2_PAPER_SHADOW.md): the scanner process
+    # forwards new V1 tracker trades (wallet_trades) to the research bus so Smart Money V2 has an input in the
+    # isolated research stack. Off by default. Sirb's own trading wallets are removed before publishing and wallet
+    # labels are never sent. One primary-key range read of at most `batch` rows every `seconds`, on research's own
+    # small pool (never the scanner's connections).
+    intel_trades_handover_enabled: bool = False
+    intel_bus_trades_seconds: float = 30.0
+    intel_bus_trades_batch: int = 200
+    intel_bus_trades_backfill_hours: float = 6.0   # on start, re-send this much history (the research side dedupes)
     intel_worker_heartbeat_s: float = 10.0
     # the scanner's research publisher writes its own metrics (hand-over p50/p95/p99, queue depth and age, drops,
     # publish failures) to Redis this often; the worker stores them with its heartbeat and alerts on them

@@ -1118,6 +1118,14 @@ async def _main(once: bool) -> None:
                     research_loops.append(pub.report_forever())      # metrics outside the benchmark (Stage B)
                     if tap is not None:
                         research_loops.append(TapForwarder(tap, pub, scanner.settings).run_forever())
+                    if scanner.settings.intel_trades_handover_enabled:
+                        # read-only: new tracker trades for Smart Money V2 in the research stack (own wallets
+                        # removed here); research's own small pool, never the scanner's connections
+                        from app.intel.db import research_sessionmaker
+                        from app.intel.remote import TradeForwarder
+
+                        research_loops.append(TradeForwarder(research_sessionmaker(scanner.settings), pub,
+                                                             scanner.settings).run_forever())
             else:
                 from app.intel.outcomes import OutcomeTracker, dexscreener_fetch
                 from app.intel.sm.engine import from_settings as sm_engine

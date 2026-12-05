@@ -66,7 +66,7 @@ class GuardService:
             ok = False
         depth, oldest = 0, None
         try:
-            for kind in ("capture", "tap"):
+            for kind in ("capture", "tap", "trades"):
                 s = f"{self.prefix}:{kind}"
                 depth += int(await self.bus.xlen(s))
                 o = await self.bus.oldest_ms(s)
