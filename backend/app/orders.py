@@ -115,6 +115,36 @@ async def cancel_order(session: AsyncSession, order_id: int) -> tuple[bool, str]
     return True, "Order cancelled"
 
 
+async def buy_block(session: AsyncSession, account: str, fallback_paused: bool = False) -> str | None:
+    """Why a price-order buy may not happen now (None = it may). Checked when an order is placed, on every worker
+    check and again right before the buy is sent.
+
+    The pause state is read fresh from the database (column selects, not the session's identity map), so a pause
+    set a moment ago counts. Global pause (`/live off`, the Pause switch) and the account's own pause or billing
+    hold both block. An account without a row (settings-only) uses `fallback_paused`, the engine's view. Any error
+    while reading counts as paused: fail closed. Price orders are buys only; sells and targets never come here."""
+    from app.live import PAUSED
+    from app.models import TrackerCursor, TradingAccount
+
+    try:
+        flag = (await session.execute(select(TrackerCursor.value).where(TrackerCursor.key == PAUSED))).scalar()
+        row = (await session.execute(select(TradingAccount.enabled, TradingAccount.paused, TradingAccount.billing_hold)
+                                     .where(TradingAccount.name == account))).first()
+    except Exception as exc:
+        log.warning("orders: pause state for %s could not be read: %s", account, exc)
+        return "the pause state could not be checked"
+    if flag == "1":
+        return "trading is paused (/live on to resume)"
+    if row is None:
+        return f"account {account} is paused" if fallback_paused else None
+    enabled, paused, hold = row
+    if paused or hold:
+        return f"account {account} is paused"
+    if enabled is False:
+        return f"account {account} is turned off"
+    return None
+
+
 # ---- worker side (called from CopyEngine._housekeeping) -------------------------------------------------
 def crossed(o: PriceOrder, px: float) -> tuple[bool, bool]:
     """(triggered, far past it): far past needs one reading, otherwise two in a row."""
@@ -144,6 +174,16 @@ async def check_orders(eng, session: AsyncSession) -> None:
     rows = [o for o in rows if o.status == "open"]
     if not rows or not hasattr(eng.x, "token_prices"):
         return
+    why = await buy_block(session, eng.a.name, bool(getattr(eng.a, "paused", False)))
+    if why:
+        # paused: the orders stay open and wait. Readings past the trigger do not carry over, so after a resume an
+        # order needs fresh readings (two, or one far past) before it buys.
+        eng._order_seen.clear()
+        if getattr(eng, "_orders_blocked", None) != why:
+            log.info("orders: %d open order(s) for %s wait: %s", len(rows), eng.a.name, why)
+        eng._orders_blocked = why
+        return
+    eng._orders_blocked = None
     mints = sorted({o.mint for o in rows})
     prices: dict[str, dict[str, float]] = {}
     if hasattr(eng.x, "token_prices_fast"):
@@ -187,6 +227,17 @@ async def _fill(eng, session: AsyncSession, o: PriceOrder, px: float, ChaseError
             await eng.notify(f"{eng._tag()} ❌ Price order #{o.id} for ${sym} triggered at ${px:.10g} but the wallet "
                              f"has only {bal:.3f} SOL")
             return
+    # last look right before the buy: the pause may have been set, or the order cancelled, since this check began
+    why = await buy_block(session, eng.a.name, bool(getattr(eng.a, "paused", False)))
+    try:
+        status = (await session.execute(select(PriceOrder.status).where(PriceOrder.id == o.id))).scalar()
+    except Exception as exc:
+        status, why = None, why or f"order state could not be checked ({str(exc)[:80]})"
+    if why or status != "open":
+        if status == "cancelled":
+            o.status = "cancelled"           # keep the owner's cancel; never overwrite it with a fill
+        log.info("orders: #%s %s triggered but not bought: %s", o.id, sym, why or f"order is {status}")
+        return
     max_price = o.trigger_price * (1 + o.max_over_pct / 100)
     try:
         f = await eng.x.buy(o.mint, o.amount_usd, max_price=max_price)
@@ -196,6 +247,12 @@ async def _fill(eng, session: AsyncSession, o: PriceOrder, px: float, ChaseError
         log.info("orders: #%s %s: %s", o.id, sym, o.note)
         return
     except Exception as exc:
+        from app.live import StopRefused
+
+        if isinstance(exc, StopRefused):    # the worker is stopping: the order stays open for the next worker
+            eng._order_seen.pop(o.id, None)
+            log.info("orders: #%s %s not bought, order stays open (%s)", o.id, sym, exc)
+            return
         o.status, o.done_at, o.note = "failed", _now(), str(exc)[:300]
         log.warning("orders: #%s %s buy failed: %s", o.id, sym, exc)
         await eng.notify(f"{eng._tag()} ❌ Price order #{o.id} for ${sym}: buy failed: {str(exc)[:160]}")

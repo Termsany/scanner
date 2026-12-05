@@ -340,6 +340,10 @@ async def edit_my_account(body: MySettingsIn, user: CurrentUser, request: Reques
     before = _settings_out(a)
     a.size_usd, a.max_open_usd, a.max_daily_loss_usd, a.take_capital_at_pct = size, max_open, loss, take
     if body.paused is not None:
+        from app.live import audit_account_pause
+
+        await audit_account_pause(session, a.name, a.paused, body.paused, actor=f"user:{user.id}", source="me",
+                                  ip=ip_of(request))
         a.paused = body.paused
     await audit(session, f"user:{user.id}", "settings", a.name,
                 {"before": before, "after": _settings_out(a)}, ip_of(request))

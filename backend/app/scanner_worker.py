@@ -1068,10 +1068,15 @@ def main() -> None:
     logging.basicConfig(level=settings.log_level.upper(),
                         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    from app import shutdown
+
     try:
-        asyncio.run(_main(args.once))
+        code = shutdown.run(lambda: _main(args.once), settings.worker_stop_grace_seconds,
+                            settings.worker_stop_cleanup_seconds)
     except KeyboardInterrupt:
-        log.info("Scanner stopped")
+        code = 0
+    log.info("Scanner stopped")
+    raise SystemExit(code)
 
 
 if __name__ == "__main__":

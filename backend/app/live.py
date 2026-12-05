@@ -166,6 +166,11 @@ class Dropped(SwapError):
     """The transaction's blockhash expired without it landing: nothing happened on-chain, safe to retry."""
 
 
+class StopRefused(SwapError):
+    """The worker is stopping (app/shutdown.py): this trade was not started, nothing was built or sent. Not a failed
+    trade: no failed row, no sell_failed, no alert; the work stays for the next worker where it can."""
+
+
 class SlippageError(Dropped):
     """Price moved past the allowed slippage (Jupiter error 6001 / 0x1771): nothing was swapped, retry."""
 
@@ -1882,6 +1887,17 @@ class JupiterExecutor:
                     route="pumpportal" if use_pp else "jupiter")
 
 
+def _refused(exc: Exception) -> Fill:
+    raise StopRefused(str(exc)) from None
+
+
+# A stopping worker starts no new trade, and waits for one already running (app/shutdown.py).
+from app import shutdown as _shutdown  # noqa: E402
+
+JupiterExecutor.buy = _shutdown.guarded("buy", _refused)(JupiterExecutor.buy)        # type: ignore[method-assign]
+JupiterExecutor.sell = _shutdown.guarded("sell", _refused)(JupiterExecutor.sell)      # type: ignore[method-assign]
+
+
 def _tx_deltas(tx: dict[str, Any], owner: str) -> dict[str, Any]:
     """What one parsed transaction changed for `owner`: SOL (incl. wrapped SOL, net of the fee), stablecoin USD
     and raw token amounts per mint. `order_sol` / `order_usd` / `vault`: what a Jupiter order paid for tokens it
@@ -2074,8 +2090,27 @@ async def is_paused(session: AsyncSession) -> bool:
     return (await _get(session, PAUSED)) == "1"
 
 
-async def set_paused(session: AsyncSession, paused: bool) -> None:
+async def set_paused(session: AsyncSession, paused: bool, *, actor: str = "system", source: str = "internal",
+                     ip: str = "") -> bool:
+    """Set the global buy pause and write who did it to the audit log (same transaction: the caller commits both).
+    Returns the previous state. Every call is recorded, a no-op too, so the log shows each press."""
+    before = await is_paused(session)
     await _put(session, PAUSED, "1" if paused else "0")
+    from app.users import audit
+
+    await audit(session, actor, "pause_global", "live", {"before": before, "after": bool(paused), "source": source}, ip)
+    return before
+
+
+async def audit_account_pause(session: AsyncSession, account: str, before: bool | None, after: bool | None, *,
+                              actor: str, source: str, ip: str = "") -> None:
+    """One audit row when an account's own buy pause changes (no row when it stays the same)."""
+    if after is None or bool(before) == bool(after):
+        return
+    from app.users import audit
+
+    await audit(session, actor, "pause_account", account,
+                {"before": bool(before), "after": bool(after), "source": source}, ip)
 
 
 async def request_manual_sell(session: AsyncSession, position_id: int, share: float) -> tuple[bool, str]:
@@ -2216,7 +2251,7 @@ class CopyEngine:
         self._adopt_done: dict[str, int] = {}   # mint -> balance already looked up (no buy found / dust)
         self._held_snap: tuple[float, set[str]] | None = None   # (monotonic time, mints the wallet holds)
         self._said: dict[str, float] = {}    # repeating skip notices -> last time sent
-        self._beat = 0.0                     # monotonic time of the last heartbeat written
+        self._beat = float("-inf")          # monotonic time of the last heartbeat; the first step always writes one
         self._up_seen: dict[int, int] = {}  # position id -> checks in a row at or above the target
         self._quick_at = 0.0                # monotonic time of the last quick-exit check
         self._quick_seen: dict[int, int] = {}   # position id -> quick-exit readings in a row past TP / SL
@@ -2232,6 +2267,7 @@ class CopyEngine:
 
         self._curve_last = curve_live.last_id()  # curve signals (app/curve_live.py): only ones after we started
         self._order_seen: dict[int, int] = {}   # order id -> readings in a row past its trigger
+        self._orders_blocked: str | None = None  # why open price orders wait (pause), logged once per change
 
     def update(self, account: Account) -> None:
         """New settings from the /accounts page; takes effect on the next step. A wallet whose options changed gets
@@ -2491,6 +2527,10 @@ class CopyEngine:
             await self.notify(f"{self._tag()} ⏭ Skipped ${sym}: price already +{over:.0f}% above where "
                               f"{self._who(t.wallet, t.wallet_label)} bought (limit +{chase:.0f}%){_ca(t.token_address)}")
             return
+        except StopRefused as exc:
+            # the cursor already moved past this trade (at most once): a buy refused while stopping is not copied
+            log.info("live: skip buy %s (%s)", sym, exc)
+            return
         except Exception as exc:
             log.warning("live: buy %s failed: %s", sym, exc)
             session.add(LivePosition(mode=self.x.mode, account=self.a.name, token_address=t.token_address, symbol=t.symbol or "",
@@ -2706,6 +2746,13 @@ class CopyEngine:
         fast = _FAST.set(self.s.live_curve_fast and (pos.leader_wallet or "").startswith("curve:"))
         try:
             f = await self.x.sell(pos.token_address, amount)
+        except StopRefused as exc:
+            # not a failed sell: nothing was sent. The position keeps its targets and stops, and the next worker
+            # sells it on its own checks; an owner's manual sell request is put back so it is not lost.
+            if reason == "manual":
+                pos.manual_sell_frac = share
+            log.info("live: sell %s not started (%s)", sym, exc)
+            return False
         except Exception as exc:
             attempts = sum(1 for x in (pos.fills or []) if x.get("side") == "sell_failed") + 1
             pos.fills = [*(pos.fills or []), {"side": "sell_failed", "share": share, "reason": reason,
@@ -3393,7 +3440,7 @@ class CopyEngine:
             fast = _FAST.set(self.s.live_curve_fast)
             try:
                 f = await self.x.buy(sig.mint, size, max_price=max_price)
-            except ChaseError as exc:
+            except (ChaseError, StopRefused) as exc:
                 log.info("live[%s]: curve %s skip %s (%s)", self.a.name, strat, sym, exc)
                 sec.cancel()
                 continue
