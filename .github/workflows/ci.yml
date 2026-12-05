@@ -29,7 +29,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python -m pytest -q tests
+      # Any single test over 120 s is a hang: fail it, print every thread's stack and the test's name.
+      - run: python -m pytest -q --timeout=120 --timeout-method=thread --durations=10 tests
       - name: Dependency audit
         run: pip install pip-audit && pip-audit -r requirements.txt
       - name: Static security scan (medium and high)
