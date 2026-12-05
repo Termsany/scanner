@@ -2177,6 +2177,7 @@ class CopyEngine:
 
         self._curve_last = curve_live.last_id()  # curve signals (app/curve_live.py): only ones after we started
         self._order_seen: dict[int, int] = {}   # order id -> readings in a row past its trigger
+        self._orders_blocked: str | None = None  # why open price orders wait (pause), logged once per change
 
     def update(self, account: Account) -> None:
         """New settings from the /accounts page; takes effect on the next step. A wallet whose options changed gets
