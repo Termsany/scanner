@@ -666,11 +666,18 @@ class PauseIn(StrictIn):
     paused: bool
 
 
+async def _actor(session: AsyncSession, request: Request) -> str:
+    """Who is acting on an admin endpoint: the signed-in admin, or the old shared password (first setup)."""
+    admin = await _admin_from_cookie(session, request.cookies.get("alpha_session"))
+    return f"user:{admin.id}" if admin is not None else "admin"
+
+
 @router.post("/pause")
-async def pause(body: PauseIn, session: Session, _: Auth) -> dict[str, bool]:
+async def pause(body: PauseIn, request: Request, session: Session, _: Auth) -> dict[str, bool]:
     from app.live import set_paused
 
-    await set_paused(session, body.paused)
+    await set_paused(session, body.paused, actor=await _actor(session, request), source="dashboard",
+                     ip=_ip(request))
     await session.commit()
     return {"paused": body.paused}
 
@@ -1106,6 +1113,10 @@ async def edit_account(name: str, body: AccountPatch, request: Request, session:
     row.take_capital_at_pct, row.max_hold_hours = take, hold
     row.curve_strategy = curve
     if body.paused is not None:
+        from app.live import audit_account_pause
+
+        await audit_account_pause(session, row.name, row.paused, body.paused, actor=await _actor(session, request),
+                                  source="dashboard:accounts", ip=_ip(request))
         row.paused = body.paused
     if body.enabled is not None:
         row.enabled = body.enabled
@@ -1262,6 +1273,10 @@ async def block_user(user_id: int, body: BlockIn, request: Request, session: Ses
         user.status = "blocked"
         await end_all_sessions(session, user.id)
         if acct:
+            from app.live import audit_account_pause
+
+            await audit_account_pause(session, acct.name, acct.paused, True, actor=await _actor(session, request),
+                                      source="dashboard:user_blocked", ip=_ip(request))
             acct.paused = True
     else:
         user.status = "active" if acct else "pending"
