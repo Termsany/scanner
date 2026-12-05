@@ -43,8 +43,16 @@ WORKLOADS: dict[str, int] = {"capture": 1, "gaps": 2, "outcomes": 3, "smart_mone
 # retention / daily maintenance frees space: allowed down to ESSENTIAL, never while paused
 MAINTENANCE = "maintenance"
 
-PROFILES = ("off", "minimal", "balanced", "extended")
-PROFILE_MAX_PRIORITY = {"off": 0, "minimal": 3, "balanced": 5, "extended": 7}
+PROFILES = ("off", "minimal", "balanced", "balanced_v2", "extended")
+PROFILE_MAX_PRIORITY = {"off": 0, "minimal": 3, "balanced": 5, "balanced_v2": 6, "extended": 7}
+# Workloads a profile never runs although their priority is within its maximum. balanced_v2 is BALANCED plus a bounded
+# Alpha V2 shadow evaluation, without backtests (docs/intelligence/V1_V2_PAPER_SHADOW.md).
+PROFILE_EXCLUDED: dict[str, frozenset[str]] = {"balanced_v2": frozenset({"backtest"})}
+# Profiles whose Alpha V2 runs with some inputs known to be missing: the worker says so at start, and reports label it.
+PARTIAL_PROFILES: dict[str, str] = {
+    "balanced_v2": "partial V2: Smart Money V2 only sees the data the research stack receives (no RPC sync, no "
+                   "tracker-trade hand-over yet); dimensions without data are reported unavailable, never filled in",
+}
 
 # Settings a profile imposes on the research worker (research stack only). Flags not listed stay off. Budgets are
 # the static research allocations in docs/intelligence/PROVIDER_BUDGETS.md; resource limits come from the
@@ -76,6 +84,23 @@ PROFILE_SETTINGS: dict[str, dict[str, Any]] = {
         "intel_outcome_max_tokens": 300, "intel_tick_max_per_minute": 300, "intel_tick_retention_hours": 6,
         "intel_tick_bar_retention_days": 7, "intel_early_tokens_per_pass": 100,
         "intel_retention_days": 5, "intel_retention_signal_days": 120, "intel_sm_retention_days": 60,
+        "intel_discovery_rpc_per_minute": 5,
+    },
+    # BALANCED + a bounded Alpha V2 shadow evaluation (V1 vs V2 paper experiment). To stay below the 70 % SHED storage
+    # line in the same 5 GB budget, snapshots and tick bars are kept 3 days instead of 5 / 7, Alpha V2 evaluates 15
+    # tokens per 5-minute pass, samples 5 % of non-candidates and keeps unlinked evaluations 3 days. The guard sheds
+    # Alpha V2 first (priority 6). Quotes stay off (execution is an estimate, labelled as such).
+    "balanced_v2": {
+        "intel_capture_enabled": True, "intel_outcomes_enabled": True, "intel_sm_enabled": True,
+        "intel_discovery_enabled": True, "intel_early_enabled": True, "intel_alpha_v2_enabled": True,
+        "intel_sm_sync_enabled": False, "intel_quotes_enabled": False, "intel_shadow_enabled": False,
+        "intel_worker_profile": "balanced",
+        "intel_capture_max_per_cycle": 300, "intel_outcome_requests_per_minute": 20,
+        "intel_outcome_max_tokens": 300, "intel_tick_max_per_minute": 300, "intel_tick_retention_hours": 6,
+        "intel_tick_bar_retention_days": 3, "intel_early_tokens_per_pass": 100,
+        "intel_alpha_v2_tokens_per_pass": 15, "intel_alpha_v2_sample_rate": 0.05, "intel_alpha_v2_retention_days": 3,
+        "intel_alpha_v2_position_sol": 0.25,
+        "intel_retention_days": 3, "intel_retention_signal_days": 120, "intel_sm_retention_days": 60,
         "intel_discovery_rpc_per_minute": 5,
     },
     "extended": {
@@ -116,7 +141,7 @@ def allowed(workload: str, profile: str, level: int) -> bool:
     if workload == MAINTENANCE:
         return level <= 2
     pr = WORKLOADS[workload]
-    if pr > PROFILE_MAX_PRIORITY[profile]:
+    if pr > PROFILE_MAX_PRIORITY[profile] or workload in PROFILE_EXCLUDED.get(profile, ()):
         return False
     if level >= 3:
         return workload == "gaps"

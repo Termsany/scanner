@@ -741,10 +741,13 @@ async def _main() -> int:
 
     if bool(getattr(s, "intel_guard_required", False)):
         # single-VPS research stack: the profile decides every research flag and budget (app.intel.guard)
-        from app.intel.guard import profile_settings
+        from app.intel.guard import PARTIAL_PROFILES, profile_settings
 
         s = s.model_copy(update=profile_settings(s.intel_research_profile))
         log.info("research profile %s (guard required)", s.intel_research_profile)
+        partial = PARTIAL_PROFILES.get(str(s.intel_research_profile).strip().lower())
+        if partial:
+            log.warning("research profile %s is a %s", s.intel_research_profile, partial)
     s, res_report = resources.apply(s)
     if res_report["cpu_quota"] > 0 and str(s.intel_offload) == "process":
         # a pool process's CPU is not this process's CPU: run research inline so the budget bounds all of it

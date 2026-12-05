@@ -125,6 +125,15 @@ No accuracy claim until then.
 * **Next, in order:** owner review → Stage A approval → Stages A–G, one approval each
   ([SINGLE_VPS_DEPLOYMENT_RUNBOOK.md](SINGLE_VPS_DEPLOYMENT_RUNBOOK.md)).
 
+## V1 vs Alpha V2 shadow paper portfolios (implemented on `feature/v1v2-paper-shadow`, not deployed)
+
+* Frozen experiment `v1v2-paper-001`: two $1,000 virtual portfolios ($50 positions, 5 at most, Solana, identical
+  exits and costs) replaying V1 signals and Alpha V2 shadow candidates on observed prices; daily report from the
+  CLI (`paper-compare`). No comparative claim below 330 independent outcomes per arm and 7 days.
+* Profile `balanced_v2` (BALANCED + bounded Alpha V2, shorter retention, below SHED). Partial until Smart Money V2
+  gets an input in the research stack (tracker-trade hand-over or approved RPC sync).
+* [V1_V2_PAPER_SHADOW.md](V1_V2_PAPER_SHADOW.md).
+
 ## Phase 10 candidates (not started)
 
 * Weights fitted on walk-forward development folds with purge and embargo, only after enough outcomes
