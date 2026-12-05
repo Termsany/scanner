@@ -1174,6 +1174,22 @@ def test_engine_writes_a_heartbeat_for_the_watchdog():
     assert beat and beat.startswith("20")
 
 
+def test_first_step_writes_a_heartbeat_even_right_after_boot(monkeypatch):
+    """time.monotonic() counts from boot: on a host up for under a minute the first beat must still be written."""
+    from app import live as live_mod
+    from app.live import HEARTBEAT, _get, _key
+
+    monkeypatch.setattr(live_mod.time, "monotonic", lambda: 5.0)
+
+    async def body(sess):
+        eng = CopyEngine(FakeExec(), _s())
+        await eng.step(sess)
+        await eng.step(sess)
+        return await _get(sess, _key(HEARTBEAT, "main"))
+    beat = _db(body)
+    assert beat and beat.startswith("20")
+
+
 def test_user_notes_in_arabic_by_default():
     from app.live import Account, Leader, user_note
 

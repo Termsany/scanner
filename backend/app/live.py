@@ -2000,8 +2000,27 @@ async def is_paused(session: AsyncSession) -> bool:
     return (await _get(session, PAUSED)) == "1"
 
 
-async def set_paused(session: AsyncSession, paused: bool) -> None:
+async def set_paused(session: AsyncSession, paused: bool, *, actor: str = "system", source: str = "internal",
+                     ip: str = "") -> bool:
+    """Set the global buy pause and write who did it to the audit log (same transaction: the caller commits both).
+    Returns the previous state. Every call is recorded, a no-op too, so the log shows each press."""
+    before = await is_paused(session)
     await _put(session, PAUSED, "1" if paused else "0")
+    from app.users import audit
+
+    await audit(session, actor, "pause_global", "live", {"before": before, "after": bool(paused), "source": source}, ip)
+    return before
+
+
+async def audit_account_pause(session: AsyncSession, account: str, before: bool | None, after: bool | None, *,
+                              actor: str, source: str, ip: str = "") -> None:
+    """One audit row when an account's own buy pause changes (no row when it stays the same)."""
+    if after is None or bool(before) == bool(after):
+        return
+    from app.users import audit
+
+    await audit(session, actor, "pause_account", account,
+                {"before": bool(before), "after": bool(after), "source": source}, ip)
 
 
 async def request_manual_sell(session: AsyncSession, position_id: int, share: float) -> tuple[bool, str]:
@@ -2142,7 +2161,7 @@ class CopyEngine:
         self._adopt_done: dict[str, int] = {}   # mint -> balance already looked up (no buy found / dust)
         self._held_snap: tuple[float, set[str]] | None = None   # (monotonic time, mints the wallet holds)
         self._said: dict[str, float] = {}    # repeating skip notices -> last time sent
-        self._beat = 0.0                     # monotonic time of the last heartbeat written
+        self._beat = float("-inf")          # monotonic time of the last heartbeat; the first step always writes one
         self._up_seen: dict[int, int] = {}  # position id -> checks in a row at or above the target
         self._quick_at = 0.0                # monotonic time of the last quick-exit check
         self._quick_seen: dict[int, int] = {}   # position id -> quick-exit readings in a row past TP / SL
@@ -2158,6 +2177,7 @@ class CopyEngine:
 
         self._curve_last = curve_live.last_id()  # curve signals (app/curve_live.py): only ones after we started
         self._order_seen: dict[int, int] = {}   # order id -> readings in a row past its trigger
+        self._orders_blocked: str | None = None  # why open price orders wait (pause), logged once per change
 
     def update(self, account: Account) -> None:
         """New settings from the /accounts page; takes effect on the next step. A wallet whose options changed gets

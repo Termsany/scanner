@@ -918,12 +918,13 @@ class TelegramAlerts:
             from app.live import live_status, set_paused
 
             async with SessionLocal() as s:
+                who = f"telegram:{chat_id}"
                 if args and args[0].lower() in ("off", "stop", "pause"):
-                    await set_paused(s, True)
+                    await set_paused(s, True, actor=who, source="telegram")
                     await s.commit()
                     return "⏸ Copy trading paused: no new buys. Open positions still sell when the wallet sells."
                 if args and args[0].lower() in ("on", "start", "resume"):
-                    await set_paused(s, False)
+                    await set_paused(s, False, actor=who, source="telegram")
                     await s.commit()
                     return "▶️ Copy trading resumed."
                 st = await live_status(s, self.settings)
