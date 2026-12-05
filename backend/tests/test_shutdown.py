@@ -199,3 +199,98 @@ def test_compose_grace_covers_the_internal_budget():
     grace = int(str(w["stop_grace_period"]).rstrip("s"))
     s = Settings(_env_file=None)
     assert grace >= s.worker_stop_grace_seconds + s.worker_stop_cleanup_seconds + 5
+
+
+# ---- a trade refused while stopping is not a failed trade (no sell_failed, no failed row, no alert) -------------
+def _refusing_exec():
+    from app.live import StopRefused
+    from tests.test_live import FakeExec
+
+    class Stopping(FakeExec):
+        stopping = False
+
+        async def buy(self, *a, **k):
+            if self.stopping:
+                raise StopRefused("worker is stopping: buy not started")
+            return await super().buy(*a, **k)
+
+        async def sell(self, *a, **k):
+            if self.stopping:
+                raise StopRefused("worker is stopping: sell not started")
+            return await super().sell(*a, **k)
+    return Stopping()
+
+
+def _engine_run(x, steps):
+    from sqlalchemy import select
+
+    from app.live import CopyEngine
+    from app.models import LivePosition
+    from tests.test_live import _db, _s
+
+    notes: list[str] = []
+
+    async def note(text):
+        notes.append(text)
+
+    async def body(sess):
+        eng = CopyEngine(x, _s(), notify=note)
+        await eng.step(sess)
+        for batch in steps:
+            if callable(batch):
+                await batch(sess)
+                continue
+            sess.add_all(batch)
+            await sess.commit()
+            await eng.step(sess)
+        return (await sess.execute(select(LivePosition).order_by(LivePosition.id))).scalars().all()
+    return _db(body), notes
+
+
+def test_sell_refused_while_stopping_is_not_a_failed_sell():
+    from tests.test_live import _trade
+
+    x = _refusing_exec()
+
+    async def stop(sess):
+        x.stopping = True
+    pos, notes = _engine_run(x, [[_trade()], stop, [_trade(side="sell", pct_sold=100, remaining=0)]])
+    p = pos[0]
+    assert p.status == "open" and int(p.tokens_raw) > 0
+    assert not any(f.get("side") == "sell_failed" for f in p.fills or [])
+    assert p.error is None and not any("failed" in n.lower() for n in notes)
+
+
+def test_manual_sell_refused_while_stopping_is_kept_for_the_next_worker():
+    from sqlalchemy import select
+
+    from app.models import LivePosition
+    from tests.test_live import _trade
+
+    x = _refusing_exec()
+
+    async def ask_and_stop(sess):
+        p = (await sess.execute(select(LivePosition))).scalars().one()
+        p.manual_sell_frac = 0.5
+        await sess.commit()
+        x.stopping = True
+    pos, notes = _engine_run(x, [[_trade()], ask_and_stop, []])
+    p = pos[0]
+    assert p.manual_sell_frac == 0.5 and int(p.tokens_raw) > 0
+    assert not any(f.get("side") == "sell_failed" for f in p.fills or [])
+
+
+def test_buy_refused_while_stopping_leaves_no_failed_row_and_no_alert():
+    from tests.test_live import _trade
+
+    x = _refusing_exec()
+    x.stopping = True
+    pos, notes = _engine_run(x, [[_trade()]])
+    assert pos == [] and not any("failed" in n.lower() for n in notes)
+
+
+def test_a_cancelled_main_is_a_failure_code_not_a_crash():
+    async def main():
+        raise asyncio.CancelledError
+
+    assert asyncio.run(shutdown.supervise(main, 1, 1, signals=())) == 1

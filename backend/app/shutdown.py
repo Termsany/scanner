@@ -125,7 +125,7 @@ async def supervise(main: Callable[[], Awaitable[Any]], grace: float, cleanup: f
     try:
         done, _ = await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
         if task in done:
-            return 0 if task.exception() is None else 1
+            return 1 if task.cancelled() or task.exception() is not None else 0
         t0 = time.monotonic()
         if not await wait_idle(grace):
             log.error("worker stopping: still in flight after %.0fs, cancelling: %s", grace, ", ".join(in_flight()))
