@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+import uuid
 
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
@@ -99,19 +100,20 @@ def test_dashboard_pause_switch_and_account_pause_are_audited(monkeypatch):
             ("admin", {"before": False, "after": True, "source": "dashboard"}),
             ("admin", {"before": True, "after": False, "source": "dashboard"})]
         assert all(r.ip for r in rows)
-        new = {"name": "audacct", "size_usd": 25, "max_open_usd": 200, "max_daily_loss_usd": 80,
+        name = f"audacct{uuid.uuid4().hex[:8]}"     # the app database can outlive one run locally
+        new = {"name": name, "size_usd": 25, "max_open_usd": 200, "max_daily_loss_usd": 80,
                "leaders": [{"wallet": "BCyNgSB1njYWrjHubBc56UXqDqzc4ixk8UHPhGbTQ5aQ"}]}
         r = c.post("/api/live/accounts", json=new, headers=h)
         assert r.status_code == 200, r.text
         secret = r.json()["secret"]
         n0 = len(asyncio.run(_rows("pause_account")))
-        assert c.patch("/api/live/accounts/audacct", headers=h, json={"paused": True}).status_code == 200
-        assert c.patch("/api/live/accounts/audacct", headers=h, json={"paused": True}).status_code == 200   # no change
-        assert c.patch("/api/live/accounts/audacct", headers=h, json={"paused": False}).status_code == 200
+        assert c.patch(f"/api/live/accounts/{name}", headers=h, json={"paused": True}).status_code == 200
+        assert c.patch(f"/api/live/accounts/{name}", headers=h, json={"paused": True}).status_code == 200   # no change
+        assert c.patch(f"/api/live/accounts/{name}", headers=h, json={"paused": False}).status_code == 200
         rows = asyncio.run(_rows("pause_account"))[n0:]
         assert [(r.target, r.details) for r in rows] == [
-            ("audacct", {"before": False, "after": True, "source": "dashboard:accounts"}),
-            ("audacct", {"before": True, "after": False, "source": "dashboard:accounts"})]
+            (name, {"before": False, "after": True, "source": "dashboard:accounts"}),
+            (name, {"before": True, "after": False, "source": "dashboard:accounts"})]
         assert secret not in str([r.details for r in rows])
     live_api._fails.clear()
 

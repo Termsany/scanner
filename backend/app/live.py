@@ -2161,7 +2161,7 @@ class CopyEngine:
         self._adopt_done: dict[str, int] = {}   # mint -> balance already looked up (no buy found / dust)
         self._held_snap: tuple[float, set[str]] | None = None   # (monotonic time, mints the wallet holds)
         self._said: dict[str, float] = {}    # repeating skip notices -> last time sent
-        self._beat = 0.0                     # monotonic time of the last heartbeat written
+        self._beat = float("-inf")          # monotonic time of the last heartbeat; the first step always writes one
         self._up_seen: dict[int, int] = {}  # position id -> checks in a row at or above the target
         self._quick_at = 0.0                # monotonic time of the last quick-exit check
         self._quick_seen: dict[int, int] = {}   # position id -> quick-exit readings in a row past TP / SL
