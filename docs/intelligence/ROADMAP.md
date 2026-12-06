@@ -134,7 +134,11 @@ No accuracy claim until then.
   gets an input in the research stack (tracker-trade hand-over or approved RPC sync).
 * [V1_V2_PAPER_SHADOW.md](V1_V2_PAPER_SHADOW.md).
 
-## Phase 10 candidates (not started)
+## Phase 10 candidates
+
+**Started 2026-12-06 on `feature/alpha-ml-v3`: offline ML scaffolding (ML_V3.md).** It covers the point-in-time
+dataset, leakage refusal, walk-forward with purge and embargo, CPU models, a registry that cannot promote, and
+offline training on Windows. No model has been trained: readiness is NOT_READY.
 
 * Weights fitted on walk-forward development folds with purge and embargo, only after enough outcomes
   (ML_READINESS.md).
