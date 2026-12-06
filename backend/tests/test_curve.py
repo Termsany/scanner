@@ -958,8 +958,8 @@ def test_organic_dev4_needs_a_small_dev_and_a_busy_minute():
     from app.curve_live import live_rules
 
     r = CURVE_RULES["curve_70_organic_dev4"]
-    assert r.max_dev == 4.3 and r.min_buys_60s == 30 and r.paper_only
-    assert "curve_70_organic_dev4" not in live_rules()
+    assert r.max_dev == 4.3 and r.min_buys_60s == 30 and not r.paper_only
+    assert "curve_70_organic_dev4" in live_rules()            # offered as a bot (dry-run account first)
     c = PaperCurve(S())
     _organic_coin(c, "D1", 70.5)                          # the test coin: dev 0%, buys under 30 in the minute
     w = c.watch["D1"]
