@@ -201,7 +201,11 @@ def test_admin_pages_need_a_second_factor_with_safe_enrollment_and_recovery(monk
     assert s.admin_require_2fa is True                                  # the default
     users._fails.clear()
     try:
-        with TestClient(app) as c, TestClient(app) as other:
+        with TestClient(app) as c:
+            # a second browser (own cookies) on the same app lifespan and event loop: two lifespans at once
+            # race on the shared DB engine's first-connect lock and can hang (see test_api.client)
+            other = TestClient(app)
+            other.portal = c.portal
             r = c.post("/api/live/admin/setup", json={"current_password": "old-shared-pass-1",
                                                       "email": "mfa@example.com", "password": "a-new-long-pass"})
             assert r.status_code == 200
