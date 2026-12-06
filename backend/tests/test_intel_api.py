@@ -29,7 +29,7 @@ PATHS = ("/api/research/health", "/api/research/coverage", "/api/research/baseli
          "/api/research/early/validation", "/api/research/early/db",
          "/api/research/alpha/overview", "/api/research/alpha/evaluations", "/api/research/alpha/signals",
          "/api/research/alpha/compare", "/api/research/alpha/calibration",
-         "/api/research/alpha/sample-size", "/api/research/alpha/ml-readiness")
+         "/api/research/alpha/sample-size", "/api/research/alpha/ml-readiness", "/api/research/alpha/ml/compare")
 
 
 def _env(monkeypatch):
@@ -109,6 +109,9 @@ def test_research_endpoints_need_an_admin_with_a_second_factor(monkeypatch):
             assert cmp_["readiness"]["descriptive_ready"] is False and cmp_["population"]["rows"] == 0
             assert c.get("/api/research/alpha/calibration").json()["ready"] is False     # never invented
             assert c.get("/api/research/alpha/ml-readiness").json()["status"] == "NOT_READY"
+            ml = c.get("/api/research/alpha/ml/compare").json()
+            assert ml["readiness"]["status"] == "NOT_READY" and ml["v3"]["status"] == "none"
+            assert ml["development_examples"] == 0 and set(ml["arms"]) == {"v1", "v2"}
             ss = c.get("/api/research/alpha/sample-size").json()
             assert ss["observed"]["independent_tokens"] == 0 and ss["assumption_phase7"]["per_arm"] > 300
             assert c.get("/api/research/alpha/evaluations?page_size=100000").status_code == 422
