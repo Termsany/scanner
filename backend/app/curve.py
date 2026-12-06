@@ -220,10 +220,11 @@ CURVE_RULES: dict[str, CurveRule] = {
                                              "holder has 12%+ (read on-chain at the fill); rides graduation"),
     # (user's request 2026-11-29) 458 organic trades: a dev who bought under 4.3 % at launch plus 30+ buys in the minute
     # before 70 % held in both halves of the week (+29.7 / +30.5 % avg, 84 trades; all: -7.9 %), still on rare big
-    # winners (-3.2 % without the best 3)
+    # winners (-3.2 % without the best 3). Offered as a bot (user's choice 2026-12-06) for a dry-run account first:
+    # paper 11-29..12-06 +$299 on 222 trades, but the best 3 made $329 and the 95% CI is -7%..+38% a trade
     "curve_70_organic_dev4": CurveRule(70.0, "custom", sl=-25.0, size=10.0, max_hold_s=3600.0, max_secs=300.0,
                                        min_buys_60s=30, min_sells_60s=5, max_dev=4.3, skip_copycat=True,
-                                       grad_trail=30.0, paper_only=True,
+                                       grad_trail=30.0,
                                        title="curve_70_organic, dev under 4.3% at launch and 30+ buys in the minute "
                                              "before; rides graduation, 30% trailing, stop -25%"),
     "curve_70_organic": CurveRule(70.0, "custom", sl=-25.0, size=10.0, max_hold_s=3600.0, max_secs=300.0,
