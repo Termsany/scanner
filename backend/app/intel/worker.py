@@ -46,7 +46,7 @@ log = logging.getLogger("intel.worker")
 EX_CONFIG = 78
 
 # research workload of each stream and job (app.intel.guard.WORKLOADS); the guard's level decides which may run
-STREAM_WORKLOAD = {"capture": "capture", "tap": "early", "trades": "smart_money"}
+from app.intel.guard import STREAM_WORKLOAD  # noqa: E402
 JOB_WORKLOAD = {"outcomes": "outcomes", "daily": "maintenance", "smart_money": "smart_money", "early": "early",
                 "alpha_v2": "alpha_v2"}
 

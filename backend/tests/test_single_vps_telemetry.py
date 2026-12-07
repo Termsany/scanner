@@ -223,6 +223,39 @@ def test_guard_service_queue_overflow_sheds(tmp_path):
     run_db(body)
 
 
+def test_guard_service_shed_stream_backlog_does_not_lock_pause(tmp_path):
+    """Stage F, 2026-12-07: the discovery tap is drained only at NORMAL (workload `early`). Its entries aged past
+    600 s while the guard climbed from PAUSE, so the queue-age rule held PAUSE forever and nothing was drained.
+    A shed stream must not count, and a stream's age counts only from when it became allowed."""
+    from app.intel.bus import Message, MemoryBus
+    from tests.intel_helpers import run_db
+
+    async def body(sf):
+        bus = MemoryBus()
+        svc = _svc(tmp_path, sf, bus, profile="balanced_v2")
+        old = int((time.time() - 1800) * 1000)              # 30 min old, left behind while research was paused
+        bus._now_ms = lambda: old
+        for i, kind in enumerate(("capture", "tap", "tap")):
+            await bus.add(f"sirb:intel:{kind}", Message(kind, f"k{i}", {}, epoch="e", seq=i + 1).fields())
+        levels = []
+        for _ in range(5):
+            d = await svc.tick()
+            levels.append(d["level"])
+        assert levels[-1] == "NORMAL", levels                # before the fix: PAUSE on every tick
+        assert d["metrics"]["research_queue_depth"] == 3.0 and d["metrics"]["research_queue_shed_depth"] == 0.0
+        # while PAUSE, nothing was counted as backlog; the shed tap was reported apart
+        assert "alpha_v2" in d["allowed"]
+
+        # the worker never drains: once allowed long enough, the age rule still escalates
+        svc._active_since = {k: v - 700 for k, v in svc._active_since.items()}
+        d = await svc.tick()
+        assert d["level"] == "PAUSE" and any("research_queue_oldest_s" in r for r in d["reasons"])
+        d = await svc.tick()                                # now shed: the backlog no longer holds PAUSE
+        assert d["metrics"]["research_queue_oldest_s"] == 0.0
+        assert d["metrics"]["research_queue_shed_depth"] == 3.0
+    run_db(body)
+
+
 def test_guard_service_health_check(tmp_path, monkeypatch):
     from app.intel import guard_service
 
