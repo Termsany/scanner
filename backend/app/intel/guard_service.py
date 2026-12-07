@@ -47,6 +47,7 @@ class GuardService:
         self.last: dict[str, Any] | None = None
         self.last_metrics: dict[str, Any] = {}
         self._ledger_at = 0.0
+        self._active_since: dict[str, float] = {}   # stream -> when its workload became allowed
 
     async def research_metrics(self) -> tuple[dict[str, float | None], bool]:
         from app.intel import storage_guard
@@ -64,17 +65,31 @@ class GuardService:
             log.debug("storage measurement failed", exc_info=True)
             m["research_storage_share"] = None
             ok = False
-        depth, oldest = 0, None
+        # Backlog counts only streams the worker may drain at the current level. A stream whose workload is shed is
+        # not read, so its age would only grow and hold the level that sheds it (PAUSE -> never recovers). Its age
+        # counts from when its workload became allowed, so the worker gets the full thresholds to drain a backlog
+        # that built up while it was shed. Shed depth is still reported (no rule), and the relay's MAXLEN bounds it.
+        from app.intel.guard import STREAM_WORKLOAD, allowed
+
+        depth, shed_depth, oldest = 0, 0, None
         try:
-            for kind in ("capture", "tap", "trades"):
+            now = self.clock()
+            for kind, workload in STREAM_WORKLOAD.items():
                 s = f"{self.prefix}:{kind}"
-                depth += int(await self.bus.xlen(s))
+                n = int(await self.bus.xlen(s))
+                if not allowed(workload, self.guard.profile, self.guard.level):
+                    self._active_since.pop(kind, None)
+                    shed_depth += n
+                    continue
+                since = self._active_since.setdefault(kind, now)
+                depth += n
                 o = await self.bus.oldest_ms(s)
                 if o is not None:
-                    age = self.clock() - o / 1000.0
+                    age = now - max(o / 1000.0, since)
                     oldest = max(oldest or 0.0, age)
             m["research_queue_depth"] = float(depth)
             m["research_queue_oldest_s"] = round(oldest, 1) if oldest is not None else 0.0
+            m["research_queue_shed_depth"] = float(shed_depth)
         except Exception:
             log.debug("queue measurement failed", exc_info=True)
             ok = False

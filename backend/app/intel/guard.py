@@ -40,6 +40,10 @@ from typing import Any
 # ---- workloads and profiles ----------------------------------------------------------------------------------------
 WORKLOADS: dict[str, int] = {"capture": 1, "gaps": 2, "outcomes": 3, "smart_money": 4, "early": 5, "alpha_v2": 6,
                              "backtest": 7}
+# The workload that consumes each research stream (the worker skips a stream whose workload is not allowed, and the
+# guard counts only those streams as backlog: a shed stream is bounded by the relay's MAXLEN and lost entries are
+# ledgered as gaps, so its age must not hold research in a level that is what stops it being drained).
+STREAM_WORKLOAD: dict[str, str] = {"capture": "capture", "tap": "early", "trades": "smart_money"}
 # retention / daily maintenance frees space: allowed down to ESSENTIAL, never while paused
 MAINTENANCE = "maintenance"
 
