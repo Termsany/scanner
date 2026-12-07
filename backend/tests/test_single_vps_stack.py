@@ -487,3 +487,44 @@ def test_benchmark_gates_use_repeated_runs_and_never_relax_the_5pct_target():
     assert s["no_silent_loss"] is False
     s = cmp.evaluate([_run(1.0, code=-9), _run(1.0, rss=700.0), _run(1.0, backlog=900)])["safety_gates"]
     assert not s["worker_no_crash_or_kill"] and not s["worker_rss_under_limit"] and not s["bounded_backlog"]
+
+
+def test_shed_stream_backlog_does_not_throttle_allowed_passes():
+    """2026-12-07: at SHED the tap (workload `early`) is not read, its age passed the 600 s queue-age health gate,
+    and the worker throttled `outcomes` (the only price poller) for 68 minutes. A shed stream is listed, not judged;
+    an allowed stream's age counts from when it became allowed, and a stuck allowed stream still throttles."""
+    from app.intel.bus import Message, MemoryBus
+    from app.intel.worker import Job, ResearchWorker
+
+    async def body(sf):
+        bus = MemoryBus()
+        old = int((time.time() - 1800) * 1000)                 # left waiting for 30 min while shed
+        bus._now_ms = lambda: old
+        for i in range(3):
+            await bus.add("sirb:intel:tap", Message("tap", f"t{i}", {}, epoch="e", seq=i + 1).fields())
+        ran = []
+
+        async def outcomes():
+            ran.append(1)
+            return {}
+        w = ResearchWorker(S(intel_research_profile="balanced_v2"), bus, sf, consumer="w1",
+                           jobs=[Job("outcomes", lambda: True, 60.0, outcomes)])
+        await publish_guard(bus, 1, ["capture", "gaps", "outcomes", "maintenance"])            # SHED
+        assert await w.run_jobs_once() == ["outcomes"] and ran == [1], w.health.throttled
+        assert w.health.shed == ["tap", "trades"] and w.health.backlog["tap"] == 3
+        assert w.health.oldest_age_s == 0.0 and w.status()["shed_streams"] == ["tap", "trades"]
+
+        await publish_guard(bus, 0, ["capture", "gaps", "outcomes", "smart_money", "early", "alpha_v2",
+                                     "maintenance"])                                            # NORMAL
+        w.guard, w._gates_at = None, -1e9
+        w.jobs[0].next_at = 0.0
+        assert await w.run_jobs_once() == ["outcomes"]                 # the tap just became allowed: age ~0
+        assert w.health.shed == [] and w.health.oldest_age_s < 5
+
+        # still not drained 700 s after it was allowed: the gate throttles as before
+        w._allowed_since = {k: v - 700 for k, v in w._allowed_since.items()}
+        w.guard, w._gates_at = None, -1e9
+        w.jobs[0].next_at = 0.0
+        assert await w.run_jobs_once() == []
+        assert w.health.throttled and "queue_oldest_age_s" in w.health.throttled
+    run_db(body)
