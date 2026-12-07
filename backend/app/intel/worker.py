@@ -99,8 +99,9 @@ class Health:
     paused: bool = False
     throttled: str | None = None
     db_ping_ms: float | None = None
-    backlog: dict[str, int] = field(default_factory=dict)
-    oldest_age_s: float | None = None          # oldest unprocessed stream entry (None = not measured)
+    backlog: dict[str, int] = field(default_factory=dict)       # every stream (status); see `shed`
+    oldest_age_s: float | None = None          # oldest unprocessed entry the worker may drain now (None = not measured)
+    shed: list[str] = field(default_factory=list)                 # streams the guard does not let it read right now
     publisher: dict[str, Any] | None = None    # the scanner's publisher metrics as last read ({"missing": True}: none)
 
 
@@ -141,6 +142,7 @@ class ResearchWorker:
         # single-VPS research stack: the research guard's decision (app.intel.guard), skips per workload
         self.guard: dict[str, Any] | None = None
         self._guard_at = -1e9
+        self._allowed_since: dict[str, float] = {}    # stream -> when the guard last let this worker read it
         self.skips: dict[str, int] = {}
         self._skips_noted: dict[str, int] = {}
         self._skip_note_at = -1e9
@@ -354,21 +356,42 @@ class ResearchWorker:
         return round((time.perf_counter() - t) * 1000, 2)
 
     async def backlog(self) -> dict[str, int]:
-        out = {}
-        ages = []
+        """Depth of every stream; the age (and the throttle's depth) only of streams this worker may drain now.
+
+        A stream whose workload the guard sheds is not read, so its age only grows: counted, it tripped the
+        queue-age health gate and throttled the passes that ARE allowed (2026-12-07: `outcomes`, the only price
+        poller, skipped for 68 minutes while the tap waited at SHED). The age of a stream counts from when it became
+        allowed, so a backlog built while shed gets the full gate thresholds to drain. Shed streams are bounded by
+        the relay's MAXLEN and listed in `shed`."""
+        out: dict[str, int] = {}
+        ages: list[float] = []
+        shed: list[str] = []
+        now = time.time()
         for k, c in self.consumers.items():
             try:
                 out[k] = await c.backlog()
-                ages.append(await c.oldest_age_s())
+                if not await self.workload_allowed(STREAM_WORKLOAD.get(k, k)):
+                    self._allowed_since.pop(k, None)
+                    shed.append(k)
+                    continue
+                since = self._allowed_since.setdefault(k, now)
+                ages.append(min(await c.oldest_age_s(), now - since))
             except Exception:
                 out[k] = -1
-        self.health.oldest_age_s = round(max(ages), 1) if ages and len(ages) == len(out) else None
+        self.health.shed = shed
+        measured = len(out) - len(shed)
+        self.health.oldest_age_s = round(max(ages), 1) if len(ages) == measured and ages else (
+            0.0 if measured == 0 and -1 not in out.values() else None)
         return out
+
+    def active_backlog(self) -> dict[str, int]:
+        """The streams of `health.backlog` this worker may drain now (what the throttle and health gates judge)."""
+        return {k: v for k, v in self.health.backlog.items() if k not in self.health.shed}
 
     async def throttle_reason(self) -> str | None:
         self.health.backlog = await self.backlog()
         self.health.db_ping_ms = await self.db_ping_ms()
-        total = sum(v for v in self.health.backlog.values() if v > 0)
+        total = sum(v for v in self.active_backlog().values() if v > 0)
         if total > int(self.s.intel_worker_throttle_backlog):
             return f"backlog {total} > {self.s.intel_worker_throttle_backlog}"
         if self.health.db_ping_ms is None:
@@ -399,7 +422,7 @@ class ResearchWorker:
             from app.intel import health
 
             # CPU share is not measured (UNKNOWN, reported as such); the quota is enforced by resources.CpuBudget
-            queue = {"depth": dict(self.health.backlog), "oldest_age_s": self.health.oldest_age_s,
+            queue = {"depth": self.active_backlog(), "oldest_age_s": self.health.oldest_age_s,
                      "quotes": self.quote_snapshot(),
                      "cpu_share": None, "publisher": self.health.publisher}
             try:
@@ -489,7 +512,8 @@ class ResearchWorker:
         return {
             "consumer": self.consumer, "pid": os.getpid(), "at": time.time(), "started_at": self.health.started_at,
             "paused": self.health.paused, "throttled": self.health.throttled, "db_ping_ms": self.health.db_ping_ms,
-            "backlog": self.health.backlog, "oldest_age_s": self.health.oldest_age_s, "rss_mb": _rss_mb(), "cpu_s": _cpu_s(),
+            "backlog": self.health.backlog, "oldest_age_s": self.health.oldest_age_s, "shed_streams": self.health.shed,
+            "rss_mb": _rss_mb(), "cpu_s": _cpu_s(),
             "streams": {k: {**c.stats, "consuming": self.wants(k),
                             "checkpoint_seq": c.cp.seq if c.cp else None} for k, c in self.consumers.items()},
             "jobs": {j.name: {"enabled": j.enabled(), "runs": j.runs, "skipped": j.skipped, "failures": j.failures,
