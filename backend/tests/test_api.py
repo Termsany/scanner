@@ -66,6 +66,14 @@ async def _ingest(m: MarketMetrics, sec: SecurityReport, sm: SmartMoneyInfo | No
 
 @pytest.fixture(scope="module")
 def client():
+    """The module's one app lifespan. Tests here use it rather than opening `TestClient(app)` again.
+
+    `app.db.engine` is one process-wide engine. A second lifespan would run on a second event loop while this
+    one's SignalHub keeps polling the DB on its own loop, and every lifespan ends with `engine.dispose()`. The
+    next first connect after a dispose takes SQLAlchemy's once-only mutex, an asyncio.Lock: when the two loops
+    reach it together, the loser waits on a future the other loop resolves, so its startup hangs for good
+    (test_live_manual_sell_endpoint, main CI run 47646065301). Run DB coroutines with `client.portal.call`, not
+    `asyncio.run`, for the same reason."""
     with TestClient(app) as c:
         c.portal.call(_ingest, _metrics(Chain.solana, SOL, "ALPHA"), _safe(Chain.solana, SOL),
                       SmartMoneyInfo(tracked_wallet_hits=["Fund A"]))                       # 100 -> signal
@@ -414,30 +422,30 @@ def test_wallet_trades_grouped_into_one_alert(client):
         client.portal.call(bot.close)
 
 
-def test_live_dashboard_requires_password(monkeypatch):
+def test_live_dashboard_requires_password(client, monkeypatch):
     from app.api import live as live_api
 
     s = get_settings()
     live_api._fails.clear()
-    with TestClient(app) as c:
-        monkeypatch.setattr(s, "live_dashboard_password", None)
-        assert c.get("/api/live").status_code == 404           # page disabled until a password is set
-        monkeypatch.setattr(s, "live_dashboard_password", "s3cret-pass")
-        assert c.get("/api/live").status_code == 401
-        assert c.get("/api/live", headers={"X-Live-Password": "nope"}).status_code == 401
-        r = c.get("/api/live", headers={"X-Live-Password": "s3cret-pass"})
-        assert r.status_code == 200 and r.json()["paused"] is False and r.json()["accounts"][0]["open"] == []
-        r = c.post("/api/live/pause", json={"paused": True}, headers={"X-Live-Password": "s3cret-pass"})
-        assert r.status_code == 200
-        assert c.get("/api/live", headers={"X-Live-Password": "s3cret-pass"}).json()["paused"] is True
-        assert c.post("/api/live/pause", json={"paused": False}).status_code == 401
-        for _ in range(10):
-            c.get("/api/live", headers={"X-Live-Password": "wrong"})
-        assert c.get("/api/live", headers={"X-Live-Password": "s3cret-pass"}).status_code == 429   # locked out
+    c = client
+    monkeypatch.setattr(s, "live_dashboard_password", None)
+    assert c.get("/api/live").status_code == 404           # page disabled until a password is set
+    monkeypatch.setattr(s, "live_dashboard_password", "s3cret-pass")
+    assert c.get("/api/live").status_code == 401
+    assert c.get("/api/live", headers={"X-Live-Password": "nope"}).status_code == 401
+    r = c.get("/api/live", headers={"X-Live-Password": "s3cret-pass"})
+    assert r.status_code == 200 and r.json()["paused"] is False and r.json()["accounts"][0]["open"] == []
+    r = c.post("/api/live/pause", json={"paused": True}, headers={"X-Live-Password": "s3cret-pass"})
+    assert r.status_code == 200
+    assert c.get("/api/live", headers={"X-Live-Password": "s3cret-pass"}).json()["paused"] is True
+    assert c.post("/api/live/pause", json={"paused": False}).status_code == 401
+    for _ in range(10):
+        c.get("/api/live", headers={"X-Live-Password": "wrong"})
+    assert c.get("/api/live", headers={"X-Live-Password": "s3cret-pass"}).status_code == 429   # locked out
     live_api._fails.clear()
 
 
-def test_live_manual_sell_endpoint(monkeypatch):
+def test_live_manual_sell_endpoint(client, monkeypatch):
     from app.api import live as live_api
     from app.models import LivePosition
 
@@ -454,19 +462,19 @@ def test_live_manual_sell_endpoint(monkeypatch):
             await ses.commit()
             return p.id
 
-    with TestClient(app) as c:
-        pid = c.portal.call(mk)
-        h = {"X-Live-Password": "pw-123"}
-        assert c.post(f"/api/live/positions/{pid}/sell", json={"share": 1.0}).status_code == 401
-        r = c.post(f"/api/live/positions/{pid}/sell", json={"share": 1.0}, headers=h)
-        assert r.status_code == 200 and r.json()["queued"]
-        assert c.post(f"/api/live/positions/{pid}/sell", json={"share": 0.5}, headers=h).status_code == 409
-        opened = c.get("/api/live", headers=h).json()["accounts"][0]["open"]
-        assert any(p["id"] == pid and p["manual_sell_frac"] == 1.0 for p in opened)
+    c = client
+    pid = c.portal.call(mk)
+    h = {"X-Live-Password": "pw-123"}
+    assert c.post(f"/api/live/positions/{pid}/sell", json={"share": 1.0}).status_code == 401
+    r = c.post(f"/api/live/positions/{pid}/sell", json={"share": 1.0}, headers=h)
+    assert r.status_code == 200 and r.json()["queued"]
+    assert c.post(f"/api/live/positions/{pid}/sell", json={"share": 0.5}, headers=h).status_code == 409
+    opened = c.get("/api/live", headers=h).json()["accounts"][0]["open"]
+    assert any(p["id"] == pid and p["manual_sell_frac"] == 1.0 for p in opened)
     live_api._fails.clear()
 
 
-def test_live_values_open_positions_at_live_prices(monkeypatch):
+def test_live_values_open_positions_at_live_prices(client, monkeypatch):
     from app.api import live as live_api
     from app.live import SOL_MINT
     from app.models import LivePosition, TrackerCursor
@@ -497,9 +505,9 @@ def test_live_values_open_positions_at_live_prices(monkeypatch):
                 ses.add(TrackerCursor(key="live:pubkey", value="PK1"))
             await ses.commit()
 
-    with TestClient(app) as c:
-        c.portal.call(mk)
-        d = c.get("/api/live", headers={"X-Live-Password": "pw-9"}).json()
+    c = client
+    c.portal.call(mk)
+    d = c.get("/api/live", headers={"X-Live-Password": "pw-9"}).json()
     main = d["accounts"][0]
     p = next(x for x in main["open"] if x["token_address"] == "VAL1")
     assert abs(p["value_usd"] - 40.0) < 1e-6 and abs(p["unrealized_usd"] - 30.0) < 1e-6
@@ -510,7 +518,7 @@ def test_live_values_open_positions_at_live_prices(monkeypatch):
     live_api._cache.clear()
 
 
-def test_accounts_page_create_edit_and_guards(monkeypatch):
+def test_accounts_page_create_edit_and_guards(client, monkeypatch):
     from cryptography.fernet import Fernet
 
     from app.api import live as live_api
@@ -522,39 +530,39 @@ def test_accounts_page_create_edit_and_guards(monkeypatch):
     leader = "BCyNgSB1njYWrjHubBc56UXqDqzc4ixk8UHPhGbTQ5aQ"
     new = {"name": "Alpha", "size_usd": 25, "max_open_usd": 200, "max_daily_loss_usd": 80,
            "take_capital_at_pct": 100, "leaders": [{"wallet": leader, "unconditional": True}]}
-    with TestClient(app) as c:
-        assert c.get("/api/live/accounts").status_code == 401
-        r = c.get("/api/live/accounts", headers=h)
-        assert r.status_code == 200 and r.json()["can_store_keys"] is False
-        assert any(a["name"] == "main" for a in r.json()["accounts"])
-        monkeypatch.setattr(s, "live_key_encryption_key", None)
-        assert c.post("/api/live/accounts", json=new, headers=h).status_code == 400       # nowhere to keep keys
-        monkeypatch.setattr(s, "live_key_encryption_key", Fernet.generate_key().decode())
-        r = c.post("/api/live/accounts", json=new, headers=h)
-        assert r.status_code == 200, r.text
-        body = r.json()
-        assert body["account"]["name"] == "alpha" and body["secret"] and body["account"]["pubkey"]
-        assert "key_enc" not in body["account"]
-        listed = [a for a in c.get("/api/live/accounts", headers=h).json()["accounts"] if a["name"] == "alpha"][0]
-        assert body["secret"] not in str(listed)
-        assert c.post("/api/live/accounts", json=new, headers=h).status_code == 400       # duplicate name
-        bad = {**new, "name": "beta", "max_open_usd": 10}
-        assert c.post("/api/live/accounts", json=bad, headers=h).status_code == 400       # budget < one entry
-        bad = {**new, "name": "beta", "leaders": [{"wallet": "nope"}]}
-        assert c.post("/api/live/accounts", json=bad, headers=h).status_code == 400
-        r = c.patch("/api/live/accounts/alpha", headers=h, json={
-            "paused": True, "size_usd": 30, "take_capital_off": True,
-            "leaders": [{"wallet": leader, "size_usd": 40}]})
-        assert r.status_code == 200, r.text
-        a = r.json()["account"]
-        assert a["paused"] and a["size_usd"] == 30 and a["take_capital_at_pct"] is None
-        assert a["leaders"][0]["size_usd"] == 40 and a["leaders"][0]["unconditional"] is False
-        assert c.patch("/api/live/accounts/alpha", headers=h, json={"enabled": False}).json()["account"]["enabled"] is False
-        assert c.patch("/api/live/accounts/nope", headers=h, json={}).status_code == 404
+    c = client
+    assert c.get("/api/live/accounts").status_code == 401
+    r = c.get("/api/live/accounts", headers=h)
+    assert r.status_code == 200 and r.json()["can_store_keys"] is False
+    assert any(a["name"] == "main" for a in r.json()["accounts"])
+    monkeypatch.setattr(s, "live_key_encryption_key", None)
+    assert c.post("/api/live/accounts", json=new, headers=h).status_code == 400       # nowhere to keep keys
+    monkeypatch.setattr(s, "live_key_encryption_key", Fernet.generate_key().decode())
+    r = c.post("/api/live/accounts", json=new, headers=h)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["account"]["name"] == "alpha" and body["secret"] and body["account"]["pubkey"]
+    assert "key_enc" not in body["account"]
+    listed = [a for a in c.get("/api/live/accounts", headers=h).json()["accounts"] if a["name"] == "alpha"][0]
+    assert body["secret"] not in str(listed)
+    assert c.post("/api/live/accounts", json=new, headers=h).status_code == 400       # duplicate name
+    bad = {**new, "name": "beta", "max_open_usd": 10}
+    assert c.post("/api/live/accounts", json=bad, headers=h).status_code == 400       # budget < one entry
+    bad = {**new, "name": "beta", "leaders": [{"wallet": "nope"}]}
+    assert c.post("/api/live/accounts", json=bad, headers=h).status_code == 400
+    r = c.patch("/api/live/accounts/alpha", headers=h, json={
+        "paused": True, "size_usd": 30, "take_capital_off": True,
+        "leaders": [{"wallet": leader, "size_usd": 40}]})
+    assert r.status_code == 200, r.text
+    a = r.json()["account"]
+    assert a["paused"] and a["size_usd"] == 30 and a["take_capital_at_pct"] is None
+    assert a["leaders"][0]["size_usd"] == 40 and a["leaders"][0]["unconditional"] is False
+    assert c.patch("/api/live/accounts/alpha", headers=h, json={"enabled": False}).json()["account"]["enabled"] is False
+    assert c.patch("/api/live/accounts/nope", headers=h, json={}).status_code == 404
     live_api._fails.clear()
 
 
-def test_leader_toggle_endpoint_and_close_positions(monkeypatch):
+def test_leader_toggle_endpoint_and_close_positions(client, monkeypatch):
     from cryptography.fernet import Fernet
 
     from app.api import live as live_api
@@ -566,44 +574,44 @@ def test_leader_toggle_endpoint_and_close_positions(monkeypatch):
     monkeypatch.setattr(s, "live_key_encryption_key", Fernet.generate_key().decode())
     h = {"X-Live-Password": "s3cret-pass"}
     leader = "BCyNgSB1njYWrjHubBc56UXqDqzc4ixk8UHPhGbTQ5aQ"
-    with TestClient(app) as c:
-        r = c.post("/api/live/accounts", headers=h, json={"name": "togl", "size_usd": 10, "max_open_usd": 100,
-                                                          "max_daily_loss_usd": 50, "leaders": [{"wallet": leader}]})
-        assert r.status_code == 200, r.text
-        assert r.json()["account"]["leaders"][0]["enabled"] is True
+    c = client
+    r = c.post("/api/live/accounts", headers=h, json={"name": "togl", "size_usd": 10, "max_open_usd": 100,
+                                                      "max_daily_loss_usd": 50, "leaders": [{"wallet": leader}]})
+    assert r.status_code == 200, r.text
+    assert r.json()["account"]["leaders"][0]["enabled"] is True
 
-        async def add():
-            async with SessionLocal() as ses:
-                for mint in ("TG1", "TG2"):
-                    ses.add(LivePosition(mode=s.live_mode, account="togl", token_address=mint, symbol=mint,
-                                         leader_wallet=leader, leader_trade_id=1, status="open", cost_usd=10))
-                await ses.commit()
-        c.portal.call(add)
-        acct = [a for a in c.get("/api/live/accounts", headers=h).json()["accounts"] if a["name"] == "togl"][0]
-        assert acct["open_by_leader"] == {leader: 2}
+    async def add():
+        async with SessionLocal() as ses:
+            for mint in ("TG1", "TG2"):
+                ses.add(LivePosition(mode=s.live_mode, account="togl", token_address=mint, symbol=mint,
+                                     leader_wallet=leader, leader_trade_id=1, status="open", cost_usd=10))
+            await ses.commit()
+    c.portal.call(add)
+    acct = [a for a in c.get("/api/live/accounts", headers=h).json()["accounts"] if a["name"] == "togl"][0]
+    assert acct["open_by_leader"] == {leader: 2}
 
-        assert c.post("/api/live/accounts/togl/leaders/toggle", json={"wallet": leader, "enabled": False}).status_code == 401
-        assert c.post("/api/live/accounts/togl/leaders/toggle", headers=h,
-                      json={"wallet": "Nope1111111111111111111111111111111111111", "enabled": False}).status_code == 404
-        r = c.post("/api/live/accounts/togl/leaders/toggle", headers=h, json={"wallet": leader, "enabled": False})
-        assert r.status_code == 200 and r.json()["closing"] == 0
-        assert r.json()["account"]["leaders"][0]["enabled"] is False
-        r = c.post("/api/live/accounts/togl/leaders/toggle", headers=h,
-                   json={"wallet": leader, "enabled": False, "close_positions": True})
-        assert r.json()["closing"] == 2
+    assert c.post("/api/live/accounts/togl/leaders/toggle", json={"wallet": leader, "enabled": False}).status_code == 401
+    assert c.post("/api/live/accounts/togl/leaders/toggle", headers=h,
+                  json={"wallet": "Nope1111111111111111111111111111111111111", "enabled": False}).status_code == 404
+    r = c.post("/api/live/accounts/togl/leaders/toggle", headers=h, json={"wallet": leader, "enabled": False})
+    assert r.status_code == 200 and r.json()["closing"] == 0
+    assert r.json()["account"]["leaders"][0]["enabled"] is False
+    r = c.post("/api/live/accounts/togl/leaders/toggle", headers=h,
+               json={"wallet": leader, "enabled": False, "close_positions": True})
+    assert r.json()["closing"] == 2
 
-        async def fracs():
-            from sqlalchemy import select
-            async with SessionLocal() as ses:
-                return [p.manual_sell_frac for p in (await ses.execute(
-                    select(LivePosition).where(LivePosition.account == "togl"))).scalars().all()]
-        assert c.portal.call(fracs) == [1.0, 1.0]
-        r = c.post("/api/live/accounts/togl/leaders/toggle", headers=h, json={"wallet": leader, "enabled": True})
-        assert r.json()["account"]["leaders"][0]["enabled"] is True
+    async def fracs():
+        from sqlalchemy import select
+        async with SessionLocal() as ses:
+            return [p.manual_sell_frac for p in (await ses.execute(
+                select(LivePosition).where(LivePosition.account == "togl"))).scalars().all()]
+    assert c.portal.call(fracs) == [1.0, 1.0]
+    r = c.post("/api/live/accounts/togl/leaders/toggle", headers=h, json={"wallet": leader, "enabled": True})
+    assert r.json()["account"]["leaders"][0]["enabled"] is True
     live_api._fails.clear()
 
 
-def test_leader_max_chase_is_saved_and_checked(monkeypatch):
+def test_leader_max_chase_is_saved_and_checked(client, monkeypatch):
     from cryptography.fernet import Fernet
 
     from app.api import live as live_api
@@ -616,23 +624,23 @@ def test_leader_max_chase_is_saved_and_checked(monkeypatch):
     leader = "BCyNgSB1njYWrjHubBc56UXqDqzc4ixk8UHPhGbTQ5aQ"
     body = {"name": "chs", "size_usd": 10, "max_open_usd": 100, "max_daily_loss_usd": 50,
             "leaders": [{"wallet": leader, "max_chase_pct": -5}]}
-    with TestClient(app) as c:
-        assert c.post("/api/live/accounts", headers=h, json=body).status_code == 400
-        body["leaders"][0]["max_chase_pct"] = 30
-        r = c.post("/api/live/accounts", headers=h, json=body)
-        assert r.status_code == 200 and r.json()["account"]["leaders"][0]["max_chase_pct"] == 30
-        r = c.patch("/api/live/accounts/chs", headers=h, json={"leaders": [{"wallet": leader}]})
-        assert r.json()["account"]["leaders"][0]["max_chase_pct"] is None        # empty = account default
-        # saving the account keeps a wallet that was switched off, off
-        c.post("/api/live/accounts/chs/leaders/toggle", headers=h, json={"wallet": leader, "enabled": False})
-        saved = c.get("/api/live/accounts", headers=h).json()["accounts"]
-        leaders = [a for a in saved if a["name"] == "chs"][0]["leaders"]
-        r = c.patch("/api/live/accounts/chs", headers=h, json={"size_usd": 12, "leaders": leaders})
-        assert r.json()["account"]["leaders"][0]["enabled"] is False
+    c = client
+    assert c.post("/api/live/accounts", headers=h, json=body).status_code == 400
+    body["leaders"][0]["max_chase_pct"] = 30
+    r = c.post("/api/live/accounts", headers=h, json=body)
+    assert r.status_code == 200 and r.json()["account"]["leaders"][0]["max_chase_pct"] == 30
+    r = c.patch("/api/live/accounts/chs", headers=h, json={"leaders": [{"wallet": leader}]})
+    assert r.json()["account"]["leaders"][0]["max_chase_pct"] is None        # empty = account default
+    # saving the account keeps a wallet that was switched off, off
+    c.post("/api/live/accounts/chs/leaders/toggle", headers=h, json={"wallet": leader, "enabled": False})
+    saved = c.get("/api/live/accounts", headers=h).json()["accounts"]
+    leaders = [a for a in saved if a["name"] == "chs"][0]["leaders"]
+    r = c.patch("/api/live/accounts/chs", headers=h, json={"size_usd": 12, "leaders": leaders})
+    assert r.json()["account"]["leaders"][0]["enabled"] is False
     live_api._fails.clear()
 
 
-def test_price_orders_place_list_and_cancel(monkeypatch):
+def test_price_orders_place_list_and_cancel(client, monkeypatch):
     from app.api import live as live_api
 
     s = get_settings()
@@ -654,26 +662,24 @@ def test_price_orders_place_list_and_cancel(monkeypatch):
     h = {"X-Live-Password": "pw-ord"}
     body = {"account": "main", "mint": mint, "condition": "below", "trigger_price": 1.0, "amount_usd": 20,
             "target_price": 2.0, "target_share": 0.5, "stop_price": 0.8, "expires_hours": 24}
-    with TestClient(app) as c:
-        assert c.post("/api/live/orders", json=body).status_code == 401
-        r = c.post("/api/live/orders", json=body, headers=h)
-        assert r.status_code == 200, r.text
-        o = r.json()["order"]
-        assert (o["symbol"], o["status"], o["max_over_pct"], o["then_target_share"]) == ("HUN", "open", 5.0, 0.5)
-        bad = c.post("/api/live/orders", json={**body, "trigger_price": 1.5}, headers=h)       # price already below
-        assert bad.status_code == 400 and "already" in bad.json()["detail"]
-        assert c.post("/api/live/orders", json={**body, "account": "nope"}, headers=h).status_code == 404
-        assert [x["id"] for x in c.get("/api/live/orders", headers=h).json()["orders"]] == [o["id"]]
-        assert c.post(f"/api/live/orders/{o['id']}/cancel", headers=h).status_code == 200
-        assert c.post(f"/api/live/orders/{o['id']}/cancel", headers=h).status_code == 409
-        assert c.get("/api/live/orders", headers=h).json()["orders"] == []
-        assert c.get("/api/live/orders?all=true", headers=h).json()["orders"][0]["status"] == "cancelled"
+    c = client
+    assert c.post("/api/live/orders", json=body).status_code == 401
+    r = c.post("/api/live/orders", json=body, headers=h)
+    assert r.status_code == 200, r.text
+    o = r.json()["order"]
+    assert (o["symbol"], o["status"], o["max_over_pct"], o["then_target_share"]) == ("HUN", "open", 5.0, 0.5)
+    bad = c.post("/api/live/orders", json={**body, "trigger_price": 1.5}, headers=h)       # price already below
+    assert bad.status_code == 400 and "already" in bad.json()["detail"]
+    assert c.post("/api/live/orders", json={**body, "account": "nope"}, headers=h).status_code == 404
+    assert [x["id"] for x in c.get("/api/live/orders", headers=h).json()["orders"]] == [o["id"]]
+    assert c.post(f"/api/live/orders/{o['id']}/cancel", headers=h).status_code == 200
+    assert c.post(f"/api/live/orders/{o['id']}/cancel", headers=h).status_code == 409
+    assert c.get("/api/live/orders", headers=h).json()["orders"] == []
+    assert c.get("/api/live/orders?all=true", headers=h).json()["orders"][0]["status"] == "cancelled"
     live_api._fails.clear()
 
 
-def test_price_orders_are_refused_while_buys_are_paused(monkeypatch):
-    import asyncio as _a
-
+def test_price_orders_are_refused_while_buys_are_paused(client, monkeypatch):
     from app.api import live as live_api
     from app.db import SessionLocal
     from app.live import set_paused
@@ -695,24 +701,24 @@ def test_price_orders_are_refused_while_buys_are_paused(monkeypatch):
     monkeypatch.setattr(live_api, "token_meta", meta)
     h = {"X-Live-Password": "pw-ord2"}
     body = {"account": "main", "mint": mint, "condition": "below", "trigger_price": 1.0, "amount_usd": 20}
-    with TestClient(app) as c:
-        _a.run(pause(False))                       # start from a known state: other tests share the flag
+    c = client
+    c.portal.call(pause, False)                 # start from a known state: other tests share the flag
+    r = c.post("/api/live/orders", json=body, headers=h)
+    assert r.status_code == 200, r.text
+    oid = r.json()["order"]["id"]
+    c.portal.call(pause, True)
+    try:
         r = c.post("/api/live/orders", json=body, headers=h)
-        assert r.status_code == 200, r.text
-        oid = r.json()["order"]["id"]
-        _a.run(pause(True))
-        try:
-            r = c.post("/api/live/orders", json=body, headers=h)
-            assert r.status_code == 409 and "paused" in r.json()["detail"]
-            # cancelling still works while paused
-            assert c.post(f"/api/live/orders/{oid}/cancel", headers=h).status_code == 200
-        finally:
-            _a.run(pause(False))
-        assert c.post("/api/live/orders", json=body, headers=h).status_code == 200
+        assert r.status_code == 409 and "paused" in r.json()["detail"]
+        # cancelling still works while paused
+        assert c.post(f"/api/live/orders/{oid}/cancel", headers=h).status_code == 200
+    finally:
+        c.portal.call(pause, False)
+    assert c.post("/api/live/orders", json=body, headers=h).status_code == 200
     live_api._fails.clear()
 
 
-def test_scorecard_lists_copied_wallets_and_scores_an_address(monkeypatch):
+def test_scorecard_lists_copied_wallets_and_scores_an_address(client, monkeypatch):
     from cryptography.fernet import Fernet
 
     from app import wallet_scout
@@ -736,81 +742,81 @@ def test_scorecard_lists_copied_wallets_and_scores_an_address(monkeypatch):
         return row
 
     monkeypatch.setattr(wallet_scout, "score_wallet", fake_score)
-    with TestClient(app) as c:
-        r = c.post("/api/live/accounts", headers=h, json={"name": "scorec", "size_usd": 10, "max_open_usd": 100,
-                                                          "max_daily_loss_usd": 50,
-                                                          "leaders": [{"wallet": leader, "label": "speedy"}]})
-        assert r.status_code == 200, r.text
-        assert c.get("/api/live/scorecard").status_code == 401
-        rows = {w["address"]: w for w in c.get("/api/live/scorecard", headers=h).json()["wallets"]}
-        assert rows[leader]["label"] == "speedy" and rows[leader]["accounts"][0]["account"] == "scorec"
-        assert c.post("/api/live/scorecard", headers=h, json={"wallet": "not-an-address"}).status_code == 400
-        r = c.post("/api/live/scorecard", headers=h, json={"wallet": other})
-        assert r.status_code == 200 and r.json()["passed"] is True and r.json()["checks"][0]["key"] == "t_stat"
-        rows = {w["address"]: w for w in c.get("/api/live/scorecard", headers=h).json()["wallets"]}
-        assert rows[other]["score"]["metrics"]["t_stat"] == 2.1 and rows[other]["accounts"] == []
+    c = client
+    r = c.post("/api/live/accounts", headers=h, json={"name": "scorec", "size_usd": 10, "max_open_usd": 100,
+                                                      "max_daily_loss_usd": 50,
+                                                      "leaders": [{"wallet": leader, "label": "speedy"}]})
+    assert r.status_code == 200, r.text
+    assert c.get("/api/live/scorecard").status_code == 401
+    rows = {w["address"]: w for w in c.get("/api/live/scorecard", headers=h).json()["wallets"]}
+    assert rows[leader]["label"] == "speedy" and rows[leader]["accounts"][0]["account"] == "scorec"
+    assert c.post("/api/live/scorecard", headers=h, json={"wallet": "not-an-address"}).status_code == 400
+    r = c.post("/api/live/scorecard", headers=h, json={"wallet": other})
+    assert r.status_code == 200 and r.json()["passed"] is True and r.json()["checks"][0]["key"] == "t_stat"
+    rows = {w["address"]: w for w in c.get("/api/live/scorecard", headers=h).json()["wallets"]}
+    assert rows[other]["score"]["metrics"]["t_stat"] == 2.1 and rows[other]["accounts"] == []
 
 
-def test_curve_bots_switch_and_entry_per_trade(monkeypatch):
+def test_curve_bots_switch_and_entry_per_trade(client, monkeypatch):
     from app.api import live as live_api
 
     s = get_settings()
     live_api._fails.clear()
     monkeypatch.setattr(s, "live_dashboard_password", "s3cret-pass")
     h = {"X-Live-Password": "s3cret-pass"}
-    with TestClient(app) as c:
-        assert c.get("/api/live/curve-bots").status_code == 401
-        d = c.get("/api/live/curve-bots", headers=h).json()
-        names = {r["name"] for r in d["rules"]}
-        assert "curve_fast34" in names and "curve_70" not in names
-        main = next(a for a in d["accounts"] if a["name"] == "main")
-        assert main["bots"]["curve_fast34"]["enabled"] is False
-        r = c.put("/api/live/curve-bots/main/curve_fast34", headers=h, json={"enabled": True, "size_usd": 15})
-        assert r.status_code == 200, r.text
-        r = c.put("/api/live/curve-bots/main/curve_fast19", headers=h, json={"enabled": True})
-        assert r.status_code == 200
-        main = next(a for a in c.get("/api/live/curve-bots", headers=h).json()["accounts"] if a["name"] == "main")
-        assert main["bots"]["curve_fast34"]["enabled"] and main["bots"]["curve_fast34"]["size_usd"] == 15
-        assert main["bots"]["curve_fast19"]["enabled"] and main["bots"]["curve_fast19"]["size_usd"] is None
-        assert c.put("/api/live/curve-bots/main/curve_70", headers=h, json={"enabled": True}).status_code == 400
-        assert c.put("/api/live/curve-bots/main/curve_fast34", headers=h,
-                     json={"enabled": True, "size_usd": 0}).status_code == 400
-        assert c.put("/api/live/curve-bots/nope/curve_fast34", headers=h, json={"enabled": True}).status_code == 404
-        r = c.put("/api/live/curve-bots/main/curve_fast34", headers=h,
-                  json={"enabled": True, "size_usd": 15, "exit_at": 80, "tp_pct": 100})
-        assert r.status_code == 200 and "exit at 80% of the curve" in r.json()["message"]
-        main = next(a for a in c.get("/api/live/curve-bots", headers=h).json()["accounts"] if a["name"] == "main")
-        assert main["bots"]["curve_fast34"]["exit_at"] == 80 and main["bots"]["curve_fast34"]["tp_pct"] == 100
-        assert c.put("/api/live/curve-bots/main/curve_fast34", headers=h,
-                     json={"enabled": True, "exit_at": 20}).status_code == 400          # under the entry level
-        assert c.put("/api/live/curve-bots/main/curve_fast34", headers=h,
-                     json={"enabled": True, "tp_pct": 0}).status_code == 400
-        c.put("/api/live/curve-bots/main/curve_fast19", headers=h, json={"enabled": False})
-        acct = next(a for a in c.get("/api/live/accounts", headers=h).json()["accounts"] if a["name"] == "main")
-        assert acct["curve_bots"]["curve_fast19"]["enabled"] is False
-        # an old page saving "none" doesn't touch the bots
-        c.patch("/api/live/accounts/main", headers=h, json={"curve_strategy": "none"})
-        acct = next(a for a in c.get("/api/live/accounts", headers=h).json()["accounts"] if a["name"] == "main")
-        assert acct["curve_bots"]["curve_fast34"]["enabled"] is True
+    c = client
+    assert c.get("/api/live/curve-bots").status_code == 401
+    d = c.get("/api/live/curve-bots", headers=h).json()
+    names = {r["name"] for r in d["rules"]}
+    assert "curve_fast34" in names and "curve_70" not in names
+    main = next(a for a in d["accounts"] if a["name"] == "main")
+    assert main["bots"]["curve_fast34"]["enabled"] is False
+    r = c.put("/api/live/curve-bots/main/curve_fast34", headers=h, json={"enabled": True, "size_usd": 15})
+    assert r.status_code == 200, r.text
+    r = c.put("/api/live/curve-bots/main/curve_fast19", headers=h, json={"enabled": True})
+    assert r.status_code == 200
+    main = next(a for a in c.get("/api/live/curve-bots", headers=h).json()["accounts"] if a["name"] == "main")
+    assert main["bots"]["curve_fast34"]["enabled"] and main["bots"]["curve_fast34"]["size_usd"] == 15
+    assert main["bots"]["curve_fast19"]["enabled"] and main["bots"]["curve_fast19"]["size_usd"] is None
+    assert c.put("/api/live/curve-bots/main/curve_70", headers=h, json={"enabled": True}).status_code == 400
+    assert c.put("/api/live/curve-bots/main/curve_fast34", headers=h,
+                 json={"enabled": True, "size_usd": 0}).status_code == 400
+    assert c.put("/api/live/curve-bots/nope/curve_fast34", headers=h, json={"enabled": True}).status_code == 404
+    r = c.put("/api/live/curve-bots/main/curve_fast34", headers=h,
+              json={"enabled": True, "size_usd": 15, "exit_at": 80, "tp_pct": 100})
+    assert r.status_code == 200 and "exit at 80% of the curve" in r.json()["message"]
+    main = next(a for a in c.get("/api/live/curve-bots", headers=h).json()["accounts"] if a["name"] == "main")
+    assert main["bots"]["curve_fast34"]["exit_at"] == 80 and main["bots"]["curve_fast34"]["tp_pct"] == 100
+    assert c.put("/api/live/curve-bots/main/curve_fast34", headers=h,
+                 json={"enabled": True, "exit_at": 20}).status_code == 400          # under the entry level
+    assert c.put("/api/live/curve-bots/main/curve_fast34", headers=h,
+                 json={"enabled": True, "tp_pct": 0}).status_code == 400
+    c.put("/api/live/curve-bots/main/curve_fast19", headers=h, json={"enabled": False})
+    acct = next(a for a in c.get("/api/live/accounts", headers=h).json()["accounts"] if a["name"] == "main")
+    assert acct["curve_bots"]["curve_fast19"]["enabled"] is False
+    # an old page saving "none" doesn't touch the bots
+    c.patch("/api/live/accounts/main", headers=h, json={"curve_strategy": "none"})
+    acct = next(a for a in c.get("/api/live/accounts", headers=h).json()["accounts"] if a["name"] == "main")
+    assert acct["curve_bots"]["curve_fast34"]["enabled"] is True
     live_api._fails.clear()
 
 
-def test_paper_switch_pause_and_hide(monkeypatch):
+def test_paper_switch_pause_and_hide(client, monkeypatch):
     from app.api import live as live_api
 
     s = get_settings()
     live_api._fails.clear()
     monkeypatch.setattr(s, "live_dashboard_password", "s3cret-pass")
     h = {"X-Live-Password": "s3cret-pass"}
-    with TestClient(app) as c:
-        assert c.post("/api/live/paper/curve_70/switch", json={"paused": True}).status_code == 401
-        assert c.post("/api/live/paper/nope/switch", headers=h, json={"paused": True}).status_code == 404
-        assert c.post("/api/live/paper/curve_70/switch", headers=h, json={"paused": True, "hidden": True}).status_code == 200
-        st = next(x for x in c.get("/api/paper").json()["strategies"] if x["name"] == "curve_70")
-        assert st["paused"] is True and st["hidden"] is True
-        c.post("/api/live/paper/curve_70/switch", headers=h, json={"hidden": False})
-        st = next(x for x in c.get("/api/paper").json()["strategies"] if x["name"] == "curve_70")
-        assert st["paused"] is True and st["hidden"] is False
+    c = client
+    assert c.post("/api/live/paper/curve_70/switch", json={"paused": True}).status_code == 401
+    assert c.post("/api/live/paper/nope/switch", headers=h, json={"paused": True}).status_code == 404
+    assert c.post("/api/live/paper/curve_70/switch", headers=h, json={"paused": True, "hidden": True}).status_code == 200
+    st = next(x for x in c.get("/api/paper").json()["strategies"] if x["name"] == "curve_70")
+    assert st["paused"] is True and st["hidden"] is True
+    c.post("/api/live/paper/curve_70/switch", headers=h, json={"hidden": False})
+    st = next(x for x in c.get("/api/paper").json()["strategies"] if x["name"] == "curve_70")
+    assert st["paused"] is True and st["hidden"] is False
     live_api._fails.clear()
 
 
