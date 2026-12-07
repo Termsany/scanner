@@ -268,11 +268,14 @@ async def _population(session: AsyncSession, limit: int = 20_000) -> list[dict[s
         for o in (await session.execute(select(O).where(O.signal_event_id.in_(ids[i:i + 500])))).scalars():
             outs.setdefault(o.signal_event_id, {})[o.horizon] = {
                 "status": o.status, "net_return_pct": o.net_return_pct, "first_hit": o.first_hit,
-                "mfe_pct": o.mfe_pct, "mae_pct": o.mae_pct}
+                "mfe_pct": o.mfe_pct, "mae_pct": o.mae_pct,
+                "computed_at": utc(o.computed_at) if o.computed_at else None}
     rows = []
     for e in evs:
         comps = e.components or {}
-        rows.append({"chain": e.chain, "token": e.token_address, "time": utc(e.as_of), "weight": e.sample_weight or 1.0,
+        rows.append({"chain": e.chain, "token": e.token_address, "time": utc(e.as_of),
+                     "available_at": utc(e.available_at) if e.available_at else None,
+                     "weight": e.sample_weight or 1.0,
                      "decision": e.decision, "ablations": e.ablations, "v1_score": e.v1_score,
                      "v1_hard_fail": (e.features or {}).get("v1_hard_fail"),
                      "security_known": ((comps.get("risk") or {}).get("security_known")),
@@ -328,3 +331,47 @@ async def alpha_ml_readiness(session: Session, horizon: Horizon = "24h", target:
                                      .where(EdTick.available_at.is_(None)))).scalar() or 0
     return {**LABEL, **ml_readiness(await _population(session), horizon=horizon, hit_key=f"t{target}_s{stop}",
                                     pit={"ticks_unknown_availability": int(unknown)})}
+
+
+@router.get("/ml/compare")
+async def alpha_ml_compare(session: Session, horizon: Horizon = "24h", target: Literal[10, 20, 30, 50, 100] = 50,
+                           stop: Literal[5, 10, 15, 20] = 20) -> dict[str, Any]:
+    """V1 vs Alpha V2 vs Alpha ML V3 on the development split, at matched coverage. Read-only.
+
+    V1 and V2 are scored here from their stored scores. V3 is never scored in the API: it is the latest offline
+    registry record (INTEL_ML_REGISTRY_DIR), trained by `python -m app.intel.ml train` only once readiness allows."""
+    import os
+    from pathlib import Path as _P
+
+    from app.intel.early.models import EdTick
+    from app.intel.ml.dataset import build
+    from app.intel.ml.metrics import auc, precision_at_k
+    from app.intel.ml.models import PriorBaseline, V1Baseline
+    from app.intel.ml.registry import Registry
+    from app.intel.ml.splits import development
+    from app.intel.ml.train import readiness
+
+    hit_key = f"t{target}_s{stop}"
+    examples, summary = build(await _population(session), horizon=horizon, hit_key=hit_key)
+    summary["ticks_unknown_availability"] = int((await session.execute(
+        select(func.count()).select_from(EdTick).where(EdTick.available_at.is_(None)))).scalar() or 0)
+    dev = development(examples)
+    y = [e["y"] for e in dev]
+    k = max(5, len(dev) // 10)
+    arms: dict[str, Any] = {}
+    for name, model in (("v1", V1Baseline()), ("v2", PriorBaseline())):
+        sc = model.predict(dev)
+        arms[name] = {"score": model.to_dict()["score"], "auc": auc(sc, y) if dev else None,
+                      "precision_at_k": precision_at_k(sc, y, k) if dev else None}
+    v3: dict[str, Any] = {"status": "none", "note": "No model: training waits for READY_FOR_OFFLINE_EXPERIMENT."}
+    root = os.environ.get("INTEL_ML_REGISTRY_DIR")
+    if root and _P(root, "index.json").exists():
+        recs = [r for r in Registry(_P(root)).list() if r.get("label") == hit_key and r.get("horizon") == horizon]
+        if recs:
+            v3 = {**recs[-1], "note": "Walk-forward means from the offline run (development folds), not live scores."}
+    return {**LABEL, "label": hit_key, "horizon": horizon, "k": k, "development_examples": len(dev),
+            "dataset": {key: summary.get(key) for key in ("examples", "tokens", "positive_tokens", "positive_rate",
+                                                          "first", "last", "hash")},
+            "readiness": readiness(examples, summary, horizon=horizon, hit_key=hit_key),
+            "arms": arms, "v3": v3,
+            "never": "Research comparison only. No arm here, including V3, is used by any trading or paper path."}
