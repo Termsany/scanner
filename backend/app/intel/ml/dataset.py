@@ -6,8 +6,13 @@ only rows with `available_at <= as_of` (app/intel/alpha/load.py, TIMESTAMP_INTEG
 
   * an explicit allow-list of feature fields. Anything else on the row (outcomes, MFE/MAE, returns, decisions
     derived after the fact) can never reach a model, whatever the caller passes;
-  * `label_available_at = as_of + horizon`: the earliest moment the label could be known. Walk-forward folds use
-    it to purge training rows whose label is not yet known when a test window starts (splits.py);
+  * the decision time is the later of `as_of` and the evaluation's `available_at` (when it was stored and could be
+    acted on); `as_of` in an example is that decision time;
+  * `label_available_at` = the later of decision time + horizon and the outcome row's `computed_at` (when the
+    outcome engine actually wrote the label). Walk-forward folds purge training rows whose label is not yet known
+    when a test window starts (splits.py);
+  * `group`: the unit kept whole across splits. The deployer (`dep:<address>`) when the export knows it, so
+    sibling launches of one deployer never sit on both sides; otherwise the token;
   * labels only from COMPLETE outcomes. DATA_UNAVAILABLE / EXPIRED / pending rows are counted and left out,
     never imputed as negatives.
 
@@ -81,9 +86,16 @@ def build(rows: Iterable[dict[str, Any]], *, horizon: str = "24h", hit_key: str 
             skipped["no_complete_label"] += 1
             continue
         t = _utc(r["time"])
+        if r.get("available_at"):
+            t = max(t, _utc(r["available_at"]))
+        known = t + lag
+        done = ((r.get("outcomes") or {}).get(horizon) or {}).get("computed_at")
+        if done:
+            known = max(known, _utc(done))
         feats = {k: r.get(k) for k in FEATURES}
-        out.append({"key": f"{r['chain']}:{r['token']}", "as_of": t.isoformat(),
-                    "label_available_at": (t + lag).isoformat(), "y": y,
+        key = f"{r['chain']}:{r['token']}"
+        out.append({"key": key, "group": r.get("group") or key, "as_of": t.isoformat(),
+                    "label_available_at": known.isoformat(), "y": y, "horizon": horizon,
                     "weight": float(r.get("weight") or 1.0), "feature_version": r.get("feature_version"),
                     "regime": r.get("regime") or "UNKNOWN", "x": feats})
     out.sort(key=lambda e: (e["as_of"], e["key"]))
@@ -100,8 +112,9 @@ def check_leakage(examples: list[dict[str, Any]]) -> None:
         leaked = set(e["x"]) & set(FORBIDDEN)
         if leaked:
             raise LeakageError(f"post-as_of fields used as features: {sorted(leaked)}")
-        if _utc(e["label_available_at"]) <= _utc(e["as_of"]):
-            raise LeakageError("label_available_at must be after as_of")
+        lag = HORIZONS.get(e.get("horizon") or "", timedelta(0))
+        if _utc(e["label_available_at"]) <= _utc(e["as_of"]) or _utc(e["label_available_at"]) < _utc(e["as_of"]) + lag:
+            raise LeakageError("label_available_at must be at least as_of + horizon")
         for k, v in e["x"].items():
             if isinstance(v, (dict, list)):
                 raise LeakageError(f"feature {k} is a structure, not a value (outcome blobs are not features)")

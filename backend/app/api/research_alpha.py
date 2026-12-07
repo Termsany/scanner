@@ -268,11 +268,14 @@ async def _population(session: AsyncSession, limit: int = 20_000) -> list[dict[s
         for o in (await session.execute(select(O).where(O.signal_event_id.in_(ids[i:i + 500])))).scalars():
             outs.setdefault(o.signal_event_id, {})[o.horizon] = {
                 "status": o.status, "net_return_pct": o.net_return_pct, "first_hit": o.first_hit,
-                "mfe_pct": o.mfe_pct, "mae_pct": o.mae_pct}
+                "mfe_pct": o.mfe_pct, "mae_pct": o.mae_pct,
+                "computed_at": utc(o.computed_at) if o.computed_at else None}
     rows = []
     for e in evs:
         comps = e.components or {}
-        rows.append({"chain": e.chain, "token": e.token_address, "time": utc(e.as_of), "weight": e.sample_weight or 1.0,
+        rows.append({"chain": e.chain, "token": e.token_address, "time": utc(e.as_of),
+                     "available_at": utc(e.available_at) if e.available_at else None,
+                     "weight": e.sample_weight or 1.0,
                      "decision": e.decision, "ablations": e.ablations, "v1_score": e.v1_score,
                      "v1_hard_fail": (e.features or {}).get("v1_hard_fail"),
                      "security_known": ((comps.get("risk") or {}).get("security_known")),

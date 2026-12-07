@@ -217,3 +217,45 @@ def test_ml_package_is_not_imported_by_trading_code():
             mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
                     else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
             assert not any(m.startswith("app.intel.ml") for m in mods), rel
+
+
+# ---- review fixes: real availability times, deployer groups, purged final fit, weighted precision ------------
+def test_decision_time_is_storage_time_and_label_time_is_when_the_outcome_was_written():
+    rows = population(3, 1)
+    rows[0]["available_at"] = rows[0]["time"] + timedelta(minutes=7)            # stored 7 min after as_of
+    rows[1]["outcomes"]["24h"]["computed_at"] = rows[1]["time"] + timedelta(hours=30)   # outcome written late
+    ex = {e["key"]: e for e in build(rows)[0]}
+    e0, e1 = ex["solana:Tok00000"], ex["solana:Tok00001"]
+    assert datetime.fromisoformat(e0["as_of"]) == rows[0]["time"] + timedelta(minutes=7)
+    assert datetime.fromisoformat(e0["label_available_at"]) == rows[0]["time"] + timedelta(minutes=7, hours=24)
+    assert datetime.fromisoformat(e1["label_available_at"]) == rows[1]["time"] + timedelta(hours=30)
+    bad = json.loads(json.dumps(list(ex.values())))
+    bad[0]["label_available_at"] = (datetime.fromisoformat(bad[0]["as_of"]) + timedelta(hours=2)).isoformat()
+    with pytest.raises(LeakageError):                                         # sooner than the horizon allows
+        check_leakage(bad)
+
+
+def test_deployer_groups_never_straddle_a_split():
+    rows = population(400, 40)
+    for i, r in enumerate(rows):
+        r["group"] = f"dep:solana:D{i % 25}"                                  # 25 serial deployers
+    ex, _ = build(rows)
+    dev, final, _ = split_final(ex)
+    assert {e["group"] for e in dev}.isdisjoint({e["group"] for e in final})
+    for f in walk_forward(dev, folds=3):
+        assert_no_overlap(f)
+        assert {e["group"] for e in f["train"]}.isdisjoint({e["group"] for e in f["test"]})
+
+
+def test_final_fit_uses_only_labels_known_before_the_cut(tmp_path):
+    ex, summary = build(population(1500, 70))
+    rec = train_offline(ex, summary, registry=Registry(tmp_path / "reg"), open_final=True)
+    dev, final, cut = split_final(ex)
+    known = [e for e in dev if datetime.fromisoformat(e["label_available_at"]) <= cut - timedelta(hours=6)]
+    assert rec["final_fit_rows"] == len(known) < len(dev)
+    assert rec["final_test"]["n"] == len(final)
+
+
+def test_precision_at_k_honours_sampling_weights():
+    # two rows in the top 2: a hit (weight 1) and a sampled negative standing for 9 negatives
+    assert precision_at_k([0.9, 0.8, 0.1], [1, 0, 1], 2, [1.0, 9.0, 1.0]) == 0.1

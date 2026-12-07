@@ -3,6 +3,7 @@
 import os
 import tempfile
 import time
+from pathlib import Path
 
 _tmp = tempfile.mkdtemp()
 os.environ.setdefault("DATABASE_URL", f"sqlite+aiosqlite:///{_tmp}/intel_api.db".replace("\\", "/"))
@@ -112,6 +113,15 @@ def test_research_endpoints_need_an_admin_with_a_second_factor(monkeypatch):
             ml = c.get("/api/research/alpha/ml/compare").json()
             assert ml["readiness"]["status"] == "NOT_READY" and ml["v3"]["status"] == "none"
             assert ml["development_examples"] == 0 and set(ml["arms"]) == {"v1", "v2"}
+            import argparse
+            import tempfile
+
+            from app.intel.ml.__main__ import _export
+            from app.intel.ml.dataset import read_jsonl
+            out = Path(tempfile.mkdtemp()) / "ds.jsonl"
+            ns = argparse.Namespace(out=str(out), horizon="24h", target=50, stop=20, limit=1000)
+            exp = c.portal.call(_export, ns)                  # read-only export runs against the real schema
+            assert exp["examples"] == 0 and exp["population_rows"] == 0 and read_jsonl(out)[0] == []
             ss = c.get("/api/research/alpha/sample-size").json()
             assert ss["observed"]["independent_tokens"] == 0 and ss["assumption_phase7"]["per_arm"] > 300
             assert c.get("/api/research/alpha/evaluations?page_size=100000").status_code == 422

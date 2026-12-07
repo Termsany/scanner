@@ -38,12 +38,15 @@ def log_loss(p: list[float], y: list[int]) -> float | None:
                  / len(y), 4)
 
 
-def precision_at_k(scores: list[float], y: list[int], k: int) -> float | None:
-    """Hit rate of the top-k rows by score (matched coverage: every ranking is judged on the same k)."""
+def precision_at_k(scores: list[float], y: list[int], k: int, w: list[float] | None = None) -> float | None:
+    """Hit rate of the top-k rows by score (matched coverage: every ranking is judged on the same k). With sampling
+    weights (negatives are sampled at a rate, weight 1/rate), the rate is weighted so it estimates the population."""
     if k <= 0 or not y:
         return None
-    top = sorted(range(len(scores)), key=lambda i: -scores[i])[:k]
-    return round(sum(y[i] for i in top) / len(top), 4)
+    top = sorted(range(len(scores)), key=lambda i: (-scores[i], i))[:k]
+    w = w or [1.0] * len(y)
+    tw = sum(w[i] for i in top)
+    return round(sum(w[i] * y[i] for i in top) / tw, 4) if tw else None
 
 
 def summary(scores: list[float], y: list[int], k: int) -> dict[str, float | int | None]:

@@ -28,20 +28,33 @@ async def _export(a: argparse.Namespace) -> dict:
     from sqlalchemy import func, select
 
     from app.api.research_alpha import _population
-    from app.db import SessionLocal, engine
-    from app.intel.early.models import EdTick
+    from app.db import SessionLocal
+    from app.intel.early.models import EdLaunch, EdTick
     from app.intel.ml.dataset import build, write_jsonl
 
-    try:
-        async with SessionLocal() as session:
-            rows = await _population(session, limit=a.limit)
-            unknown = (await session.execute(select(func.count()).select_from(EdTick)
-                                             .where(EdTick.available_at.is_(None)))).scalar() or 0
-    finally:
-        await engine.dispose()
+    async with SessionLocal() as session:
+        rows = await _population(session, limit=a.limit)
+        unknown = (await session.execute(select(func.count()).select_from(EdTick)
+                                         .where(EdTick.available_at.is_(None)))).scalar() or 0
+        # group sibling launches of one deployer, so they never sit on both sides of a split
+        toks = sorted({(r["chain"], r["token"]) for r in rows})
+        dep: dict[tuple[str, str], str] = {}
+        for i in range(0, len(toks), 500):
+            part = toks[i:i + 500]
+            for ch in {c for c, _ in part}:
+                for c, t, d in (await session.execute(
+                        select(EdLaunch.chain, EdLaunch.token_address, EdLaunch.deployer).where(
+                            EdLaunch.chain == ch, EdLaunch.token_address.in_([t for c2, t in part if c2 == ch]),
+                            EdLaunch.deployer.is_not(None)))).all():
+                    dep[(c, t)] = d
+        for r in rows:
+            d = dep.get((r["chain"], r["token"]))
+            if d:
+                r["group"] = f"dep:{r['chain']}:{d}"
     examples, summary = build(rows, horizon=a.horizon, hit_key=f"t{a.target}_s{a.stop}")
     summary["ticks_unknown_availability"] = int(unknown)
     summary["population_rows"] = len(rows)
+    summary["deployer_grouped_rows"] = sum(1 for r in rows if r.get("group"))
     write_jsonl(Path(a.out), examples, summary)
     return summary
 
@@ -70,7 +83,15 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "export":
         import asyncio
 
-        _dump(asyncio.run(_export(a)))
+        async def run() -> dict:
+            from app.db import engine
+
+            try:
+                return await _export(a)
+            finally:
+                await engine.dispose()          # CLI process only; never inside a running app
+
+        _dump(asyncio.run(run()))
         return 0
     if a.cmd == "list":
         from app.intel.ml.registry import Registry

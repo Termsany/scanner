@@ -16,12 +16,12 @@ This phase follows the plans already approved:
 
 | Module | What it does |
 |---|---|
-| `dataset.py` | Builds point-in-time examples from the population rows (`research_alpha._population`). The features come from an allow-list of values Alpha V2 stored at `as_of`. Labels come only from `COMPLETE` outcomes (`DATA_UNAVAILABLE` and pending rows are never imputed). Each example records `label_available_at = as_of + horizon`. JSONL export / import is protected by a content hash |
+| `dataset.py` | Builds point-in-time examples from the population rows (`research_alpha._population`). The features come from an allow-list of values Alpha V2 stored on the evaluation. The **decision time** is the later of `as_of` and the evaluation's `available_at` (when it was stored). **`label_available_at`** is the later of decision time + horizon and the outcome row's `computed_at` (when the label was actually written). Labels come only from `COMPLETE` outcomes, and pending or unavailable ones are never imputed. **`group`** is `dep:<chain>:<deployer>` when the export knows the launch's deployer, otherwise the token. JSONL export and import are hash-checked |
 | leakage checks | `check_leakage` **raises** on any feature outside the allow-list, any post-`as_of` field (outcomes, returns, MFE/MAE, labels), any nested outcome blob, or a label time that is not after `as_of`. Reading a dataset file whose hash does not match also raises |
-| `splits.py` | Final test = the last 20 % of tokens by first-seen time; a token is never on both sides. Walk-forward folds inside development: an expanding training window; a purge drops training rows whose label is not known `embargo` hours before the test window; tokens that appear in the test window are removed from training. `assert_no_overlap` is checked before every fit |
+| `splits.py` | Final test = the last 20 % of groups (deployer, else token) by first-seen time; a group is never on both sides. Walk-forward folds inside development: an expanding training window; a purge drops training rows whose label is not known `embargo` hours before the test window; tokens that appear in the test window are removed from training. `assert_no_overlap` is checked before every fit |
 | `models.py` | `LogisticModel`: L2 logistic regression fitted by Newton-IRLS, sample weights honoured, deterministic, about a second on one core for thousands of rows. The `Encoder` is fitted on training rows only (standardisation, missing-value indicators, one-hot regimes and entry classes). Baselines: `PriorBaseline` (frozen V2 `opportunity_score`) and `V1Baseline` (`v1_score`) |
 | `metrics.py` | AUC, Brier, log-loss, precision@k at matched coverage |
-| `train.py` | `train_offline` checks readiness first and raises `InsufficientData` with the blockers, so no flag skips it. Then it runs walk-forward on development only. A model is `offline_candidate` only if it beats the V2 prior's precision@k in a majority of folds **and** its mean AUC is higher; otherwise it is `rejected`. `--open-final` scores the final split once, after the owner approves the development write-up |
+| `train.py` | `train_offline` checks readiness first and raises `InsufficientData` with the blockers, so no flag skips it. Then it runs walk-forward on development only. A model is `offline_candidate` only if it beats the V2 prior's precision@k in a majority of folds **and** its mean AUC is higher; otherwise it is `rejected`. `--open-final` scores the final split once, after the owner approves the development write-up. The model it scores is fitted only on development rows whose label was known `embargo` hours before the cut. Precision@k is weighted by the population sampling weight |
 | `registry.py` | A JSON file per model plus an index, in a folder you choose. Statuses: `rejected`, `offline_candidate`. It refuses any record that was not trained on `READY_FOR_OFFLINE_EXPERIMENT` data. **`promote()` always raises**: shadow, paper or live use needs a new, owner-approved design |
 | `__main__.py` | CLI: `export` (research DB → dataset file, read-only), `readiness`, `train`, `list` |
 
@@ -54,3 +54,28 @@ Nothing is installed beyond Python 3.12. No database or network access is needed
    without `available_at`. At the planned capture rates, that is at least 60 days after Stage D.
 3. Pre-register the experiment (label, horizon, folds, embargo, success rule) in a short write-up before the first
    `train`.
+
+## Review 2026-12-07 (before merge)
+
+These were fixed on this branch, and each has a test in `tests/test_ml_v3.py`:
+
+1. The decision time used `as_of`, not the evaluation's storage time (`available_at`).
+2. The label availability time ignored the outcome's `computed_at`. The leakage check now also refuses any
+   `label_available_at` earlier than `as_of + horizon`.
+3. With `--open-final`, the final model was trained on development rows whose labels resolved after the cut. It
+   is now purged with the same embargo.
+4. Sibling launches of one deployer could sit on both sides of a split. Splits are now grouped by deployer.
+5. Precision@k ignored the negative-sampling weights.
+
+Checked and found point-in-time:
+
+- Smart Money wallet metrics use only campaigns with `closed_detected_at <= as_of`.
+- Deployer reputation uses only launches with `outcome_known_at <= as_of`.
+- Alpha V2 inputs are loaded with `available_at <= as_of`.
+
+Still open:
+
+- Smart Money wallet clusters are not a split group: the tokens one cluster bought can sit on both sides. Wallet
+  identities are not model features, so this correlates the folds but does not leak labels.
+- Calibration, drift monitoring and challenger models: see "Remaining requirements" in the hand-over note. They
+  are not built, on purpose, until real data exists.

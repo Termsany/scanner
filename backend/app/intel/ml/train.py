@@ -22,10 +22,10 @@ from datetime import timedelta
 from typing import Any
 
 from app.intel.ml import DATASET_VERSION, ML_VERSION
-from app.intel.ml.dataset import check_leakage, summarize
+from app.intel.ml.dataset import check_leakage, dataset_hash, summarize
 from app.intel.ml.metrics import auc, brier, precision_at_k
 from app.intel.ml.models import LogisticModel, PriorBaseline, V1Baseline
-from app.intel.ml.splits import assert_no_overlap, split_final, walk_forward
+from app.intel.ml.splits import assert_no_overlap, purge_before, split_final, walk_forward
 
 Example = dict[str, Any]
 
@@ -71,13 +71,14 @@ def evaluate_walk_forward(dev: list[Example], *, folds: int = 4, embargo_hours: 
                         "train": len(tr), "test": len(te)})
             continue
         y = [e["y"] for e in te]
+        w = [float(e.get("weight") or 1.0) for e in te]
         k = _k(len(te))
         m = LogisticModel(l2=l2, iters=iters).fit(tr)
         p = m.predict(te)
         res = {"fold": f["fold"], "test_start": f["test_start"], "test_end": f["test_end"], "train": len(tr),
                "test": len(te), "purged": f["purged"], "k": k, "test_positive_rate": round(sum(y) / len(y), 4)}
         for name, scores in (("v3", p), ("v2_prior", PriorBaseline().predict(te)), ("v1", V1Baseline().predict(te))):
-            res[name] = {"auc": auc(scores, y), "precision_at_k": precision_at_k(scores, y, k)}
+            res[name] = {"auc": auc(scores, y), "precision_at_k": precision_at_k(scores, y, k, w)}
         res["v3"]["brier"] = brier(p, y)
         out.append(res)
     done = [r for r in out if "skipped" not in r]
@@ -102,11 +103,13 @@ def train_offline(examples: list[Example], summary: dict[str, Any] | None = None
         raise InsufficientData(ready)
     dev, final, cut = split_final(examples)
     wf = evaluate_walk_forward(dev, folds=folds, embargo_hours=embargo_hours)
-    model = LogisticModel().fit(dev)
+    # the model a final-test score refers to may use only labels known before the cut (purge + embargo)
+    fit_rows = purge_before(dev, cut, timedelta(hours=embargo_hours)) if cut else dev
+    model = LogisticModel().fit(fit_rows)
     record: dict[str, Any] = {
         "kind": model.kind, "status": "offline_candidate" if wf["beats_prior"] else "rejected",
         "label": hit_key, "horizon": horizon, "dataset_version": DATASET_VERSION, "ml_version": ML_VERSION,
-        "dataset_hash": (summary or {}).get("hash"), "dev_summary": summarize(dev),
+        "dataset_hash": dataset_hash(examples), "dev_summary": summarize(dev), "final_fit_rows": len(fit_rows),
         "final_cut": cut.isoformat() if cut else None, "walk_forward": wf, "model": model.to_dict(),
         "readiness": ready, "summary": {"v3": wf["aggregate"]["v3"], "v2_prior": wf["aggregate"]["v2_prior"],
                                         "v1": wf["aggregate"]["v1"]},
@@ -114,10 +117,11 @@ def train_offline(examples: list[Example], summary: dict[str, Any] | None = None
     }
     if open_final:
         y = [e["y"] for e in final]
+        w = [float(e.get("weight") or 1.0) for e in final]
         p = model.predict(final)
         k = _k(len(final))
         record["final_test"] = {"n": len(final), "k": k, **{
-            name: {"auc": auc(s, y), "precision_at_k": precision_at_k(s, y, k)}
+            name: {"auc": auc(s, y), "precision_at_k": precision_at_k(s, y, k, w)}
             for name, s in (("v3", p), ("v2_prior", PriorBaseline().predict(final)), ("v1", V1Baseline().predict(final)))}}
     if registry is not None:
         record = registry.register(record)

@@ -22,17 +22,22 @@ def _t(s: str) -> datetime:
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
+def _g(e: Example) -> str:
+    """The unit kept whole across splits: the deployer group when known, else the token."""
+    return e.get("group") or e["key"]
+
+
 def _first_seen(examples: list[Example]) -> dict[str, datetime]:
     first: dict[str, datetime] = {}
     for e in examples:
         t = _t(e["as_of"])
-        if e["key"] not in first or t < first[e["key"]]:
-            first[e["key"]] = t
+        if _g(e) not in first or t < first[_g(e)]:
+            first[_g(e)] = t
     return first
 
 
 def split_final(examples: list[Example], dev_share: float = 0.8) -> tuple[list[Example], list[Example], datetime | None]:
-    """(development, final_test, cut). Cut on token first-seen time so a token is never on both sides."""
+    """(development, final_test, cut). Cut on group first-seen time so a token (or deployer group) is never on both sides."""
     first = _first_seen(examples)
     if not first:
         return [], [], None
@@ -41,8 +46,8 @@ def split_final(examples: list[Example], dev_share: float = 0.8) -> tuple[list[E
     if k >= len(order):
         return list(examples), [], None
     cut = order[k]
-    dev = [e for e in examples if first[e["key"]] < cut]
-    test = [e for e in examples if first[e["key"]] >= cut]
+    dev = [e for e in examples if first[_g(e)] < cut]
+    test = [e for e in examples if first[_g(e)] >= cut]
     return dev, test, cut
 
 
@@ -77,9 +82,9 @@ def walk_forward(examples: list[Example], *, folds: int = 4, min_train_share: fl
         a = start + width * k
         b = start + width * (k + 1) if k < folds - 1 else t1 + timedelta(microseconds=1)
         test = [e for e in ex if a <= _t(e["as_of"]) < b]
-        test_keys = {e["key"] for e in test}
+        test_keys = {_g(e) for e in test}
         limit = a - embargo
-        train = [e for e in ex if _t(e["label_available_at"]) <= limit and e["key"] not in test_keys]
+        train = [e for e in ex if _t(e["label_available_at"]) <= limit and _g(e) not in test_keys]
         purged = sum(1 for e in ex if _t(e["as_of"]) < a and _t(e["label_available_at"]) > limit)
         out.append({"fold": k, "test_start": a.isoformat(), "test_end": b.isoformat(), "train": train,
                     "test": test, "purged": purged, "embargo_hours": embargo.total_seconds() / 3600})
@@ -90,9 +95,14 @@ def assert_no_overlap(fold: dict[str, Any]) -> None:
     """Fold invariants, used by the trainer before every fit and by the tests."""
     start = _t(fold["test_start"])
     emb = timedelta(hours=fold["embargo_hours"])
-    test_keys = {e["key"] for e in fold["test"]}
+    test_keys = {_g(e) for e in fold["test"]}
     for e in fold["train"]:
         if _t(e["label_available_at"]) > start - emb:
             raise AssertionError("a training label is not known before the test window (purge failed)")
-        if e["key"] in test_keys:
-            raise AssertionError("a token is in both train and test")
+        if _g(e) in test_keys:
+            raise AssertionError("a token (or its deployer group) is in both train and test")
+
+
+def purge_before(examples: list[Example], cut: datetime, embargo: timedelta) -> list[Example]:
+    """Rows whose label was known by `cut - embargo`: what a model fitted at the final cut could have used."""
+    return [e for e in examples if _t(e["label_available_at"]) <= cut - embargo]
