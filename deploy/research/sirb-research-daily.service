@@ -1,0 +1,10 @@
+# Daily V1/V2 paper and ML readiness report (read-only): deploy/research/daily_report.sh
+[Unit]
+Description=Sirb research: daily V1/V2 paper and ML readiness report (read-only)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /opt/sirb-research/deploy/research/daily_report.sh
+Nice=10
+TimeoutStartSec=600
