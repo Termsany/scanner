@@ -5,7 +5,11 @@ root (like deploy/monitor/watchdog.py), standard library only.
 
 Read-only probes, no change to production:
 * PostgreSQL round trip (`select 1`, timed by psql itself inside the container) and the scanner's cycle times from
-  `scanner_runs` (p95 of the last 15 min over the p95 of the 24 h before), plus the age of the last finished cycle;
+  `scanner_runs` (p95 of the last 15 min over the p95 of the 24 h before), plus the age of the last finished cycle
+  and the p95 of the gaps between finished cycles over the 24 h before the last 15 min (the guard compares the two:
+  `prod_scanner_overdue_s`);
+* the live engines' heartbeats: `tracker_cursors` `live:heartbeat:<account>` for every enabled trading account
+  (each engine writes it every 60 s); the age of the oldest, or null when an enabled account has none;
 * Redis round trip (PING as the `health` ACL user, which may run nothing else);
 * API latency (GET /healthz on the loopback port, median of 3);
 * restart counts (docker inspect) and OOM kills (each container's cgroup memory.events) for production and research.
@@ -61,20 +65,47 @@ def pg_metrics(m: dict) -> None:
     t = re.findall(r"Time:\s*([\d.]+)\s*ms", out)
     if t:
         m["prod_pg_latency_ms"] = float(t[-1])
-    q = ("select "
+    # scanner_runs gets its row when a cycle FINISHES; gaps between finishes are 60 s at p50 and ~180 s at p95 on a
+    # healthy day, so the last-finish age is judged against that baseline by the guard, never against a fixed 120 s
+    q = ("with r as (select started_at, finished_at, "
+         "  extract(epoch from finished_at - lag(finished_at) over (order by finished_at)) as gap "
+         "  from scanner_runs where started_at >= now() - interval '24 hours 15 minutes' and finished_at is not null) "
+         "select "
          "percentile_cont(0.95) within group (order by extract(epoch from finished_at - started_at)) "
          "  filter (where started_at >= now() - interval '15 minutes'), "
          "percentile_cont(0.95) within group (order by extract(epoch from finished_at - started_at)) "
          "  filter (where started_at < now() - interval '15 minutes'), "
-         "extract(epoch from now() - max(finished_at)) "
-         "from scanner_runs where started_at >= now() - interval '24 hours 15 minutes' and finished_at is not null")
+         "extract(epoch from now() - max(finished_at)), "
+         "percentile_cont(0.95) within group (order by gap) "
+         "  filter (where gap is not null and finished_at < now() - interval '15 minutes') "
+         "from r")
     row = [x for x in psql(cid, q).strip().split("|")]
-    if len(row) == 3:
-        recent, base, age = (float(x) if x else None for x in row)
+    if len(row) == 4:
+        recent, base, age, gap = (float(x) if x else None for x in row)
         if recent is not None and base:
             m["prod_scanner_cycle_ratio"] = round(recent / base, 3)
         if age is not None:
-            m["prod_heartbeat_age_s"] = round(age, 1)
+            m["prod_scanner_last_finish_age_s"] = round(age, 1)
+        if gap is not None:
+            m["prod_scanner_gap_p95_s"] = round(gap, 1)
+
+
+def engine_metrics(m: dict) -> None:
+    """Oldest live-engine heartbeat over the ENABLED trading accounts (a retired account's key is left behind and
+    ignored). An enabled account without a readable heartbeat makes the age unknown (null: the guard pauses)."""
+    cid = container(PROD_PROJECT, "postgres")
+    if not cid:
+        return
+    q = ("select count(*), count(c.value), "
+         "extract(epoch from now() - min(c.value::timestamptz)) "
+         "from trading_accounts a left join tracker_cursors c on c.key = 'live:heartbeat:' || a.name "
+         "where a.enabled")
+    row = psql(cid, q).strip().split("|")
+    if len(row) != 3:
+        return
+    n, known, age = int(row[0]), int(row[1]), (float(row[2]) if row[2] else None)
+    m["prod_engines"] = n
+    m["prod_engine_heartbeat_age_s"] = round(age, 1) if n and known == n and age is not None else None
 
 
 def redis_metrics(m: dict) -> None:
@@ -169,9 +200,9 @@ def write(doc: dict) -> None:
 
 
 def main() -> int:
-    m: dict = {}
+    m: dict = {"telemetry_version": 2}     # 2: engine heartbeats + scanner gap baseline (app.intel.hostmetrics)
     errors = {}
-    for name, fn in (("pg", pg_metrics), ("redis", redis_metrics), ("api", api_metrics),
+    for name, fn in (("pg", pg_metrics), ("engines", engine_metrics), ("redis", redis_metrics), ("api", api_metrics),
                      ("restarts", restart_metrics)):
         try:
             fn(m)

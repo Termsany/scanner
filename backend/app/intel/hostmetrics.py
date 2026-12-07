@@ -143,10 +143,39 @@ class Deltas:
         return value - p
 
 
+# The scanner's last-finish age is judged against its own p95 gap between finished cycles (the 24 h before), held
+# inside these bounds so a scanner that slowly degrades cannot widen the allowance past 4 min, and a missing
+# baseline is the strict end.
+SCANNER_GAP_BASELINE_S = (60.0, 240.0)
+
+
+def scanner_overdue(last_finish_age_s: float | None, gap_p95_s: float | None) -> float | None:
+    """Seconds the scanner is past its normal gap between finished cycles (0 while within it); None when unknown."""
+    if last_finish_age_s is None:
+        return None
+    lo, hi = SCANNER_GAP_BASELINE_S
+    base = lo if gap_p95_s is None else min(max(gap_p95_s, lo), hi)
+    return round(max(0.0, last_finish_age_s - base), 1)
+
+
 def derive_prod(raw: dict[str, Any], deltas: Deltas) -> dict[str, float | None]:
-    """Exporter counters -> the guard's prod_* metrics."""
+    """Exporter counters -> the guard's prod_* metrics.
+
+    prod_heartbeat_age_s is the oldest live-engine heartbeat over the enabled trading accounts (engines beat every
+    60 s); with no enabled account it is the scanner's overdue time, so it is never left empty. An exporter older
+    than telemetry_version 2 sent the scanner's last-finish age under prod_heartbeat_age_s: it is used as before
+    for both metrics until the exporter is updated (rollout order does not matter)."""
     out = {k: raw.get(k) for k in ("prod_pg_latency_ms", "prod_redis_latency_ms", "prod_api_latency_ms",
-                                   "prod_scanner_cycle_ratio", "prod_heartbeat_age_s")}
+                                   "prod_scanner_cycle_ratio")}
+    if raw.get("telemetry_version") is None:                     # exporter v1
+        out["prod_heartbeat_age_s"] = raw.get("prod_heartbeat_age_s")
+        out["prod_scanner_overdue_s"] = scanner_overdue(raw.get("prod_heartbeat_age_s"), None)
+    else:
+        out["prod_scanner_overdue_s"] = scanner_overdue(raw.get("prod_scanner_last_finish_age_s"),
+                                                        raw.get("prod_scanner_gap_p95_s"))
+        engines = raw.get("prod_engines")
+        out["prod_heartbeat_age_s"] = (out["prod_scanner_overdue_s"] if engines == 0
+                                       else raw.get("prod_engine_heartbeat_age_s"))
     out["prod_restarts_delta"] = deltas("prod_restarts", raw.get("prod_restarts_total"))
     out["prod_oom_delta"] = deltas("prod_oom", raw.get("prod_oom_total"))
     out["research_restarts_delta"] = deltas("research_restarts", raw.get("research_restarts_total"))

@@ -15,7 +15,7 @@ def healthy(**over):
     m = {"psi_cpu_some_avg10": 5.0, "psi_mem_some_avg10": 0.0, "psi_mem_full_avg10": 0.0, "psi_io_some_avg10": 2.0,
          "psi_io_full_avg10": 0.5, "mem_available_mb": 2800.0, "disk_free_gb": 30.0, "prod_pg_latency_ms": 0.5,
          "prod_redis_latency_ms": 0.3, "prod_api_latency_ms": 20.0, "prod_scanner_cycle_ratio": 1.0,
-         "prod_heartbeat_age_s": 30.0, "prod_restarts_delta": 0.0, "prod_oom_delta": 0.0,
+         "prod_heartbeat_age_s": 30.0, "prod_scanner_overdue_s": 0.0, "prod_restarts_delta": 0.0, "prod_oom_delta": 0.0,
          "research_restarts_delta": 0.0, "research_oom_delta": 0.0, "research_storage_share": 0.2,
          "research_queue_depth": 3.0, "research_queue_oldest_s": 2.0, "provider_quota_share": 0.1}
     m.update(over)
@@ -128,7 +128,8 @@ def test_worker_view_missing_or_stale_decision_is_pause():
     ("prod_redis_latency_ms", 25.0, "ESSENTIAL"), ("prod_redis_latency_ms", 80.0, "PAUSE"),
     ("prod_api_latency_ms", 300.0, "SHED"), ("prod_api_latency_ms", 1500.0, "PAUSE"),
     ("prod_scanner_cycle_ratio", 1.2, "SHED"), ("prod_scanner_cycle_ratio", 1.6, "PAUSE"),
-    ("prod_heartbeat_age_s", 400.0, "PAUSE"),
+    ("prod_heartbeat_age_s", 130.0, "SHED"), ("prod_heartbeat_age_s", 400.0, "PAUSE"),   # a live engine missed beats
+    ("prod_scanner_overdue_s", 130.0, "SHED"), ("prod_scanner_overdue_s", 400.0, "PAUSE"),  # scanner past its gap
     ("prod_restarts_delta", 1.0, "PAUSE"), ("prod_oom_delta", 1.0, "PAUSE"),
     ("research_restarts_delta", 1.0, "SHED"), ("research_oom_delta", 1.0, "ESSENTIAL"),
     ("research_storage_share", 0.72, "SHED"), ("research_storage_share", 0.9, "ESSENTIAL"),
@@ -208,6 +209,6 @@ def test_rules_table_is_complete_for_the_docs():
     names = {r["metric"] for r in G.rules_table()}
     for need in ("psi_cpu_some_avg10", "psi_mem_some_avg10", "psi_io_some_avg10", "disk_free_gb",
                  "prod_pg_latency_ms", "prod_redis_latency_ms", "prod_scanner_cycle_ratio", "prod_api_latency_ms",
-                 "prod_heartbeat_age_s", "research_queue_depth", "research_queue_oldest_s", "provider_quota_share",
+                 "prod_heartbeat_age_s", "prod_scanner_overdue_s", "research_queue_depth", "research_queue_oldest_s", "provider_quota_share",
                  "prod_restarts_delta", "prod_oom_delta", "research_storage_share"):
         assert need in names
