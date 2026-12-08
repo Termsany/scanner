@@ -361,6 +361,12 @@ def test_research_redis_acl_users_are_least_privilege():
     assert "-@dangerous -@admin" in s and "-@pubsub" in s
     relay_line = s[s.index("--user relay"):]
     assert '"~sirb:intel:capture"' in relay_line and "~gecko" not in relay_line
+    # every stream production publishes must be relayable: without trades the relay failed on every XLEN
+    # (2026-12-07, NoPermissionError) and the producer dropped tracker trades at its backlog cap
+    from app.intel.guard import STREAM_WORKLOAD
+
+    for stream in STREAM_WORKLOAD:
+        assert f'"~sirb:intel:{stream}"' in relay_line, stream
 
 
 # ---- research schema init ----------------------------------------------------------------------------------------------
