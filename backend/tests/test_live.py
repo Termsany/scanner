@@ -2555,6 +2555,53 @@ def test_decimals_of_a_brand_new_coin_not_finalized_yet():
     assert "NEWcoinpump" not in live_mod._DECIMALS        # not cached: the real answer is read once it lands
 
 
+def test_decimals_fall_back_to_the_public_rpc_when_the_paid_one_is_out_of_credits():
+    """Helius at "max usage reached" (429 on every call): decimals come from the public RPC, once, then cached."""
+    import asyncio
+
+    import httpx
+    import respx
+
+    import app.live as live_mod
+    from app.live import JupiterExecutor
+
+    async def go():
+        x = JupiterExecutor(Settings(jupiter_api_url="https://jup.test", live_rpc_url="https://paid.test/",
+                                     solana_rpc_url="https://public.test"), live=False)
+        try:
+            first = await x.decimals("NOTpumpMint")
+            again = await x.decimals("NOTpumpMint")
+            try:
+                await x.decimals("GONEmint")
+                gone = "no error"
+            except Exception:
+                gone = "error"
+            return first, again, gone
+        finally:
+            await x.close()
+
+    def public(request):
+        body = json.loads(request.content)
+        if body["params"][0] == "NOTpumpMint":
+            return httpx.Response(200, json={"result": {"value": {"decimals": 6, "amount": "1"}}})
+        return httpx.Response(200, json={"error": {"code": -32602, "message": "could not find mint"}})
+
+    live_mod._DECIMALS.clear()
+    with respx.mock:
+        paid = respx.post("https://paid.test/").mock(return_value=httpx.Response(429, text="max usage reached"))
+        pub = respx.post("https://public.test").mock(side_effect=public)
+        orig = live_mod.RPC_RETRY_WAITS
+        live_mod.RPC_RETRY_WAITS = (0.0,)
+        try:
+            got = asyncio.run(go())
+        finally:
+            live_mod.RPC_RETRY_WAITS = orig
+    assert got == (6, 6, "error")                      # an unknown mint still fails: no invented decimals
+    assert pub.call_count == 2                         # NOTpumpMint once (then cached) + GONEmint once
+    assert paid.call_count > 0
+    assert live_mod._DECIMALS["NOTpumpMint"] == 6
+
+
 def test_token_balance_of_a_mint_the_rpc_has_not_seen_yet_is_zero():
     import asyncio
 
