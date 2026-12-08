@@ -684,6 +684,10 @@ class Settings(BaseSettings):
     # off | minimal | balanced | extended (default off). With INTEL_GUARD_REQUIRED the research worker runs only
     # what the research guard's fresh decision allows; a missing or stale decision means PAUSE.
     intel_research_profile: str = "off"
+    # Dashboard view of the isolated research DB: a read-only JSON file the research host writes
+    # (deploy/research/research_snapshot.sh) and the API mounts read-only; GET /api/research/snapshot serves it.
+    research_snapshot_path: str = "/srv/research-snapshot/research.json"
+    research_snapshot_stale_s: float = 3600.0
     intel_guard_required: bool = False
     intel_guard_interval_s: float = 15.0
     intel_guard_stale_s: float = 60.0            # worker: decision older than this = PAUSE; guard: telemetry age

@@ -7,6 +7,7 @@
   python -m app.intel.cli baseline [--horizon 24h] [--legacy]
   python -m app.intel.cli coverage | health | retention | wallets
   python -m app.intel.cli paper-compare [--start ISO --end ISO | --days 7] [--markdown] [--trades]
+  python -m app.intel.cli snapshot [--days 7] [--revision SHA]   (dashboard snapshot JSON, app.intel.snapshot)
 
 All of it is read-only towards trading: no order, no signal, no executor.
 """
@@ -121,6 +122,14 @@ async def _main(a: argparse.Namespace) -> None:
                     if not a.trades:
                         rep.pop("trades", None)
                     _dump(rep)
+            elif a.cmd == "snapshot":
+                from datetime import datetime, timezone
+
+                from app.intel import snapshot
+
+                print(json.dumps(await snapshot.build(session, datetime.now(timezone.utc), days=a.days,
+                                                      profile=s.intel_research_profile, revision=a.revision),
+                                 default=str, separators=(",", ":")))
             elif a.cmd == "retention":
                 from app.intel.retention import apply_retention
 
@@ -153,6 +162,9 @@ def main() -> None:
     pc.add_argument("--days", type=float, default=7.0)
     pc.add_argument("--markdown", action="store_true", help="the fixed-template daily report instead of JSON")
     pc.add_argument("--trades", action="store_true", help="include every simulated trade row in the JSON")
+    sn = sub.add_parser("snapshot", help="dashboard snapshot JSON (read-only; written to a file by the research host)")
+    sn.add_argument("--days", type=float, default=7.0)
+    sn.add_argument("--revision")
     for name in ("coverage", "health", "retention", "wallets"):
         sub.add_parser(name)
     asyncio.run(_main(p.parse_args()))

@@ -1,0 +1,10 @@
+# Dashboard snapshot of the research results (read-only): deploy/research/research_snapshot.sh
+[Unit]
+Description=Sirb research: dashboard snapshot (read-only)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /opt/sirb-research/deploy/research/research_snapshot.sh
+Nice=10
+TimeoutStartSec=300

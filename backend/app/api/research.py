@@ -51,6 +51,32 @@ async def research_pipeline(session: Session) -> dict[str, Any]:
     return await pipeline(session, get_settings())
 
 
+SNAPSHOT_MAX_BYTES = 8 * 1024 * 1024
+
+
+@router.get("/snapshot")
+async def research_snapshot() -> dict[str, Any]:
+    """The research host's latest snapshot (V1 vs Alpha V2 shadow paper portfolios, open positions, trades, V2
+    decisions), served as written. The research DB is isolated: this reads a file, never that database."""
+    import json
+    import time
+    from pathlib import Path
+
+    s = get_settings()
+    p = Path(s.research_snapshot_path)
+    try:
+        st = p.stat()
+        if st.st_size > SNAPSHOT_MAX_BYTES:
+            return {"available": False, "reason": f"snapshot too large ({st.st_size} bytes)"}
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"available": False, "reason": "no snapshot yet (the research host writes one every 15 minutes)"}
+    except (OSError, ValueError) as e:
+        return {"available": False, "reason": f"snapshot unreadable: {type(e).__name__}"}
+    age = max(time.time() - st.st_mtime, 0.0)
+    return {"available": True, "age_s": round(age, 1), "stale": age > s.research_snapshot_stale_s, "snapshot": data}
+
+
 @router.get("/coverage")
 async def research_coverage(session: Session) -> dict[str, Any]:
     from app.intel.backfill import coverage_report

@@ -1247,3 +1247,68 @@ export interface SmValidation extends SmLabelled {
   cluster_adjusted: { independent_buyers: SmRanking; raw_buyer_count: SmRanking };
   walk_forward_v2_eligible: { n_folds: number; folds_with_data: number };
 }
+
+// ---- research snapshot (GET /api/research/snapshot): written by the research host, served as a file ----
+export interface PaperTradeRow {
+  arm: string;
+  event_id: number;
+  token: string;
+  signal_time: string;
+  score: number | null;
+  bucket: string;
+  regime: string;
+  status: "filled" | "failed" | "skipped";
+  reason: string;
+  entry_time: string | null;
+  entry_price: number | null;
+  exit_time: string | null;
+  exit_price: number | null;
+  size_usd: number;
+  net_pnl_usd: number | null;
+  net_pct: number | null;
+  entry_latency_s: number | null;
+  mfe_pct: number | null;
+  mae_pct: number | null;
+  open: boolean;
+}
+export interface PaperArm {
+  arm: string;
+  role: string;
+  signals_in: number;
+  trades_opened: number;
+  trades_closed: number;
+  trades_open_marked: number;
+  failed_tx: number;
+  win_rate: number | null;
+  net_total_usd: number;
+  realized_net_usd: number;
+  unrealized_net_usd: number;
+  net_return_pct_of_capital: number;
+  profit_factor: number | null;
+  expectancy_usd: number | null;
+  max_drawdown_pct: number | null;
+  final_equity_usd: number;
+  entry_latency_s: { p50: number | null; p95: number | null };
+  effective_sample: { n: number; tokens: number; ess: number; ess_floor: number };
+}
+export interface ResearchSnapshot {
+  schema: number;
+  generated_at: string;
+  revision: string | null;
+  paper: {
+    window: { start: string; end: string; days: number };
+    profile: string | null;
+    partial_v2: string | null;
+    verdict: string;
+    evidence_sufficient: boolean;
+    arms: Record<string, PaperArm>;
+    engines: Record<string, { missing_rate: number | null; state: string } | unknown>;
+    positions_open: PaperTradeRow[];
+    trades: Record<string, PaperTradeRow[]>;
+    skipped_signals: Record<string, number>;
+  };
+  alpha_v2_decisions_24h: Record<string, number>;
+}
+export type ResearchSnapshotOut =
+  | { available: true; age_s: number; stale: boolean; snapshot: ResearchSnapshot }
+  | { available: false; reason: string };
