@@ -697,6 +697,19 @@ class JupiterExecutor:
                 except Exception as e:  # noqa: BLE001
                     err = e
             else:
+                # The paid RPC can be out of credits (2026-12-07: Helius "max usage reached", every buy failed on
+                # decimals). Decimals are public, read-only data: ask the public RPC once before giving up.
+                fallback = self.s.solana_rpc_url
+                if fallback and fallback.rstrip("/") != (self.rpc_url or "").rstrip("/"):
+                    try:
+                        r = await self.http.post(fallback, json={"jsonrpc": "2.0", "id": 1, "method": "getTokenSupply",
+                                                                 "params": [mint, {"commitment": "confirmed"}]})
+                        r.raise_for_status()
+                        _DECIMALS[mint] = int((((r.json() or {}).get("result") or {}).get("value") or {})["decimals"])
+                        log.info("decimals of %s from the public RPC (%s)", mint[:8], err)
+                        return _DECIMALS[mint]
+                    except Exception as e:  # noqa: BLE001
+                        log.info("decimals of %s: public RPC failed too (%r)", mint[:8], e)
                 if mint.endswith("pump"):
                     return PUMP_DECIMALS      # every pump.fun coin has 6; not cached, the RPC answers once it lands
                 raise err or SwapError("token decimals unknown")
