@@ -8,6 +8,7 @@
   python -m app.intel.cli coverage | health | retention | wallets
   python -m app.intel.cli paper-compare [--start ISO --end ISO | --days 7] [--markdown] [--trades]
   python -m app.intel.cli snapshot [--days 7] [--revision SHA]   (dashboard snapshot JSON, app.intel.snapshot)
+  python -m app.intel.cli sm-import-trades < trades.jsonl   (one-time V1 tracker history, app.intel.sm.history)
 
 All of it is read-only towards trading: no order, no signal, no executor.
 """
@@ -130,6 +131,13 @@ async def _main(a: argparse.Namespace) -> None:
                 print(json.dumps(await snapshot.build(session, datetime.now(timezone.utc), days=a.days,
                                                       profile=s.intel_research_profile, revision=a.revision),
                                  default=str, separators=(",", ":")))
+            elif a.cmd == "sm-import-trades":
+                import sys
+                from datetime import datetime, timezone
+
+                from app.intel.sm.history import import_history
+
+                _dump(await import_history(SessionLocal, sys.stdin, datetime.now(timezone.utc), batch=a.batch))
             elif a.cmd == "retention":
                 from app.intel.retention import apply_retention
 
@@ -165,6 +173,8 @@ def main() -> None:
     sn = sub.add_parser("snapshot", help="dashboard snapshot JSON (read-only; written to a file by the research host)")
     sn.add_argument("--days", type=float, default=7.0)
     sn.add_argument("--revision")
+    im = sub.add_parser("sm-import-trades", help="one-time import of V1 tracker history (JSON lines on stdin)")
+    im.add_argument("--batch", type=int, default=500)
     for name in ("coverage", "health", "retention", "wallets"):
         sub.add_parser(name)
     asyncio.run(_main(p.parse_args()))
