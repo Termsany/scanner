@@ -25,5 +25,5 @@ exec docker-entrypoint.sh redis-server \
   --user health on "#$HEALTH" resetkeys resetchannels -@all +ping \
   --user intel on "#$INTEL" resetkeys resetchannels $BASE "~sirb:intel:*" "~intel:budget:*" "~gecko:*" \
   --user guard on "#$GUARD" resetkeys resetchannels $BASE "~sirb:intel:*" \
-  --user relay on "#$RELAY" resetkeys resetchannels $BASE "~sirb:intel:capture" "~sirb:intel:tap" \
+  --user relay on "#$RELAY" resetkeys resetchannels $BASE "~sirb:intel:capture" "~sirb:intel:tap" "~sirb:intel:trades" \
       "~sirb:intel:publisher:metrics" "~sirb:intel:relay:status"
