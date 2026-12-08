@@ -1,0 +1,9 @@
+[Unit]
+Description=Sirb research: dashboard snapshot every 15 minutes
+
+[Timer]
+OnCalendar=*:07/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,4 +1,5 @@
 import type {
+  ResearchSnapshotOut,
   ScorecardWallet,
   WalletScore,
   ScoutList,
@@ -496,6 +497,8 @@ export const api = {
     }),
 
   // ---- research (admin + second factor; simulated results are labelled as such) ----
+  researchSnapshot: (password: string, signal?: AbortSignal) =>
+    request<ResearchSnapshotOut>("/api/research/snapshot", { ...adm(password), signal }),
   researchHealth: (password: string, signal?: AbortSignal) =>
     request<ResearchHealth>("/api/research/health", { ...adm(password), signal }),
   researchPipeline: (password: string, signal?: AbortSignal) =>
