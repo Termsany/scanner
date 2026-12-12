@@ -607,3 +607,71 @@ def test_a_buy_sent_before_a_restart_is_recorded_and_finished_later(monkeypatch)
     assert before == ("pending", "0xbaton", "0")
     assert held == "already holding"
     assert p.status == "open" and p.tokens_raw == "143351" and p.cost_usd > 49
+
+
+def test_lower_case_token_address_is_checksummed_before_signing():
+    """2026-12-12 BATON: the approval before the first live sell was refused: the stored token address is lower case."""
+    from eth_account import Account
+
+    key = Account.create().key.hex()
+    sent = []
+
+    class C(FakeChain):
+        async def rpc(self, method, params, url=None):
+            if method == "eth_getTransactionCount":
+                return "0x1"
+            if method == "eth_maxPriorityFeePerGas":
+                return hex(10 ** 9)
+            if method == "eth_getBlockByNumber":
+                return {"baseFeePerGas": hex(10 ** 8)}
+            if method == "eth_sendRawTransaction":
+                sent.append(params[0])
+                return "0xok"
+            if method == "eth_getTransactionReceipt":
+                return {"status": "0x1"}
+            raise AssertionError(method)
+
+    tr = EthSignalTrader(S(eth_trader_mode="live", eth_private_key=key, eth_rpc_url="https://eth.test"),
+                         session_factory=lambda: None, chain=C(), notify=lambda t: asyncio.sleep(0))
+    token = "0xa8d4681e842b84881f7f63dd8c3799140277edf1"
+    assert asyncio.run(tr.send_tx(token, "0x095ea7b3", 0, 80_000)) == "0xok"
+    from eth_account.typed_transactions import TypedTransaction
+    from hexbytes import HexBytes
+    assert HexBytes(TypedTransaction.from_bytes(HexBytes(sent[0])).as_dict()["to"]).hex().lower().removeprefix("0x") \
+        == token[2:]
+
+
+def test_a_coin_sold_by_hand_is_set_aside_not_retried(monkeypatch):
+    from eth_account import Account
+
+    async def fake_rt(token, usd):
+        return 1.0
+    monkeypatch.setattr(eth_quotes, "roundtrip_loss_pct", fake_rt)
+    key = Account.create().key.hex()
+    notes = []
+
+    class C(FakeChain):
+        async def balance_of(self, token, owner):
+            return 0                                        # the owner sold it from the wallet
+
+    async def note(t):
+        notes.append(t)
+
+    async def body(sess):
+        tr = EthSignalTrader(S(eth_trader_mode="live", eth_private_key=key, eth_rpc_url="https://eth.test"),
+                             session_factory=lambda: _Ctx(sess), chain=C(), notify=note)
+        tok = _tok("0xbaton")
+        sess.add(tok)
+        await sess.flush()
+        sess.add(LivePosition(mode="live", account="eth", token_address="0xbaton", symbol="BATON", leader_wallet="signal:eth",
+                              leader_trade_id=1, status="open", cost_usd=35.0, tokens_raw="1000",
+                              tokens_bought_raw="1000"))
+        await sess.commit()
+        tr.chain.value = 80.0                                # past the target: would sell
+        for _ in range(3):
+            await tr.exits(sess)
+        return (await sess.execute(select(LivePosition))).scalars().one()
+
+    p = _db(body)
+    assert p.status == "failed" and p.exit_reason == "sold_outside"
+    assert sum("no longer in the wallet" in n for n in notes) == 1

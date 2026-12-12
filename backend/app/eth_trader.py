@@ -479,15 +479,38 @@ class EthSignalTrader:
             if self._seen[p.id] < 2 and not far:
                 continue                                   # two readings in a row, unless far past
             self._seen.pop(p.id, None)
+            if self.mode == "live" and await self._sold_elsewhere(session, p):
+                continue
             try:
                 await self.sell(session, p, q, reason)
                 sold += 1
             except Exception as exc:
                 log.warning("eth: sell %s failed: %s", p.symbol, exc)
+                again = p.error == str(exc)[:300]
                 p.error = str(exc)[:300]
                 await session.commit()
-                await self.notify(f"[eth] ❌ Sell ${p.symbol} failed: {str(exc)[:200]}\n{p.token_address}")
+                if not again:                              # once per new error, not every ETH_CHECK_SECONDS
+                    await self.notify(f"[eth] ❌ Sell ${p.symbol} failed: {str(exc)[:200]}\n{p.token_address}\n"
+                                      f"Retrying every {self.s.eth_check_seconds:g} s; no new message unless the "
+                                      f"error changes")
         return sold
+
+    async def _sold_elsewhere(self, session, p: LivePosition) -> bool:
+        """The wallet no longer holds the coin (sold by hand from the wallet, 2026-12-12 BATON): stop trying to sell
+        it. The position is set aside as failed, out of the P&L, since what the sale fetched is not known here."""
+        try:
+            held = await self.chain.balance_of(p.token_address, self.address)
+        except Exception:
+            return False
+        if held > 0:
+            return False
+        p.status, p.closed_at, p.exit_reason = "failed", _now(), "sold_outside"
+        p.error = "the wallet no longer holds this coin (sold outside the bot?): not counted in the P&L"
+        await session.commit()
+        log.warning("eth: %s no longer in the wallet: position set aside", p.symbol)
+        await self.notify(f"[eth] ⚠️ ${p.symbol} is no longer in the wallet (sold by hand?): the bot stopped managing it "
+                          f"and left it out of the P&L\n{p.token_address}")
+        return True
 
     async def _market_value(self, p: LivePosition) -> float | None:
         """What the tokens left are worth at the market price (DexScreener's deepest pool), or None when there is no
@@ -622,7 +645,12 @@ class EthSignalTrader:
         tip = int(await self.chain.rpc("eth_maxPriorityFeePerGas", []), 16)
         tip = max(tip, int(self.s.eth_min_priority_gwei * 1e9))   # 2026-12-12 the node suggested 7 wei
         base = int((await self.chain.rpc("eth_getBlockByNumber", ["latest", False]))["baseFeePerGas"], 16)
-        tx = {"chainId": 1, "type": 2, "nonce": nonce, "to": to, "value": value, "data": data, "gas": gas,
+        from eth_utils import to_checksum_address
+
+        # 2026-12-12 BATON: the token approval before the first live sell was refused ("invalid fields: to"): token
+        # addresses are stored lower case and the signer wants the checksummed form (the router's already was)
+        tx = {"chainId": 1, "type": 2, "nonce": nonce, "to": to_checksum_address(to), "value": value, "data": data,
+              "gas": gas,
               "maxPriorityFeePerGas": tip, "maxFeePerGas": 2 * base + tip}
         signed = self.acct.sign_transaction(tx)
         raw = "0x" + bytes(signed.raw_transaction).hex()
