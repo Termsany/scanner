@@ -1312,3 +1312,33 @@ export interface ResearchSnapshot {
 export type ResearchSnapshotOut =
   | { available: true; age_s: number; stale: boolean; snapshot: ResearchSnapshot }
   | { available: false; reason: string };
+
+/** GET /api/live/eth: the Ethereum signal trader (app/eth_trader.py). */
+export interface EthLive {
+  mode: "off" | "dry" | "live";
+  shown_mode: "dry" | "live";
+  paused: boolean;
+  address: string | null;
+  eth_balance: number | null;
+  eth_usd: number | null;
+  eth_balance_usd: number | null;
+  trade_usd: number;
+  max_open_usd: number;
+  max_daily_loss_usd: number;
+  tp_pct: number;
+  sl_pct: number;
+  max_hold_minutes: number;
+  min_score: number;
+  max_roundtrip_pct: number;
+  open: LivePositionOut[];
+  closed: LivePositionOut[];
+  failed: LivePositionOut[];
+  open_cost_usd: number;
+  open_value_usd: number | null;
+  unrealized_usd: number | null;
+  realized_usd: number;
+  realized_24h: number;
+  wins: number;
+  win_rate: number | null;
+  updated_at: string;
+}
