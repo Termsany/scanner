@@ -433,7 +433,11 @@ async def eth_live(session: Session, _: Auth) -> dict[str, Any]:
     from app.eth_trader import ACCOUNT
     from app.live import is_paused, realized_24h
 
-    s = get_settings()
+    from app import eth_settings
+
+    base = get_settings()
+    chosen = await eth_settings.stored(session)
+    s = eth_settings.effective(base, chosen)               # what the trader runs with: the owner's choices on the .env
     mode = (s.eth_trader_mode or "off").lower()
     shown = mode if mode in ("dry", "live") else "dry"     # off: still show the last dry run
     rows = (await session.execute(select(LivePosition).where(
@@ -470,8 +474,34 @@ async def eth_live(session: Session, _: Auth) -> dict[str, Any]:
         "realized_usd": sum(p["pnl_usd"] or 0 for p in closed),
         "realized_24h": await realized_24h(session, shown, ACCOUNT),
         "wins": len(wins), "win_rate": len(wins) / len(closed) if closed else None,
+        "settings": {"chosen": chosen, "defaults": eth_settings.defaults(base),
+                     "limits": {k: [lo, hi] for k, (_, lo, hi) in eth_settings.FIELDS.items()}},
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
+
+
+class EthSettingsIn(StrictIn):
+    """None = the server's default (.env) for that field."""
+    trade_usd: float | None = None
+    max_open_usd: float | None = None
+    max_daily_loss_usd: float | None = None
+    tp_pct: float | None = None
+    sl_pct: float | None = None
+
+
+@router.post("/eth/settings")
+async def eth_settings_save(body: EthSettingsIn, request: Request, session: Session, _: Auth) -> dict[str, Any]:
+    """Change the Ethereum trader's size, limits, target and stop; the worker picks them up within a step."""
+    from app import eth_settings
+
+    try:
+        chosen = eth_settings.check(body.model_dump(), get_settings())
+    except eth_settings.SettingsError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await eth_settings.save(session, chosen, actor=await _actor(session, request), ip=_ip(request))
+    await session.commit()
+    return {"ok": True, "chosen": chosen,
+            "effective": {**eth_settings.defaults(get_settings()), **chosen}}
 
 
 @router.get("/holdings")

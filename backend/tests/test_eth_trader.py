@@ -434,3 +434,28 @@ def test_stop_is_held_while_the_quote_is_far_under_the_market(monkeypatch):
         c.value, c.px = 30.0, 0.03
     statuses, _, _ = run([dip, dip])
     assert statuses == ["open", "closed"]
+
+
+def test_dashboard_settings_apply_on_the_next_step():
+    import json
+
+    from app.models import TrackerCursor
+
+    async def body(sess):
+        tr = EthSignalTrader(S(eth_trade_usd=35.0, eth_tp_pct=50.0, eth_sl_pct=-25.0), session_factory=lambda: _Ctx(sess),
+                             chain=FakeChain(), notify=lambda t: asyncio.sleep(0))
+        await tr.load_settings(sess)
+        before = (tr.s.eth_trade_usd, tr.s.eth_tp_pct, tr.s.eth_sl_pct)
+        sess.add(TrackerCursor(key="eth:settings", value=json.dumps({"trade_usd": 80, "sl_pct": -15, "tp_pct": 9999})))
+        await sess.commit()
+        await tr.load_settings(sess)
+        after = (tr.s.eth_trade_usd, tr.s.eth_tp_pct, tr.s.eth_sl_pct, tr.base.eth_trade_usd)
+        (await sess.get(TrackerCursor, "eth:settings")).value = "{}"
+        await sess.commit()
+        await tr.load_settings(sess)
+        return before, after, tr.s.eth_trade_usd
+
+    before, after, reset = _db(body)
+    assert before == (35.0, 50.0, -25.0)
+    assert after == (80.0, 50.0, -15.0, 35.0)        # an out-of-range stored TP is ignored: the default stays
+    assert reset == 35.0

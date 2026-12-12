@@ -1,12 +1,12 @@
 "use client";
 
-import { Activity, AlertTriangle, ExternalLink, History } from "lucide-react";
+import { Activity, AlertTriangle, ExternalLink, History, SlidersHorizontal } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
 import { Badge, Empty, Panel, Segmented, StatTile } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
 import { ago } from "@/lib/format";
-import type { EthLive, LivePositionOut } from "@/lib/types";
+import type { EthLive, EthSettingKey, LivePositionOut } from "@/lib/types";
 
 /** The open trades are valued at a real KyberSwap sell quote, cached ~20 s on the server: no need to poll faster. */
 const REFRESH_MS = 10_000;
@@ -70,6 +70,79 @@ const REASON: Record<string, { label: string; tone: "mint" | "bear" | "gold" | "
 };
 
 type Filter = "all" | "wins" | "losses";
+
+const SETTINGS: { key: EthSettingKey; label: string; unit: string; hint: string }[] = [
+  { key: "trade_usd", label: "Per trade", unit: "$", hint: "each buy" },
+  { key: "max_open_usd", label: "Capital (max open)", unit: "$", hint: "all open trades together" },
+  { key: "max_daily_loss_usd", label: "Daily loss limit", unit: "$", hint: "no new buys past it (24 h)" },
+  { key: "tp_pct", label: "Take profit", unit: "%", hint: "sell at +this %" },
+  { key: "sl_pct", label: "Stop loss", unit: "%", hint: "sell at this % (negative)" },
+];
+
+/** The trader's size, limits, target and stop. An empty box = the server's default. Applies within ~20 s, open
+ * trades included (their target and stop). */
+function SettingsPanel({ data, password, onSaved }: { data: EthLive; password: string; onSaved: () => Promise<void> }) {
+  const fromData = () => Object.fromEntries(SETTINGS.map(({ key }) => [key, data.settings.chosen[key] != null
+    ? String(data.settings.chosen[key]) : ""])) as Record<EthSettingKey, string>;
+  const [form, setForm] = useState<Record<EthSettingKey, string>>(fromData);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const box = "num w-28 rounded-md border border-line bg-carbon px-2 py-1.5 text-sm text-ink outline-none focus:border-gold/70";
+
+  async function save(reset = false) {
+    const body: Partial<Record<EthSettingKey, number | null>> = {};
+    for (const { key, label } of SETTINGS) {
+      const raw = reset ? "" : form[key].trim();
+      if (raw === "") { body[key] = null; continue; }
+      const v = Number(raw);
+      const [lo, hi] = data.settings.limits[key];
+      if (!Number.isFinite(v) || v < lo || v > hi) {
+        setNote({ ok: false, text: `${label} must be between ${lo} and ${hi}.` });
+        return;
+      }
+      body[key] = v;
+    }
+    setBusy(true);
+    setNote(null);
+    try {
+      const r = await api.ethSettings(password, body);
+      setForm(Object.fromEntries(SETTINGS.map(({ key }) => [key, r.chosen[key] != null ? String(r.chosen[key]) : ""])) as Record<EthSettingKey, string>);
+      setNote({ ok: true, text: "Saved. The trader uses it within about 20 seconds." });
+      await onSaved();
+    } catch (e) {
+      setNote({ ok: false, text: e instanceof ApiError ? e.message : "Could not save." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Panel icon={<SlidersHorizontal />} title="Settings" meta="empty = default · applies to open trades too">
+      <div className="flex flex-wrap items-end gap-4">
+        {SETTINGS.map(({ key, label, unit, hint }) => (
+          <label key={key} className="flex flex-col gap-1 text-xs text-muted">
+            <span className="font-semibold text-ink">{label} ({unit})</span>
+            <input className={box} inputMode="decimal" value={form[key]}
+              placeholder={`${data.settings.defaults[key]} (default)`}
+              onChange={(e) => setForm({ ...form, [key]: e.target.value })} />
+            <span className="text-faint">{hint}</span>
+          </label>
+        ))}
+      </div>
+      <div className="mt-4 flex flex-wrap items-center gap-2 text-sm">
+        <button disabled={busy} onClick={() => save()}
+          className="rounded-md bg-gold px-3 py-1.5 font-semibold text-carbon hover:brightness-110 disabled:opacity-50">
+          Save settings
+        </button>
+        <button disabled={busy} onClick={() => save(true)}
+          className="rounded-md border border-line px-3 py-1.5 text-muted disabled:opacity-50">
+          Back to defaults
+        </button>
+        {note && <span className={note.ok ? "text-bull" : "text-bear"}>{note.text}</span>}
+      </div>
+    </Panel>
+  );
+}
 
 /** The Ethereum signal trader on the Live page: wallet, limits, open trades at a real sell quote, and history. */
 export function EthLivePanel({ password, now }: { password: string; now: number }) {
@@ -146,6 +219,8 @@ export function EthLivePanel({ password, now }: { password: string; now: number 
             sub={`≈ ${money(data.eth_balance_usd)}${data.eth_usd ? ` · ETH ${money(data.eth_usd)}` : ""}`} />
         )}
       </section>
+
+      <SettingsPanel data={data} password={password} onSaved={() => load()} />
 
       <Panel icon={<Activity />} title={`Open trades · ${data.open.length}`}
         meta="valued at a real sell quote (KyberSwap, after gas)" flush>
