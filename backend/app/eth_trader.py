@@ -184,6 +184,41 @@ class EthSignalTrader:
         async with self.Session() as session:
             await self.entries(session)
             await self.exits(session)
+            await self.beat(session)
+        await self.maybe_report()
+
+    async def beat(self, session) -> None:
+        """Heartbeat for deploy/monitor/watchdog.py (2026-12-03..08 the trader stood still for days unnoticed), and the
+        wallet it trades from (only the public address), so the watchdog can check its ETH."""
+        from app.live import HEARTBEAT, PUBKEY, _key, _put
+
+        await _put(session, _key(HEARTBEAT, ACCOUNT), _now().isoformat())
+        if self.address:
+            await _put(session, _key(PUBKEY, ACCOUNT), self.address)
+        await session.commit()
+
+    async def maybe_report(self) -> bool:
+        """Once a day, from ETH_REPORT_HOUR_UTC on: the live-vs-paper report (app/eth_report.py) on Telegram."""
+        if not self.s.eth_report_enabled:
+            return False
+        now = _now()
+        if now.hour < self.s.eth_report_hour_utc:
+            return False
+        from app import eth_report
+
+        today = now.date().isoformat()
+        async with self.Session() as session:
+            row = await session.get(TrackerCursor, eth_report.CURSOR)
+            if row is not None and row.value >= today:
+                return False
+            if row is None:
+                session.add(TrackerCursor(key=eth_report.CURSOR, value=today))
+            else:
+                row.value = today
+            await session.commit()                 # at most once a day, even if sending fails
+            text = await eth_report.daily_report(session, self.mode, now)
+        await self.notify(text)
+        return True
 
     # ---- entries --------------------------------------------------------------------------------------------
     async def _cursor(self, session, current: int) -> int | None:

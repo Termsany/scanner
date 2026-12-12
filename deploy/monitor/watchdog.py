@@ -30,6 +30,8 @@ SCANNER_MAX_MIN = 20
 RESEARCH_WORKER_MAX_MIN = 5     # the research worker writes its database heartbeat about once a minute
 RESEARCH_PUBLISHER_MAX_MIN = 8  # the scanner publisher's metrics, copied by the worker with that heartbeat
 LOW_SOL = float(os.environ.get("WATCHDOG_LOW_SOL", "0.03"))
+LOW_ETH = float(os.environ.get("WATCHDOG_LOW_ETH", "0.02"))   # a $35 buy plus gas, at ETH ~$1,500
+ETH_BEHIND_MIN = 15            # an Ethereum signal the trader hasn't looked at this long: it stopped taking signals
 DISK_MAX_PCT = 85
 BACKUP_MAX_HOURS = 27
 REPEAT_HOURS = 6
@@ -141,6 +143,7 @@ def checks() -> dict[str, str]:
                         if sol < LOW_SOL:
                             bad[f"sol:{name}"] = (f"Wallet of [{name}] has only {sol:.4f} SOL: buys stop and sells "
                                                   f"may fail without fees")
+            bad.update(eth_checks(beats, pubkeys))
             last = sql("select coalesce(max(finished_at)::text,'') from scanner_runs")
             if last and last[0][0] and age_min(last[0][0]) > SCANNER_MAX_MIN:
                 bad["scanner"] = f"Scanner has not finished a cycle for {age_min(last[0][0]):.0f} min"
@@ -180,6 +183,42 @@ def checks() -> dict[str, str]:
         bad["backup"] = "No database backup has run yet"
     except Exception as e:  # noqa: BLE001
         bad["backup"] = f"Can't read the backup status: {type(e).__name__}"
+    return bad
+
+
+def eth_checks(beats: dict[str, str], pubkeys: dict[str, str]) -> dict[str, str]:
+    """The Ethereum signal trader (app/eth_trader.py), when ETH_TRADER_MODE is dry or live: still stepping, not behind
+    on signals (2026-12-03..08 it stood still for days unnoticed), and ETH left in its wallet."""
+    mode = CFG.get("ETH_TRADER_MODE", "off").lower()
+    if mode not in ("dry", "live"):
+        return {}
+    min_score = int(CFG.get("ETH_MIN_SCORE", "80") or 80)
+    rows = sql("select count(*), coalesce(min(s.created_at)::text,'') from signals s join tokens t on t.id = s.token_id "
+               "where t.chain = 'ethereum' and s.score >= %d and s.id > coalesce((select value::bigint from "
+               "tracker_cursors where key = 'eth:signals'), 2147483647) and s.created_at < now() - interval '%d minutes'"
+               % (min_score, ETH_BEHIND_MIN))
+    behind, oldest = (int(rows[0][0]), rows[0][1]) if rows else (0, "")
+    balance = None
+    pub = pubkeys.get("eth")
+    if mode == "live" and pub and CFG.get("ETH_RPC_URL"):
+        code, body = http(CFG["ETH_RPC_URL"], {"jsonrpc": "2.0", "id": 1, "method": "eth_getBalance",
+                                               "params": [pub, "latest"]})
+        if code == 200:
+            balance = int(json.loads(body).get("result") or "0x0", 16) / 1e18
+    return eth_problems(mode, beats.get("eth"), behind, oldest, balance)
+
+
+def eth_problems(mode: str, beat: str | None, behind: int, oldest: str, balance: float | None) -> dict[str, str]:
+    bad: dict[str, str] = {}
+    if beat is None or age_min(beat) > HEARTBEAT_MAX_MIN:
+        when = "never" if beat is None else f"{age_min(beat):.0f} min ago"
+        bad["beat:eth"] = f"Ethereum signal trader ({mode}) stopped (last step: {when})"
+    if behind:
+        bad["eth:behind"] = (f"Ethereum signal trader ({mode}) is not taking signals: {behind} not looked at, the "
+                             f"oldest {age_min(oldest):.0f} min ago" if oldest else
+                             f"Ethereum signal trader ({mode}) is not taking signals ({behind} waiting)")
+    if balance is not None and balance < LOW_ETH:
+        bad["eth:low"] = f"Ethereum trader wallet has only {balance:.4f} ETH: buys fail without it"
     return bad
 
 

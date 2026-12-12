@@ -154,6 +154,9 @@ class Settings(BaseSettings):
     eth_usd_sane_min: float = 200.0               # an ETH price outside this range is a broken quote: no trade
     eth_usd_sane_max: float = 100_000.0
     eth_check_seconds: float = 20.0
+    # daily Telegram report, each trade next to the same signal_eth_rt paper trade (app/eth_report.py); 6 UTC = 8:00 Cairo
+    eth_report_enabled: bool = True
+    eth_report_hour_utc: int = 6
     paper_eth_quotes: bool = True             # signal_eth_rt asks KyberSwap for a round-trip quote before each entry
     paper_no_price_minutes: int = 60            # no market price this long: close at last known price
     # wallet_mirror copies these tracked wallets (buy with them, sell the same share when they sell).
