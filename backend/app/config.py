@@ -152,6 +152,10 @@ class Settings(BaseSettings):
     eth_router_allowlist: list[str] = Field(default_factory=lambda: ["0x6131b5fae19ea4f9d964eac0408e4408b66337b5"])
     # Unknown is not safe: no honeypot verdict from the security APIs -> no real-money buy (false: old behaviour)
     eth_require_known_security: bool = True
+    # skip a coin whose creator / owner can move anyone's coins with no approval (transferFrom simulated with eth_call):
+    # 2026-12-12 a copycat CALYPSO took the bot's coins a minute after the buy; 12 of 35 coins the signal_eth_rt paper
+    # traded have that backdoor, and their creators had used it on 10 to 70 wallets each
+    eth_skip_takeable: bool = True
     eth_usd_sane_min: float = 200.0               # an ETH price outside this range is a broken quote: no trade
     eth_usd_sane_max: float = 100_000.0
     eth_check_seconds: float = 20.0
