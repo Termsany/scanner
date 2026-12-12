@@ -208,6 +208,13 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  ethTradeTargets: (password: string, id: number, body: { tp_pct: number | null; sl_pct: number | null }) =>
+    request<{ ok: boolean; tp_pct: number; sl_pct: number }>(`/api/live/eth/positions/${id}/targets`, {
+      method: "POST",
+      ...adm(password),
+      body: JSON.stringify(body),
+    }),
+
   ethExtras: (password: string, signal?: AbortSignal) =>
     request<{ extras: EthExtra[] }>("/api/live/eth/extras", { ...adm(password), signal }),
 

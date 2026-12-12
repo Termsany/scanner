@@ -520,6 +520,9 @@ export interface LivePositionOut {
   tp_price?: number | null;
   sl_price?: number | null;
   exit_price?: number | null;
+  tp_pct?: number;                // Ethereum trader: this trade's target / stop (% of cost), and the ones set for it alone
+  sl_pct?: number;
+  own_targets?: { tp_pct?: number; sl_pct?: number };
 }
 
 export interface LeaderTrade {

@@ -472,7 +472,7 @@ async def eth_live(session: Session, _: Auth) -> dict[str, Any]:
     from app.eth_trader import ACCOUNT
     from app.live import is_paused, realized_24h
 
-    from app import eth_settings
+    from app import eth_settings, eth_targets
 
     base = get_settings()
     chosen = await eth_settings.stored(session)
@@ -496,8 +496,12 @@ async def eth_live(session: Session, _: Auth) -> dict[str, Any]:
     marked = [p for p in opened if p["value_usd"] is not None]
     shown_rows = opened + closed
     decs = await eth_decimals([p["token_address"] for p in shown_rows]) if shown_rows else {}
+    own = await eth_targets.stored(session) if opened else {}
     for p in shown_rows:
-        eth_prices(p, decs.get(p["token_address"].lower()), s.eth_tp_pct, s.eth_sl_pct)
+        tp, sl = eth_targets.levels(p["id"], own, s.eth_tp_pct, s.eth_sl_pct)
+        p["tp_pct"], p["sl_pct"] = tp, sl
+        p["own_targets"] = own.get(p["id"]) or {}           # set for this trade on the dashboard; else the general ones
+        eth_prices(p, decs.get(p["token_address"].lower()), tp, sl)
 
     address = eth_address() if mode == "live" else None
     wallet = (await _cached("eth:wallet:" + address, ETH_WALLET_TTL, lambda: eth_wallet(address)) or {}) if address else {}
@@ -545,6 +549,36 @@ async def eth_settings_save(body: EthSettingsIn, request: Request, session: Sess
     await session.commit()
     return {"ok": True, "chosen": chosen,
             "effective": {**eth_settings.defaults(get_settings()), **chosen}}
+
+
+class EthTargetsIn(StrictIn):
+    """% of the trade's cost; None = the general setting."""
+    tp_pct: float | None = None
+    sl_pct: float | None = None
+
+
+@router.post("/eth/positions/{position_id}/targets")
+async def eth_targets_save(position_id: int, body: EthTargetsIn, request: Request, session: Session,
+                           _: Auth) -> dict[str, Any]:
+    """A take profit and a stop for this one open trade; the trader uses them on its next check (~20 s)."""
+    from app import eth_settings, eth_targets
+    from app.eth_trader import ACCOUNT
+    from app.users import audit
+
+    p = await session.get(LivePosition, position_id)
+    if p is None or p.account != ACCOUNT or p.status not in ("open", "pending"):
+        raise HTTPException(404, "No such open Ethereum trade")
+    s = eth_settings.effective(get_settings(), await eth_settings.stored(session))
+    try:
+        chosen = eth_targets.check(body.tp_pct, body.sl_pct, s.eth_tp_pct, s.eth_sl_pct)
+    except eth_targets.TargetError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await eth_targets.save(session, p.id, chosen)
+    await audit(session, await _actor(session, request), "eth_trade_targets", p.symbol or str(p.id),
+                {"position": p.id, **body.model_dump()}, _ip(request))
+    await session.commit()
+    tp, sl = eth_targets.levels(p.id, {p.id: chosen}, s.eth_tp_pct, s.eth_sl_pct)
+    return {"ok": True, "own_targets": chosen, "tp_pct": tp, "sl_pct": sl}
 
 
 async def eth_extras_scan(positions: list[LivePosition], address: str) -> list[dict[str, Any]]:

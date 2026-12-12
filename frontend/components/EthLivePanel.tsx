@@ -4,6 +4,7 @@ import { Activity, AlertTriangle, ExternalLink, History, SlidersHorizontal } fro
 import { useCallback, useEffect, useState } from "react";
 
 import { EthExtrasPanel } from "@/components/EthExtrasPanel";
+import { EthTradeTargets } from "@/components/EthTradeTargets";
 import { Badge, Empty, Panel, Segmented, StatTile } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
 import { ago, price } from "@/lib/format";
@@ -258,8 +259,7 @@ export function EthLivePanel({ password, now }: { password: string; now: number 
                         {price(p.price_now)}
                       </td>
                       <td className="num text-right text-xs">
-                        <div className="text-bull">TP {price(p.tp_price)}</div>
-                        <div className="text-bear">SL {price(p.sl_price)}</div>
+                        <EthTradeTargets p={p} password={password} onSaved={() => load()} />
                       </td>
                       <td className="num text-right">{money(p.cost_usd)}</td>
                       <td className="num text-right">{money(p.value_usd)}</td>
