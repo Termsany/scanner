@@ -725,3 +725,54 @@ def test_trade_target_checks():
         with pytest.raises(TargetError):
             check(tp, sl, 50, -35)
     assert levels(7, {7: {"sl_pct": -10.0}}, 50, -35) == (50, -10.0) and levels(8, {}, 50, -35) == (50, -35)
+
+
+def test_a_coin_sold_by_hand_is_closed_from_that_sale(monkeypatch):
+    """2026-12-12 ASTERINU: the owner sold the bot's coins together with his own (3x as many) while the trade was
+    short of target and stop. The trader notices on its next passes and books its share of that sale."""
+    from eth_account import Account
+
+    async def fake_rt(token, usd):
+        return 1.0
+    monkeypatch.setattr(eth_quotes, "roundtrip_loss_pct", fake_rt)
+    key = Account.create().key.hex()
+    notes = []
+    held = {"n": 1000}
+
+    class C(FakeChain):
+        async def balance_of(self, token, owner):
+            return held["n"]
+
+        async def rpc(self, method, params):
+            q = params[0]
+            if q.get("category") == ["erc20"]:
+                return {"transfers": [{"hash": "0xBUYFILL", "rawContract": {"value": hex(1000)}},
+                                      {"hash": "0xHAND", "rawContract": {"value": hex(4000)},
+                                       "metadata": {"blockTimestamp": "2026-12-12T20:18:59.000Z"}}]}
+            return {"transfers": [{"hash": "0xHAND", "value": 0.1}, {"hash": "0xOTHER", "value": 5}]}
+
+    async def note(t):
+        notes.append(t)
+
+    async def body(sess):
+        tr = EthSignalTrader(S(eth_trader_mode="live", eth_private_key=key, eth_rpc_url="https://eth.test"),
+                             session_factory=lambda: _Ctx(sess), chain=C(), notify=note)
+        sess.add(LivePosition(mode="live", account="eth", token_address="0xaster", symbol="ASTER", leader_wallet="signal:eth",
+                              leader_trade_id=1, status="open", cost_usd=35.0, tokens_raw="1000",
+                              tokens_bought_raw="1000", buy_signature="0xBUYFILL", fills=[]))
+        await sess.commit()
+        tr.chain.value = 55.0                                # +10%: nothing to do
+        await tr.exits(sess)
+        held["n"] = 0                                        # sold from the wallet
+        await tr.exits(sess)
+        one = (await sess.execute(select(LivePosition))).scalars().one().status
+        await tr.exits(sess)
+        return one, (await sess.execute(select(LivePosition))).scalars().one()
+
+    one, p = _db(body)
+    assert one == "open"                                     # never on one empty reading
+    assert p.status == "closed" and p.exit_reason == "manual" and p.tokens_raw == "0"
+    assert abs(p.proceeds_usd - 50.0) < 1e-9 and abs(p.pnl_usd - 15.0) < 1e-9      # 1/4 of 0.1 ETH at $2,000
+    assert p.fills[-1]["sig"] == "0xhand" and p.fills[-1]["share"] == 0.25
+    assert p.closed_at.isoformat().startswith("2026-12-12T20:18:59")
+    assert sum("sold from the wallet by hand" in n and "+15.00" in n for n in notes) == 1

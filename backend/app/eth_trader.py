@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
@@ -178,6 +178,7 @@ class EthSignalTrader:
         self._seen: dict[int, int] = {}          # position id -> readings in a row past the target / stop
         self._held: dict[int, Any] = {}          # position id -> when the sell-quote guard first held its sale
         self._released: set[int] = set()         # ... and those it has let go after ETH_GUARD_MAX_MINUTES
+        self._gone: dict[int, int] = {}          # position id -> readings in a row with the coin gone from the wallet
 
     @property
     def address(self) -> str | None:
@@ -448,6 +449,10 @@ class EthSignalTrader:
         own = await eth_targets.stored(session) if rows else {}   # a trade's own target / stop, set on the dashboard
         for p in rows:
             tp, sl = eth_targets.levels(p.id, own, self.s.eth_tp_pct, self.s.eth_sl_pct)
+            # 2026-12-12 ASTERINU: sold by hand while short of target and stop, so the check at sale time never ran
+            # and the trade sat "open" with an empty wallet: the balance is checked on every pass
+            if self.mode == "live" and await self._sold_elsewhere(session, p):
+                continue
             age = _now() - _utc(p.opened_at)
             q = await self.chain.route(p.token_address, NATIVE, int(p.tokens_raw))
             if q is None:
@@ -482,8 +487,6 @@ class EthSignalTrader:
             if self._seen[p.id] < 2 and not far:
                 continue                                   # two readings in a row, unless far past
             self._seen.pop(p.id, None)
-            if self.mode == "live" and await self._sold_elsewhere(session, p):
-                continue
             try:
                 await self.sell(session, p, q, reason)
                 sold += 1
@@ -499,21 +502,69 @@ class EthSignalTrader:
         return sold
 
     async def _sold_elsewhere(self, session, p: LivePosition) -> bool:
-        """The wallet no longer holds the coin (sold by hand from the wallet, 2026-12-12 BATON): stop trying to sell
-        it. The position is set aside as failed, out of the P&L, since what the sale fetched is not known here."""
+        """The wallet no longer holds the coin: the owner sold it from the wallet (2026-12-12 BATON, ASTERINU). The
+        trade is closed from that sale (its share of the ETH the sale brought in, when the owner's own coins went in
+        the same sale) and the bot stops managing it. Two empty readings in a row, never one. When the sale can't be
+        found, the trade is set aside as failed, out of the P&L."""
         try:
             held = await self.chain.balance_of(p.token_address, self.address)
         except Exception:
             return False
         if held > 0:
+            self._gone.pop(p.id, None)
             return False
-        p.status, p.closed_at, p.exit_reason = "failed", _now(), "sold_outside"
-        p.error = "the wallet no longer holds this coin (sold outside the bot?): not counted in the P&L"
+        self._gone[p.id] = self._gone.get(p.id, 0) + 1
+        if self._gone[p.id] < 2:
+            return False
+        self._gone.pop(p.id, None)
+        try:
+            sale = await self._hand_sale(p)
+        except Exception as exc:
+            log.info("eth: %s: no transfer history (%s)", p.symbol, str(exc)[:120])
+            sale = None
+        if sale is None:
+            p.status, p.closed_at, p.exit_reason = "failed", _now(), "sold_outside"
+            p.error = "the wallet no longer holds this coin (sold outside the bot?): not counted in the P&L"
+            await session.commit()
+            log.warning("eth: %s no longer in the wallet: position set aside", p.symbol)
+            await self.notify(f"[eth] ⚠️ ${p.symbol} is no longer in the wallet (sold by hand?): the bot stopped "
+                              f"managing it and left it out of the P&L\n{p.token_address}")
+            return True
+        h, eth, share, at = sale
+        usd = eth * await self.chain.eth_usd()
+        p.status, p.closed_at, p.exit_reason = "closed", at or _now(), "manual"
+        p.tokens_raw, p.proceeds_usd = "0", (p.proceeds_usd or 0) + usd
+        p.pnl_usd = p.proceeds_usd - p.cost_usd
+        p.fills = [*(p.fills or []), {"side": "sell", "sig": h, "eth": round(eth, 8), "usd": round(usd, 2),
+                                      "reason": "manual", "share": round(share, 4), "at": (at or _now()).isoformat(),
+                                      "note": "sold by the owner from the wallet; found on chain by the trader"}]
         await session.commit()
-        log.warning("eth: %s no longer in the wallet: position set aside", p.symbol)
-        await self.notify(f"[eth] ⚠️ ${p.symbol} is no longer in the wallet (sold by hand?): the bot stopped managing it "
-                          f"and left it out of the P&L\n{p.token_address}")
+        log.info("eth: %s sold by hand for $%.2f (P&L $%.2f, %s)", p.symbol, usd, p.pnl_usd, h)
+        await self.notify(f"[eth] ✋ ${p.symbol} was sold from the wallet by hand: the bot's part fetched "
+                          f"${usd:.2f}, P&L ${p.pnl_usd:+.2f}" + (f" ({share:.0%} of that sale)" if share < 0.999 else "")
+                          + f"\nhttps://etherscan.io/tx/{h}")
         return True
+
+    async def _hand_sale(self, p: LivePosition) -> tuple[str, float, float, datetime | None] | None:
+        """The last sale of this coin from the wallet that isn't one of the bot's: (tx, the bot's share of the ETH it
+        brought in, that share, when). From the RPC's transfer history (Alchemy alchemy_getAssetTransfers)."""
+        def transfers(**kw):
+            return self.chain.rpc("alchemy_getAssetTransfers", [{"fromBlock": "0x0", "withMetadata": True, **kw}])
+
+        mine = {str(f.get("sig") or "").lower() for f in (p.fills or [])} | {(p.buy_signature or "").lower()}
+        out = [t for t in ((await transfers(fromAddress=self.address, contractAddresses=[p.token_address],
+                                            category=["erc20"])) or {}).get("transfers", [])
+               if t["hash"].lower() not in mine]
+        if not out:
+            return None
+        h = out[-1]["hash"].lower()
+        sent = sum(int((t.get("rawContract") or {}).get("value") or "0x0", 16) for t in out if t["hash"].lower() == h)
+        got = await transfers(toAddress=self.address, category=["internal", "external"])
+        eth = sum(float(t.get("value") or 0) for t in (got or {}).get("transfers", []) if t["hash"].lower() == h)
+        share = min(1.0, int(p.tokens_raw or 0) / sent) if sent else 1.0
+        stamp = (out[-1].get("metadata") or {}).get("blockTimestamp")
+        at = datetime.fromisoformat(stamp.replace("Z", "+00:00")) if stamp else None
+        return h, eth * share, share, at
 
     async def _market_value(self, p: LivePosition) -> float | None:
         """What the tokens left are worth at the market price (DexScreener's deepest pool), or None when there is no
