@@ -7,6 +7,7 @@ import {
   TrendingUp,
   Crosshair,
   ExternalLink,
+  Gem,
   History,
   ListChecks,
   Radio,
@@ -16,6 +17,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { AdminSignIn, useAdminResume } from "@/components/AdminAuth";
 import { AppNav } from "@/components/AppNav";
+import { EthLivePanel } from "@/components/EthLivePanel";
 import { Badge, Empty, PageHeader, pageMain, Panel, RangeBar, SectionTabs, Segmented, StatTile, Toggle } from "@/components/ui";
 import { api, ApiError, SESSION } from "@/lib/api";
 import { ago, pct, price } from "@/lib/format";
@@ -484,7 +486,7 @@ function PositionRows({
   );
 }
 
-type LiveTab = "open" | "bots" | "coins" | "orders" | "history" | "wallets";
+type LiveTab = "open" | "eth" | "bots" | "coins" | "orders" | "history" | "wallets";
 
 type Peak = { price: number; at: string };
 
@@ -525,7 +527,7 @@ export function LiveView() {
   useEffect(() => {
     const read = () => {
       const h = window.location.hash.slice(1);
-      if (h === "history" || h === "wallets" || h === "open" || h === "coins" || h === "orders" || h === "bots") setTabState(h);
+      if (h === "history" || h === "wallets" || h === "open" || h === "coins" || h === "orders" || h === "bots" || h === "eth") setTabState(h);
     };
     read();
     window.addEventListener("hashchange", read);
@@ -704,6 +706,7 @@ export function LiveView() {
           <SectionTabs label="Live sections" value={tab} onChange={setTab}
             tabs={[
               { key: "open", label: `Open trades · ${openCount}`, icon: <Activity /> },
+              { key: "eth", label: "Ethereum", icon: <Gem /> },
               { key: "bots", label: "Curve bots", icon: <Bot /> },
               { key: "coins", label: "Wallet coins", icon: <Coins /> },
               { key: "orders", label: "Price orders", icon: <ListChecks /> },
@@ -716,6 +719,7 @@ export function LiveView() {
               <OpenAccount key={a.name} a={a} now={tick} busy={busy === a.name} globalPaused={data.paused} peaks={peaks}
                 onToggle={() => toggleAccount(a)} onSell={sellPosition} onTarget={setTarget} />
             ))}
+            {tab === "eth" && <EthLivePanel password={password} now={tick} />}
             {tab === "bots" && <CurveBotsPanel password={password} />}
             {tab === "coins" && <WalletCoins password={password} onSell={sellPosition} onTarget={setTarget} />}
             {tab === "orders" && <OrdersPanel password={password} accounts={data.accounts.map((a) => a.name)} now={tick} />}

@@ -867,3 +867,57 @@ def test_alert_buttons_from_wallet_coins(client, monkeypatch):
         assert ("answerCallbackQuery", {"callback_query_id": "c4", "text": "Not allowed"}) in calls
     finally:
         client.portal.call(bot.close)
+
+
+def test_live_eth_shows_the_ethereum_traders_trades(client, monkeypatch):
+    from app.api import live as live_api
+    from app.models import LivePosition
+
+    s = get_settings()
+    live_api._fails.clear()
+    live_api._cache.clear()
+    monkeypatch.setattr(s, "live_dashboard_password", "pw-eth")
+    monkeypatch.setattr(s, "eth_trader_mode", "live")
+    monkeypatch.setattr(live_api, "eth_address", lambda: "0xWALLET")
+
+    async def values(positions):
+        return {p["id"]: 50.0 for p in positions if p["symbol"] == "UP"}
+
+    async def wallet(address):
+        assert address == "0xWALLET"
+        return {"eth": 0.1, "eth_usd": 2000.0}
+
+    monkeypatch.setattr(live_api, "eth_sell_values", values)
+    monkeypatch.setattr(live_api, "eth_wallet", wallet)
+
+    async def mk():
+        async with SessionLocal() as ses:
+            for sym, status, pnl, mode in [("UP", "open", None, "live"), ("NOQ", "open", None, "live"),
+                                           ("WIN", "closed", 17.5, "live"), ("LOSS", "closed", -9.0, "live"),
+                                           ("DRY", "closed", 100.0, "dry")]:
+                ses.add(LivePosition(mode=mode, account="eth", token_address="0x" + sym, symbol=sym, leader_wallet="signal:eth",
+                                     leader_trade_id=1, status=status, cost_usd=35.0, tokens_raw="1000", pnl_usd=pnl,
+                                     closed_at=live_api.datetime.now(live_api.timezone.utc) if status == "closed" else None))
+            ses.add(LivePosition(mode="live", account="main", token_address="SOLX", symbol="SOLX", leader_wallet="L",
+                                 leader_trade_id=1, status="closed", cost_usd=20.0, tokens_raw="0", pnl_usd=5.0))
+            await ses.commit()
+
+    c = client
+    c.portal.call(mk)
+    assert c.get("/api/live/eth").status_code == 401
+    d = c.get("/api/live/eth", headers={"X-Live-Password": "pw-eth"}).json()
+    assert d["mode"] == "live" and d["address"] == "0xWALLET" and d["trade_usd"] == s.eth_trade_usd
+    assert {p["symbol"] for p in d["open"]} == {"UP", "NOQ"}
+    assert {p["symbol"] for p in d["closed"]} == {"WIN", "LOSS"}          # not the dry run, not the Solana account
+    up = next(p for p in d["open"] if p["symbol"] == "UP")
+    noq = next(p for p in d["open"] if p["symbol"] == "NOQ")
+    assert up["value_usd"] == 50.0 and abs(up["unrealized_usd"] - 15.0) < 1e-9 and abs(up["unrealized_pct"] - 300 / 7) < 1e-9
+    assert noq["value_usd"] is None and noq["unrealized_usd"] is None    # no sell quote: shown as unknown
+    assert d["open_cost_usd"] == 70.0 and d["open_value_usd"] == 50.0 and abs(d["unrealized_usd"] - 15.0) < 1e-9
+    assert d["realized_usd"] == 8.5 and d["realized_24h"] == 8.5 and d["wins"] == 1 and d["win_rate"] == 0.5
+    assert d["eth_balance"] == 0.1 and d["eth_balance_usd"] == 200.0
+    monkeypatch.setattr(s, "eth_trader_mode", "dry")
+    d = c.get("/api/live/eth", headers={"X-Live-Password": "pw-eth"}).json()
+    assert d["address"] is None and [p["symbol"] for p in d["closed"]] == ["DRY"]
+    live_api._fails.clear()
+    live_api._cache.clear()

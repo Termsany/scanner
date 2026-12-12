@@ -31,6 +31,7 @@ import type {
   TokenDetail,
   TokenQuery,
   TargetBody,
+  EthLive,
   Holdings,
   PriceOrderIn,
   PriceOrderOut,
@@ -194,6 +195,9 @@ export const api = {
     request<{ ok: boolean; reset_at: string }>(`/api/live/paper/${encodeURIComponent(strategy)}/reset`, {
       method: "POST", ...adm(password),
     }),
+
+  ethLive: (password: string, signal?: AbortSignal) =>
+    request<EthLive>("/api/live/eth", { ...adm(password), signal }),
 
   holdings: (password: string, signal?: AbortSignal) =>
     request<Holdings>("/api/live/holdings", { ...adm(password), signal }),

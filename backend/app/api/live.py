@@ -379,6 +379,101 @@ async def token_meta(http: httpx.AsyncClient, mints: list[str]) -> dict[str, dic
     return out
 
 
+# ---- Ethereum signal trader (app/eth_trader.py): its trades on the Live page ----------------------------------
+ETH_QUOTE_TTL = 20.0     # a KyberSwap sell quote per open trade: the trader itself checks every ETH_CHECK_SECONDS
+ETH_WALLET_TTL = 30.0
+
+
+def eth_address() -> str | None:
+    """The trader's public address, from ETH_PRIVATE_KEY (only the address leaves this function)."""
+    s = get_settings()
+    if not s.eth_private_key:
+        return None
+    try:
+        from eth_account import Account
+
+        return Account.from_key(s.eth_private_key.strip()).address
+    except Exception:
+        return None
+
+
+async def eth_sell_values(positions: list[dict[str, Any]]) -> dict[int, float]:
+    """{position id: what selling all its tokens fetches now, in USD after gas}, the trader's own exit quote."""
+    from app.eth_trader import NATIVE, EthChain
+
+    chain = EthChain(get_settings())
+    out: dict[int, float] = {}
+    try:
+        for p in positions:
+            q = await chain.route(p["token_address"], NATIVE, int(p["tokens_left"] or 0))
+            if q:
+                out[p["id"]] = float(q.get("amountOutUsd") or 0) - float(q.get("gasUsd") or 0)
+    finally:
+        await chain.http.aclose()
+    return out
+
+
+async def eth_wallet(address: str) -> dict[str, float]:
+    """{"eth": balance, "eth_usd": ETH price}."""
+    from app.eth_trader import EthChain
+
+    chain = EthChain(get_settings())
+    try:
+        wei = int(await chain.rpc("eth_getBalance", [address, "latest"]) or "0x0", 16)
+        return {"eth": wei / 1e18, "eth_usd": await chain.eth_usd()}
+    finally:
+        await chain.http.aclose()
+
+
+@router.get("/eth")
+async def eth_live(session: Session, _: Auth) -> dict[str, Any]:
+    """The Ethereum signal trader: its open trades valued at a real sell quote, its closed trades, wallet and limits."""
+    from sqlalchemy import select
+
+    from app.eth_trader import ACCOUNT
+    from app.live import is_paused, realized_24h
+
+    s = get_settings()
+    mode = (s.eth_trader_mode or "off").lower()
+    shown = mode if mode in ("dry", "live") else "dry"     # off: still show the last dry run
+    rows = (await session.execute(select(LivePosition).where(
+        LivePosition.account == ACCOUNT, LivePosition.mode == shown)
+        .order_by(LivePosition.opened_at.desc()).limit(300))).scalars().all()
+    opened = [_pos(p) for p in rows if p.status == "open"]
+    closed = [_pos(p) for p in rows if p.status == "closed"]
+    failed = [_pos(p) for p in rows if p.status == "failed"][:30]
+
+    ids = ",".join(str(p["id"]) for p in opened)
+    values = (await _cached("eth:sell:" + ids, ETH_QUOTE_TTL, lambda: eth_sell_values(opened)) or {}) if opened else {}
+    for p in opened:
+        v = values.get(p["id"])
+        p["value_usd"] = v
+        p["unrealized_usd"] = v + (p["proceeds_usd"] or 0) - p["cost_usd"] if v is not None else None
+        p["unrealized_pct"] = p["unrealized_usd"] / p["cost_usd"] * 100 if v is not None and p["cost_usd"] else None
+    marked = [p for p in opened if p["value_usd"] is not None]
+
+    address = eth_address() if mode == "live" else None
+    wallet = (await _cached("eth:wallet:" + address, ETH_WALLET_TTL, lambda: eth_wallet(address)) or {}) if address else {}
+    eth_bal, eth_usd = wallet.get("eth"), wallet.get("eth_usd")
+    wins = [p for p in closed if (p["pnl_usd"] or 0) > 0]
+    return {
+        "mode": mode, "shown_mode": shown, "paused": await is_paused(session), "address": address,
+        "eth_balance": eth_bal, "eth_usd": eth_usd,
+        "eth_balance_usd": eth_bal * eth_usd if eth_bal is not None and eth_usd else None,
+        "trade_usd": s.eth_trade_usd, "max_open_usd": s.eth_max_open_usd, "max_daily_loss_usd": s.eth_max_daily_loss_usd,
+        "tp_pct": s.eth_tp_pct, "sl_pct": s.eth_sl_pct, "max_hold_minutes": s.eth_max_hold_minutes,
+        "min_score": s.eth_min_score, "max_roundtrip_pct": s.eth_max_roundtrip_pct,
+        "open": opened, "closed": closed, "failed": failed,
+        "open_cost_usd": sum(p["cost_usd"] for p in opened),
+        "open_value_usd": sum(p["value_usd"] for p in marked) if marked else None,
+        "unrealized_usd": sum(p["unrealized_usd"] for p in marked) if marked else None,
+        "realized_usd": sum(p["pnl_usd"] or 0 for p in closed),
+        "realized_24h": await realized_24h(session, shown, ACCOUNT),
+        "wins": len(wins), "win_rate": len(wins) / len(closed) if closed else None,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 @router.get("/holdings")
 async def holdings(request: Request, session: Session, _: Auth) -> dict[str, Any]:
     """Every coin in each account's wallet with its value now, and the bot position (and target) it belongs to."""
