@@ -37,7 +37,8 @@ NATIVE = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
 KYBER = "https://aggregator-api.kyberswap.com/ethereum/api/v1"
 MAX_UINT = 2 ** 256 - 1
 RECEIPT_WAIT_S = 180.0
-RELAY_WAIT_S = 420.0    # Flashbots keeps a private transaction for 25 blocks (~5 min): wait for its verdict, not less
+RELAY_WAIT_S = 420.0
+PENDING_GIVE_UP_S = 900.0   # a sent buy with no receipt this long is dropped (Flashbots gives up after ~5 min)    # Flashbots keeps a private transaction for 25 blocks (~5 min): wait for its verdict, not less
 PROTECT_STATUS = "https://protect.flashbots.net/tx"
 SEND_TRIES = 2          # per relay
 SEND_RETRY_S = 1.0
@@ -215,10 +216,45 @@ class EthSignalTrader:
     async def step(self) -> None:
         async with self.Session() as session:
             await self.load_settings(session)
+            await self.reconcile(session)
             await self.entries(session)
             await self.exits(session)
             await self.beat(session)
         await self.maybe_report()
+
+    async def reconcile(self, session) -> int:
+        """Finish buys left "pending" (sent, then the worker stopped before the receipt): mined -> open with the coins
+        the wallet holds, so exits manage them; reverted, or not mined after PENDING_GIVE_UP_S -> failed."""
+        if self.mode != "live":
+            return 0
+        rows = (await session.execute(select(LivePosition).where(
+            LivePosition.account == ACCOUNT, LivePosition.mode == self.mode,
+            LivePosition.status == "pending"))).scalars().all()
+        done = 0
+        for p in rows:
+            try:
+                rec = await self.chain.rpc("eth_getTransactionReceipt", [p.buy_signature])
+                if rec and int(rec.get("status") or "0x0", 16) == 1:
+                    tokens = await self.chain.balance_of(p.token_address, self.address)
+                    if tokens <= 0:
+                        p.status, p.error = "failed", "mined, but the wallet holds none of the coin"
+                    else:
+                        p.status, p.tokens_raw, p.tokens_bought_raw = "open", str(tokens), str(tokens)
+                        p.fills = [{**(p.fills or [{}])[0], "tokens_raw": str(tokens), "reconciled": True}]
+                        await self.notify(f"[eth] ✅ Bought ${p.symbol} (recorded after a restart) for "
+                                          f"${p.cost_usd:,.2f}\n{p.token_address}\n{self._tx(p.buy_signature)}")
+                elif rec:
+                    p.status, p.error = "failed", f"transaction {p.buy_signature} reverted"
+                elif (_now() - _utc(p.opened_at)).total_seconds() > PENDING_GIVE_UP_S:
+                    p.status, p.error = "failed", f"transaction {p.buy_signature} never mined"
+                else:
+                    continue
+                await session.commit()
+                done += 1
+                log.info("eth: pending buy %s -> %s", p.symbol, p.status)
+            except Exception:
+                log.warning("eth: reconcile %s failed", p.symbol, exc_info=True)
+        return done
 
     async def load_settings(self, session) -> None:
         """Size, limits, target and stop as the owner set them on the dashboard (app/eth_settings.py), else the .env."""
@@ -318,10 +354,11 @@ class EthSignalTrader:
             return f"tax {tax:.1f}%"
         mine = [LivePosition.account == ACCOUNT, LivePosition.mode == self.mode]
         if (await session.execute(select(LivePosition.id).where(
-                LivePosition.token_address == tok.address, LivePosition.status == "open", *mine))).first():
+                LivePosition.token_address == tok.address, LivePosition.status.in_(("open", "pending")),
+                *mine))).first():
             return "already holding"
         open_cost = (await session.execute(select(func.sum(LivePosition.cost_usd)).where(
-            LivePosition.status == "open", *mine))).scalar() or 0.0
+            LivePosition.status.in_(("open", "pending")), *mine))).scalar() or 0.0
         if open_cost + self.s.eth_trade_usd > self.s.eth_max_open_usd + 1e-6:
             return f"limit: ${open_cost:,.0f} open"
         loss = await realized_24h(session, self.mode, ACCOUNT)
@@ -343,32 +380,56 @@ class EthSignalTrader:
         q = await self.chain.route(NATIVE, tok.address, wei)
         if not q or int(q.get("amountOut") or 0) <= 0:
             raise EthError("no buy route")
+        def record(h: str, quote: dict[str, Any], tokens: int, status: str) -> LivePosition:
+            gas_usd = float(quote.get("gasUsd") or 0)
+            cost = float(quote.get("amountInUsd") or self.s.eth_trade_usd) + gas_usd
+            return LivePosition(mode=self.mode, account=ACCOUNT, token_address=tok.address,
+                                symbol=(tok.symbol or "")[:60], leader_wallet=LEADER, leader_trade_id=sig.id,
+                                status=status, cost_usd=cost, sol_spent=wei / 1e18, tokens_raw=str(tokens),
+                                tokens_bought_raw=str(tokens), buy_signature=h,
+                                fills=[{"side": "buy", "sig": h, "eth": wei / 1e18, "usd": round(cost, 2),
+                                        "quoted_tokens": quote["amountOut"], "tokens_raw": str(tokens),
+                                        "gas_usd": round(gas_usd, 4), "score": sig.score, "at": _now().isoformat()}])
+
         if self.mode == "dry":
-            h, tokens = f"dry-{int(time.time() * 1000)}", int(q["amountOut"])
+            pos = record(f"dry-{int(time.time() * 1000)}", q, int(q["amountOut"]), "open")
+            session.add(pos)
         else:
             before = await self.chain.balance_of(tok.address, self.address)
+            pending: list[LivePosition] = []
+
+            async def sent(h: str) -> None:
+                # 2026-12-12 BATON: a restart while waiting for the receipt lost a bought coin (sent, never recorded).
+                # The row exists from the moment the transaction does; reconcile() finishes it after a restart.
+                pending.append(record(h, q, 0, "pending"))
+                session.add(pending[0])
+                await session.commit()
+
             try:
-                h = await self.send_swap(q, value_wei=wei)
+                h = await self.send_swap(q, value_wei=wei, on_sent=sent)
             except WouldRevert as exc:                 # 2026-12-12 ASTERINU: a route that went stale before the send
                 log.warning("eth: buy %s would revert (%s): new route, one more try", tok.symbol, str(exc)[:120])
                 await asyncio.sleep(2)
                 q = await self.chain.route(NATIVE, tok.address, wei)
                 if not q or int(q.get("amountOut") or 0) <= 0:
                     raise EthError("no buy route") from exc
-                h = await self.send_swap(q, value_wei=wei)
+                h = await self.send_swap(q, value_wei=wei, on_sent=sent)
+            except EthError as exc:
+                if pending and "reverted" in str(exc):
+                    pending[0].status, pending[0].error = "failed", str(exc)[:300]
+                    await session.commit()
+                raise                                  # not confirmed yet: the row stays pending for reconcile()
             tokens = await self.chain.balance_of(tok.address, self.address) - before
+            pos = pending[0] if pending else record(h, q, 0, "pending")
             if tokens <= 0:
+                pos.status, pos.error = "failed", f"buy {h} returned no tokens"
+                await session.commit()
                 raise EthError(f"buy {h} returned no tokens")
-        gas_usd = float(q.get("gasUsd") or 0)
-        cost = float(q.get("amountInUsd") or self.s.eth_trade_usd) + gas_usd
-        pos = LivePosition(mode=self.mode, account=ACCOUNT, token_address=tok.address, symbol=(tok.symbol or "")[:60],
-                           leader_wallet=LEADER, leader_trade_id=sig.id, status="open", cost_usd=cost,
-                           sol_spent=wei / 1e18, tokens_raw=str(tokens), tokens_bought_raw=str(tokens),
-                           buy_signature=h, fills=[{"side": "buy", "sig": h, "eth": wei / 1e18, "usd": round(cost, 2),
-                                                    "quoted_tokens": q["amountOut"], "tokens_raw": str(tokens),
-                                                    "gas_usd": round(gas_usd, 4), "score": sig.score,
-                                                    "at": _now().isoformat()}])
-        session.add(pos)
+            pos.status, pos.tokens_raw, pos.tokens_bought_raw = "open", str(tokens), str(tokens)
+            pos.fills = [{**(pos.fills or [{}])[0], "tokens_raw": str(tokens)}]
+            if not pending:
+                session.add(pos)
+        h, cost = pos.buy_signature, pos.cost_usd
         await session.commit()
         log.info("eth: BUY %s for $%.2f (%s)", tok.symbol, cost, h)
         await self.notify(f"[eth{' dry' if self.mode == 'dry' else ''}] ✅ Bought ${tok.symbol} for ${cost:,.2f} "
@@ -418,15 +479,38 @@ class EthSignalTrader:
             if self._seen[p.id] < 2 and not far:
                 continue                                   # two readings in a row, unless far past
             self._seen.pop(p.id, None)
+            if self.mode == "live" and await self._sold_elsewhere(session, p):
+                continue
             try:
                 await self.sell(session, p, q, reason)
                 sold += 1
             except Exception as exc:
                 log.warning("eth: sell %s failed: %s", p.symbol, exc)
+                again = p.error == str(exc)[:300]
                 p.error = str(exc)[:300]
                 await session.commit()
-                await self.notify(f"[eth] ❌ Sell ${p.symbol} failed: {str(exc)[:200]}\n{p.token_address}")
+                if not again:                              # once per new error, not every ETH_CHECK_SECONDS
+                    await self.notify(f"[eth] ❌ Sell ${p.symbol} failed: {str(exc)[:200]}\n{p.token_address}\n"
+                                      f"Retrying every {self.s.eth_check_seconds:g} s; no new message unless the "
+                                      f"error changes")
         return sold
+
+    async def _sold_elsewhere(self, session, p: LivePosition) -> bool:
+        """The wallet no longer holds the coin (sold by hand from the wallet, 2026-12-12 BATON): stop trying to sell
+        it. The position is set aside as failed, out of the P&L, since what the sale fetched is not known here."""
+        try:
+            held = await self.chain.balance_of(p.token_address, self.address)
+        except Exception:
+            return False
+        if held > 0:
+            return False
+        p.status, p.closed_at, p.exit_reason = "failed", _now(), "sold_outside"
+        p.error = "the wallet no longer holds this coin (sold outside the bot?): not counted in the P&L"
+        await session.commit()
+        log.warning("eth: %s no longer in the wallet: position set aside", p.symbol)
+        await self.notify(f"[eth] ⚠️ ${p.symbol} is no longer in the wallet (sold by hand?): the bot stopped managing it "
+                          f"and left it out of the P&L\n{p.token_address}")
+        return True
 
     async def _market_value(self, p: LivePosition) -> float | None:
         """What the tokens left are worth at the market price (DexScreener's deepest pool), or None when there is no
@@ -535,7 +619,7 @@ class EthSignalTrader:
             raise EthError(f"router {router[:12]} is not on ETH_ROUTER_ALLOWLIST: not signing")
         return router
 
-    async def send_swap(self, q: dict[str, Any], value_wei: int) -> str:
+    async def send_swap(self, q: dict[str, Any], value_wei: int, on_sent=None) -> str:
         """Build through the aggregator and sign, but only for an allowed router and exactly the ETH we meant to
         send (value_wei: the buy amount, 0 for a sell)."""
         built = await self.chain.build(q, self.address)
@@ -553,19 +637,26 @@ class EthSignalTrader:
                                                "value": hex(value)}, "latest"])
         except EthError as exc:
             raise WouldRevert(f"swap fails in simulation: {str(exc)[:160]}") from exc
-        return await self.send_tx(router, built["data"], value, gas)
+        return await self.send_tx(router, built["data"], value, gas, on_sent=on_sent)
 
-    async def send_tx(self, to: str, data: str, value: int, gas: int) -> str:
+    async def send_tx(self, to: str, data: str, value: int, gas: int, on_sent=None) -> str:
         """Sign an EIP-1559 transaction, send it through ETH_SEND_URL, wait for its receipt on ETH_RPC_URL."""
         nonce = int(await self.chain.rpc("eth_getTransactionCount", [self.address, "pending"]), 16)
         tip = int(await self.chain.rpc("eth_maxPriorityFeePerGas", []), 16)
         tip = max(tip, int(self.s.eth_min_priority_gwei * 1e9))   # 2026-12-12 the node suggested 7 wei
         base = int((await self.chain.rpc("eth_getBlockByNumber", ["latest", False]))["baseFeePerGas"], 16)
-        tx = {"chainId": 1, "type": 2, "nonce": nonce, "to": to, "value": value, "data": data, "gas": gas,
+        from eth_utils import to_checksum_address
+
+        # 2026-12-12 BATON: the token approval before the first live sell was refused ("invalid fields: to"): token
+        # addresses are stored lower case and the signer wants the checksummed form (the router's already was)
+        tx = {"chainId": 1, "type": 2, "nonce": nonce, "to": to_checksum_address(to), "value": value, "data": data,
+              "gas": gas,
               "maxPriorityFeePerGas": tip, "maxFeePerGas": 2 * base + tip}
         signed = self.acct.sign_transaction(tx)
         raw = "0x" + bytes(signed.raw_transaction).hex()
         h = await self._send_raw(raw, "0x" + bytes(signed.hash).hex())
+        if on_sent is not None:
+            await on_sent(h)
         t0 = time.monotonic()
         status = None
         while True:
