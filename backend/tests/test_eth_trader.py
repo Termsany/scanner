@@ -357,3 +357,80 @@ def test_send_retries_then_falls_back_to_another_private_relay(monkeypatch):
     with pytest.raises(EthError, match="failed everywhere"):
         asyncio.run(trader(chain).send_tx("0x" + "11" * 20, "0x", 0, 21000))
     assert "https://public.test" not in {u for u, _ in sends}
+
+
+def test_stop_is_held_while_the_quote_is_far_under_the_market(monkeypatch):
+    """2026-12-02 BUFFETT: a -96% sell quote on a coin still trading normally. A quote under half of the market value
+    (DexScreener) doesn't sell; a real crash (the market agrees, or the pool is pulled) does; a disagreement that lasts
+    ETH_GUARD_MAX_MINUTES sells anyway."""
+    from datetime import datetime, timedelta, timezone
+
+    from app import eth_trader
+
+    async def fake_rt(token, usd):
+        return 1.0
+    monkeypatch.setattr(eth_quotes, "roundtrip_loss_pct", fake_rt)
+    clock = [datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)]
+    monkeypatch.setattr(eth_trader, "_now", lambda: clock[0])
+
+    class MarketChain(FakeChain):
+        def __init__(self):
+            super().__init__()
+            self.px, self.liq = 0.05, 300_000.0          # 1,000 tokens (0 decimals) at $0.05: worth $50
+
+        async def market(self, token):
+            return (self.px, self.liq) if self.px else None
+
+        async def decimals(self, token):
+            return 0
+
+    def run(steps):
+        chain, notes = MarketChain(), []
+
+        async def note(t):
+            notes.append(t)
+
+        async def body(sess):
+            tr = EthSignalTrader(S(eth_guard_max_minutes=60), session_factory=lambda: _Ctx(sess), chain=chain,
+                                 notify=note)
+            await _setup(sess, tr, [_tok("0xbuff")])
+            await tr.entries(sess)
+            out = []
+            for step in steps:
+                step(chain)
+                await tr.exits(sess)
+                out.append((await sess.execute(select(LivePosition))).scalars().one().status)
+            return out, (await sess.execute(select(LivePosition))).scalars().one()
+        return (*_db(body), notes)
+
+    def broken(c):
+        c.value = 2.0                                     # quote: $2 for tokens the market values at $50
+
+    def later(minutes):
+        def step(c):
+            broken(c)
+            clock[0] = clock[0] + timedelta(minutes=minutes)
+        return step
+
+    # a broken quote: held reading after reading, one notice; sold only once it has lasted an hour
+    statuses, p, notes = run([broken, broken, broken, later(30), later(31), broken])
+    assert statuses[:5] == ["open"] * 5 and statuses[5] == "closed" and p.exit_reason == "stop_loss"
+    assert sum("🛡" in n for n in notes) == 1 and any("selling anyway" in n for n in notes)
+
+    # a real crash: the market price falls with the quote -> the usual two readings
+    def crash(c):
+        c.value, c.px = 2.0, 0.002
+    statuses, p, _ = run([crash, crash])
+    assert statuses == ["open", "closed"] and p.exit_reason == "stop_loss"
+
+    # the pool pulled (thin liquidity): no trusted market price -> sold as before
+    def rug(c):
+        c.value, c.liq = 2.0, 40.0
+    statuses, p, _ = run([rug, rug])
+    assert statuses == ["open", "closed"]
+
+    # a normal stop (quote and market agree at -40%) is not held
+    def dip(c):
+        c.value, c.px = 30.0, 0.03
+    statuses, _, _ = run([dip, dip])
+    assert statuses == ["open", "closed"]

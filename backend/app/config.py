@@ -154,6 +154,9 @@ class Settings(BaseSettings):
     eth_usd_sane_min: float = 200.0               # an ETH price outside this range is a broken quote: no trade
     eth_usd_sane_max: float = 100_000.0
     eth_check_seconds: float = 20.0
+    # no stop / time sale on a KyberSwap quote under this share of the market value (DexScreener), for up to this long
+    eth_guard_ratio: float = 0.5
+    eth_guard_max_minutes: float = 60.0
     # daily Telegram report, each trade next to the same signal_eth_rt paper trade (app/eth_report.py); 6 UTC = 8:00 Cairo
     eth_report_enabled: bool = True
     eth_report_hour_utc: int = 6
