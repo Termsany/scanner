@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 from sqlalchemy import func, select
 
+from app import eth_targets
 from app.config import Settings, get_settings
 from app.models import Chain, LivePosition, Signal, Token, TrackerCursor
 
@@ -444,7 +445,9 @@ class EthSignalTrader:
             LivePosition.account == ACCOUNT, LivePosition.mode == self.mode,
             LivePosition.status == "open"))).scalars().all()
         sold = 0
+        own = await eth_targets.stored(session) if rows else {}   # a trade's own target / stop, set on the dashboard
         for p in rows:
+            tp, sl = eth_targets.levels(p.id, own, self.s.eth_tp_pct, self.s.eth_sl_pct)
             age = _now() - _utc(p.opened_at)
             q = await self.chain.route(p.token_address, NATIVE, int(p.tokens_raw))
             if q is None:
@@ -454,9 +457,9 @@ class EthSignalTrader:
             value = float(q.get("amountOutUsd") or 0) - float(q.get("gasUsd") or 0)
             pct = ((value + (p.proceeds_usd or 0)) / p.cost_usd - 1) * 100 if p.cost_usd else 0.0
             reason, far = None, False
-            if pct >= self.s.eth_tp_pct:
-                reason, far = "take_profit", pct >= self.s.eth_tp_pct * 1.5
-            elif pct <= self.s.eth_sl_pct:
+            if pct >= tp:
+                reason, far = "take_profit", pct >= tp * 1.5
+            elif pct <= sl:
                 reason = "stop_loss"                      # never on one reading (two in a row)
             elif age >= timedelta(minutes=self.s.eth_max_hold_minutes):
                 reason, far = "max_hold", True

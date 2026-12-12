@@ -397,6 +397,45 @@ def eth_address() -> str | None:
         return None
 
 
+_eth_decimals: dict[str, int] = {}     # never changes for a token
+
+
+async def eth_decimals(tokens: list[str]) -> dict[str, int]:
+    """{token: decimals} from each token contract (cached for good)."""
+    from app.eth_trader import EthChain
+
+    need = [t for t in {t.lower() for t in tokens} if t not in _eth_decimals]
+    if need:
+        chain = EthChain(get_settings())
+        try:
+            for t in need:
+                try:
+                    _eth_decimals[t] = int(await chain.rpc("eth_call", [{"to": t, "data": "0x313ce567"}, "latest"]), 16)
+                except Exception:
+                    continue
+        finally:
+            await chain.http.aclose()
+    return {t: _eth_decimals[t.lower()] for t in tokens if t.lower() in _eth_decimals}
+
+
+def eth_prices(p: dict[str, Any], decimals: int | None, tp_pct: float, sl_pct: float) -> None:
+    """USD per token: what we paid (cost incl. gas / coins bought), what a sale fetches now, where the target and the
+    stop trigger (the trader compares value incl. gas to cost), and what the sale fetched for a closed trade."""
+    p["entry_price"] = p["price_now"] = p["exit_price"] = p["tp_price"] = p["sl_price"] = None
+    if decimals is None:
+        return
+    bought = int(p["tokens_bought"] or 0) / 10 ** decimals
+    left = int(p["tokens_left"] or 0) / 10 ** decimals
+    if bought > 0 and p["cost_usd"]:
+        p["entry_price"] = p["cost_usd"] / bought
+        p["tp_price"] = p["entry_price"] * (1 + tp_pct / 100)
+        p["sl_price"] = p["entry_price"] * (1 + sl_pct / 100)
+    if left > 0 and p.get("value_usd") is not None:
+        p["price_now"] = p["value_usd"] / left
+    if p["status"] == "closed" and bought > 0 and p["proceeds_usd"] is not None:
+        p["exit_price"] = p["proceeds_usd"] / bought
+
+
 async def eth_sell_values(positions: list[dict[str, Any]]) -> dict[int, float]:
     """{position id: what selling all its tokens fetches now, in USD after gas}, the trader's own exit quote."""
     from app.eth_trader import NATIVE, EthChain
@@ -433,7 +472,7 @@ async def eth_live(session: Session, _: Auth) -> dict[str, Any]:
     from app.eth_trader import ACCOUNT
     from app.live import is_paused, realized_24h
 
-    from app import eth_settings
+    from app import eth_settings, eth_targets
 
     base = get_settings()
     chosen = await eth_settings.stored(session)
@@ -455,6 +494,14 @@ async def eth_live(session: Session, _: Auth) -> dict[str, Any]:
         p["unrealized_usd"] = v + (p["proceeds_usd"] or 0) - p["cost_usd"] if v is not None else None
         p["unrealized_pct"] = p["unrealized_usd"] / p["cost_usd"] * 100 if v is not None and p["cost_usd"] else None
     marked = [p for p in opened if p["value_usd"] is not None]
+    shown_rows = opened + closed
+    decs = await eth_decimals([p["token_address"] for p in shown_rows]) if shown_rows else {}
+    own = await eth_targets.stored(session) if opened else {}
+    for p in shown_rows:
+        tp, sl = eth_targets.levels(p["id"], own, s.eth_tp_pct, s.eth_sl_pct)
+        p["tp_pct"], p["sl_pct"] = tp, sl
+        p["own_targets"] = own.get(p["id"]) or {}           # set for this trade on the dashboard; else the general ones
+        eth_prices(p, decs.get(p["token_address"].lower()), tp, sl)
 
     address = eth_address() if mode == "live" else None
     wallet = (await _cached("eth:wallet:" + address, ETH_WALLET_TTL, lambda: eth_wallet(address)) or {}) if address else {}
@@ -502,6 +549,136 @@ async def eth_settings_save(body: EthSettingsIn, request: Request, session: Sess
     await session.commit()
     return {"ok": True, "chosen": chosen,
             "effective": {**eth_settings.defaults(get_settings()), **chosen}}
+
+
+class EthTargetsIn(StrictIn):
+    """% of the trade's cost; None = the general setting."""
+    tp_pct: float | None = None
+    sl_pct: float | None = None
+
+
+@router.post("/eth/positions/{position_id}/targets")
+async def eth_targets_save(position_id: int, body: EthTargetsIn, request: Request, session: Session,
+                           _: Auth) -> dict[str, Any]:
+    """A take profit and a stop for this one open trade; the trader uses them on its next check (~20 s)."""
+    from app import eth_settings, eth_targets
+    from app.eth_trader import ACCOUNT
+    from app.users import audit
+
+    p = await session.get(LivePosition, position_id)
+    if p is None or p.account != ACCOUNT or p.status not in ("open", "pending"):
+        raise HTTPException(404, "No such open Ethereum trade")
+    s = eth_settings.effective(get_settings(), await eth_settings.stored(session))
+    try:
+        chosen = eth_targets.check(body.tp_pct, body.sl_pct, s.eth_tp_pct, s.eth_sl_pct)
+    except eth_targets.TargetError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await eth_targets.save(session, p.id, chosen)
+    await audit(session, await _actor(session, request), "eth_trade_targets", p.symbol or str(p.id),
+                {"position": p.id, **body.model_dump()}, _ip(request))
+    await session.commit()
+    tp, sl = eth_targets.levels(p.id, {p.id: chosen}, s.eth_tp_pct, s.eth_sl_pct)
+    return {"ok": True, "own_targets": chosen, "tp_pct": tp, "sl_pct": sl}
+
+
+async def eth_extras_scan(positions: list[LivePosition], address: str) -> list[dict[str, Any]]:
+    """For each open position: the wallet's balance of its coin, the extra over the bot's amount, an estimate of what
+    the extra cost (from the transfer history), and what it would fetch now."""
+    from app import eth_extras
+    from app.eth_trader import NATIVE, EthChain
+
+    chain = EthChain(get_settings())
+    out = []
+    try:
+        eth_usd = await chain.eth_usd()
+        for p in positions:
+            held = await chain.balance_of(p.token_address, address)
+            extra = held - int(p.tokens_raw or 0)
+            if extra <= 0:
+                continue
+            dec = await chain.decimals(p.token_address)
+            skip = {p.buy_signature or ""} | {t for f in (p.fills or []) for t in (f.get("txs") or [])}
+            try:
+                eth, txs = await eth_extras.manual_buys(chain, address, p.token_address, skip)
+                est = eth * eth_usd if eth else None
+            except Exception:
+                est, txs = None, []
+            q = await chain.route(p.token_address, NATIVE, extra)
+            out.append({"position_id": p.id, "symbol": p.symbol, "token_address": p.token_address,
+                        "bot_tokens": int(p.tokens_raw or 0) / 10 ** dec, "wallet_tokens": held / 10 ** dec,
+                        "extra_tokens": extra / 10 ** dec, "extra_raw": str(extra), "cost_estimate_usd": est,
+                        "txs": txs, "value_usd": (float(q.get("amountOutUsd") or 0) - float(q.get("gasUsd") or 0))
+                        if q else None})
+    finally:
+        await chain.http.aclose()
+    return out
+
+
+@router.get("/eth/extras")
+async def eth_extras_list(session: Session, _: Auth) -> dict[str, Any]:
+    """Coins the owner bought by hand on top of the bot's open positions, and what they chose for them."""
+    from sqlalchemy import select
+
+    from app import eth_extras
+    from app.eth_trader import ACCOUNT
+
+    s = get_settings()
+    address = eth_address() if (s.eth_trader_mode or "").lower() == "live" else None
+    if not address:
+        return {"extras": []}
+    rows = (await session.execute(select(LivePosition).where(
+        LivePosition.account == ACCOUNT, LivePosition.mode == "live", LivePosition.status == "open"))).scalars().all()
+    ids = ",".join(str(p.id) for p in rows)
+    found = (await _cached("eth:extras:" + ids, ETH_QUOTE_TTL, lambda: eth_extras_scan(rows, address)) or []) if rows else []
+    for e in found:
+        e["choice"] = (await eth_extras.choice(session, e["position_id"])).get("mode")
+    return {"extras": found}
+
+
+class EthExtraIn(StrictIn):
+    action: str                 # "adopt" | "separate"
+    cost_usd: float | None = None
+
+
+@router.post("/eth/positions/{position_id}/extra")
+async def eth_extra_choose(position_id: int, body: EthExtraIn, request: Request, session: Session,
+                           _: Auth) -> dict[str, Any]:
+    """adopt: the coins the owner added join the bot's position, with their cost. separate: they stay the owner's."""
+    from app import eth_extras
+    from app.eth_trader import ACCOUNT, EthChain
+    from app.users import audit
+
+    if body.action not in ("adopt", "separate"):
+        raise HTTPException(400, "action must be adopt or separate")
+    p = await session.get(LivePosition, position_id)
+    if p is None or p.account != ACCOUNT or p.mode != "live" or p.status != "open":
+        raise HTTPException(404, "No such open Ethereum position")
+    address = eth_address()
+    if not address:
+        raise HTTPException(409, "The Ethereum trader is not live")
+    chain = EthChain(get_settings())
+    try:
+        extra = await chain.balance_of(p.token_address, address) - int(p.tokens_raw or 0)
+    finally:
+        await chain.http.aclose()
+    if extra <= 0:
+        raise HTTPException(409, "The wallet holds no more of this coin than the bot's position")
+    actor = await _actor(session, request)
+    now = datetime.now(timezone.utc).isoformat()
+    if body.action == "adopt":
+        if body.cost_usd is None or not 0 < body.cost_usd <= 100_000:
+            raise HTTPException(400, "Give what the added coins cost (USD)")
+        listed = await eth_extras_scan([p], address)
+        txs = listed[0]["txs"] if listed else []
+        eth_extras.adopt(p, extra, body.cost_usd, txs, now)
+        await eth_extras.remember(session, p.id, {"mode": "adopted", "tokens": str(extra), "at": now})
+    else:
+        await eth_extras.remember(session, p.id, {"mode": "separate", "tokens": str(extra), "at": now})
+    await audit(session, actor, "eth_extra_" + body.action, p.symbol or str(p.id),
+                {"position": p.id, "extra_raw": str(extra), "cost_usd": body.cost_usd}, _ip(request))
+    await session.commit()
+    _cache.clear()
+    return {"ok": True, "action": body.action, "tokens_raw": p.tokens_raw, "cost_usd": p.cost_usd}
 
 
 @router.get("/holdings")

@@ -675,3 +675,53 @@ def test_a_coin_sold_by_hand_is_set_aside_not_retried(monkeypatch):
     p = _db(body)
     assert p.status == "failed" and p.exit_reason == "sold_outside"
     assert sum("no longer in the wallet" in n for n in notes) == 1
+
+
+def test_a_trade_can_have_its_own_target_and_stop(monkeypatch):
+    """Set on the dashboard for one trade (eth:target:<id>); the others keep the general +50% / -25%."""
+    import json
+
+    from app import eth_targets
+    from app.models import TrackerCursor
+
+    async def fake_rt(token, usd):
+        return 1.0
+    monkeypatch.setattr(eth_quotes, "roundtrip_loss_pct", fake_rt)
+    chain = FakeChain()
+
+    async def body(sess):
+        tr = EthSignalTrader(S(eth_tp_pct=50.0, eth_sl_pct=-25.0), session_factory=lambda: _Ctx(sess), chain=chain,
+                             notify=lambda t: asyncio.sleep(0))
+        await _setup(sess, tr, [_tok("0xown"), _tok("0xgen")])
+        await tr.entries(sess)
+        own, gen = (await sess.execute(select(LivePosition).order_by(LivePosition.id))).scalars().all()
+        sess.add(TrackerCursor(key=eth_targets.key(own.id), value=json.dumps({"tp_pct": 15})))
+        await sess.commit()
+        chain.value = 60.0                              # +20%: past this trade's +15%, short of the general +50%
+        await tr.exits(sess)
+        await tr.exits(sess)
+        after_tp = (own.status, own.exit_reason, gen.status)
+        # a stop above zero locks a profit in: +25% stop, the trade is at +20%
+        sess.add(TrackerCursor(key=eth_targets.key(gen.id), value=json.dumps({"sl_pct": 25})))
+        await sess.commit()
+        await tr.exits(sess)
+        await tr.exits(sess)
+        return after_tp, (gen.status, gen.exit_reason)
+
+    after_tp, after_sl = _db(body)
+    assert after_tp == ("closed", "take_profit", "open")
+    assert after_sl == ("closed", "stop_loss")
+
+
+def test_trade_target_checks():
+    import pytest
+
+    from app.eth_targets import TargetError, check, levels
+
+    assert check(None, None, 50, -35) == {}
+    assert check(120, None, 50, -35) == {"tp_pct": 120.0}
+    assert check(None, 10, 50, -35) == {"sl_pct": 10.0}
+    for tp, sl in ((None, 60), (20, 30), (0, None), (None, -100)):
+        with pytest.raises(TargetError):
+            check(tp, sl, 50, -35)
+    assert levels(7, {7: {"sl_pct": -10.0}}, 50, -35) == (50, -10.0) and levels(8, {}, 50, -35) == (50, -35)

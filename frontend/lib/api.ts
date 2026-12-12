@@ -31,6 +31,7 @@ import type {
   TokenDetail,
   TokenQuery,
   TargetBody,
+  EthExtra,
   EthLive,
   EthSettingKey,
   Holdings,
@@ -202,6 +203,23 @@ export const api = {
 
   ethSettings: (password: string, body: Partial<Record<EthSettingKey, number | null>>) =>
     request<{ ok: boolean; chosen: Partial<Record<EthSettingKey, number>> }>("/api/live/eth/settings", {
+      method: "POST",
+      ...adm(password),
+      body: JSON.stringify(body),
+    }),
+
+  ethTradeTargets: (password: string, id: number, body: { tp_pct: number | null; sl_pct: number | null }) =>
+    request<{ ok: boolean; tp_pct: number; sl_pct: number }>(`/api/live/eth/positions/${id}/targets`, {
+      method: "POST",
+      ...adm(password),
+      body: JSON.stringify(body),
+    }),
+
+  ethExtras: (password: string, signal?: AbortSignal) =>
+    request<{ extras: EthExtra[] }>("/api/live/eth/extras", { ...adm(password), signal }),
+
+  ethExtraChoose: (password: string, id: number, body: { action: "adopt" | "separate"; cost_usd?: number }) =>
+    request<{ ok: boolean; tokens_raw: string; cost_usd: number }>(`/api/live/eth/positions/${id}/extra`, {
       method: "POST",
       ...adm(password),
       body: JSON.stringify(body),

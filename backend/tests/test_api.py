@@ -890,13 +890,17 @@ def test_live_eth_shows_the_ethereum_traders_trades(client, monkeypatch):
     monkeypatch.setattr(live_api, "eth_sell_values", values)
     monkeypatch.setattr(live_api, "eth_wallet", wallet)
 
+    async def decimals(tokens):
+        return {tok.lower(): 0 for tok in tokens}
+    monkeypatch.setattr(live_api, "eth_decimals", decimals)
+
     async def mk():
         async with SessionLocal() as ses:
             for sym, status, pnl, mode in [("UP", "open", None, "live"), ("NOQ", "open", None, "live"),
                                            ("WIN", "closed", 17.5, "live"), ("LOSS", "closed", -9.0, "live"),
                                            ("DRY", "closed", 100.0, "dry")]:
                 ses.add(LivePosition(mode=mode, account="eth", token_address="0x" + sym, symbol=sym, leader_wallet="signal:eth",
-                                     leader_trade_id=1, status=status, cost_usd=35.0, tokens_raw="1000", pnl_usd=pnl,
+                                     leader_trade_id=1, status=status, cost_usd=35.0, tokens_raw="1000", tokens_bought_raw="1000", pnl_usd=pnl,
                                      closed_at=live_api.datetime.now(live_api.timezone.utc) if status == "closed" else None))
             ses.add(LivePosition(mode="live", account="main", token_address="SOLX", symbol="SOLX", leader_wallet="L",
                                  leader_trade_id=1, status="closed", cost_usd=20.0, tokens_raw="0", pnl_usd=5.0))
@@ -913,6 +917,10 @@ def test_live_eth_shows_the_ethereum_traders_trades(client, monkeypatch):
     noq = next(p for p in d["open"] if p["symbol"] == "NOQ")
     assert up["value_usd"] == 50.0 and abs(up["unrealized_usd"] - 15.0) < 1e-9 and abs(up["unrealized_pct"] - 300 / 7) < 1e-9
     assert noq["value_usd"] is None and noq["unrealized_usd"] is None    # no sell quote: shown as unknown
+    # 1,000 tokens (0 decimals) for $35: $0.035 each; worth $50 now: $0.05; target +50%, stop as set
+    assert abs(up["entry_price"] - 0.035) < 1e-12 and abs(up["price_now"] - 0.05) < 1e-12
+    assert abs(up["tp_price"] - 0.035 * (1 + s.eth_tp_pct / 100)) < 1e-12 and up["sl_price"] < up["entry_price"]
+    assert noq["price_now"] is None and noq["entry_price"] == 0.035
     assert d["open_cost_usd"] == 70.0 and d["open_value_usd"] == 50.0 and abs(d["unrealized_usd"] - 15.0) < 1e-9
     assert d["realized_usd"] == 8.5 and d["realized_24h"] == 8.5 and d["wins"] == 1 and d["win_rate"] == 0.5
     assert d["eth_balance"] == 0.1 and d["eth_balance_usd"] == 200.0
@@ -950,3 +958,163 @@ def test_live_eth_settings_from_the_dashboard(client, monkeypatch):
     assert c.post("/api/live/eth/settings", json={}, headers=h).json()["chosen"] == {}          # all back to defaults
     assert c.get("/api/live/eth", headers=h).json()["trade_usd"] == 35.0
     live_api._fails.clear()
+
+
+def test_live_eth_coins_bought_by_hand(client, monkeypatch):
+    """Coins the owner bought by hand on top of a bot trade: listed with their on-chain cost, then added to the trade
+    (target and stop on the whole) or kept apart (the bot sells only its own amount)."""
+    from sqlalchemy import select
+
+    from app import eth_extras, eth_trader
+    from app.api import live as live_api
+    from app.models import LivePosition, TrackerCursor
+
+    s = get_settings()
+    live_api._fails.clear()
+    live_api._cache.clear()
+    monkeypatch.setattr(s, "live_dashboard_password", "pw-x")
+    monkeypatch.setattr(s, "eth_trader_mode", "live")
+    monkeypatch.setattr(live_api, "eth_address", lambda: "0xWALLET")
+    held = {"0xA": 4000, "0xB": 1000}
+
+    class Chain:
+        def __init__(self, _s):
+            self.http = self
+
+        async def aclose(self):
+            pass
+
+        async def eth_usd(self):
+            return 2000.0
+
+        async def balance_of(self, token, owner):
+            assert owner == "0xWALLET"
+            return held.get(token, 0)                                     # other tests' trades: nothing extra
+
+        async def decimals(self, token):
+            return 2
+
+        async def route(self, a, b, amount):
+            return {"amountOutUsd": str(amount / 100), "gasUsd": "1"}
+
+        async def rpc(self, method, params):
+            q = params[0]
+            if q["category"] == ["erc20"]:
+                return {"transfers": [{"hash": "0xBOT"}, {"hash": "0xHAND"}]}
+            if q["category"] == ["external"]:
+                return {"transfers": [{"hash": "0xHAND", "value": 0.05}, {"hash": "0xBOT", "value": 0.0175},
+                                      {"hash": "0xOTHER", "value": 1}]}
+            if "fromAddress" in q:                                            # sent through a smart account
+                return {"transfers": [{"hash": "0xHAND", "value": 0.01}]}
+            return {"transfers": [{"hash": "0xHAND", "value": 0.004}]}           # ETH the router sent back
+
+    monkeypatch.setattr(eth_trader, "EthChain", Chain)
+    ids = {}
+
+    async def mk():
+        async with SessionLocal() as ses:
+            for sym in ("A", "B"):
+                p = LivePosition(mode="live", account="eth", token_address="0x" + sym, symbol=sym, leader_wallet="signal:eth",
+                                 leader_trade_id=1, status="open", cost_usd=35.0, tokens_raw="1000",
+                                 tokens_bought_raw="1000", buy_signature="0xBOT", fills=[])
+                ses.add(p)
+                await ses.flush()
+                ids[sym] = p.id
+            await ses.commit()
+
+    c = client
+    c.portal.call(mk)
+    h = {"X-Live-Password": "pw-x"}
+    assert c.get("/api/live/eth/extras").status_code == 401
+    d = c.get("/api/live/eth/extras", headers=h).json()["extras"]
+    assert len(d) == 1                                                              # B: the wallet holds only the bot's
+    e = d[0]
+    assert e["symbol"] == "A" and e["extra_raw"] == "3000" and e["extra_tokens"] == 30 and e["bot_tokens"] == 10
+    assert abs(e["cost_estimate_usd"] - 112.0) < 1e-9 and e["txs"] == ["0xhand"] and e["value_usd"] == 29.0
+    assert e["choice"] is None
+    url = f"/api/live/eth/positions/{ids['A']}/extra"
+    assert c.post(url, json={"action": "separate"}).status_code == 401              # signed-in admin only
+    assert c.post(url, json={"action": "sell"}, headers=h).status_code == 400
+    assert c.post(f"/api/live/eth/positions/{ids['B']}/extra", json={"action": "separate"}, headers=h).status_code == 409
+    assert c.post(url, json={"action": "separate"}, headers=h).status_code == 200
+    assert c.get("/api/live/eth/extras", headers=h).json()["extras"][0]["choice"] == "separate"
+    assert c.post(url, json={"action": "adopt"}, headers=h).status_code == 400       # cost is needed
+    r = c.post(url, json={"action": "adopt", "cost_usd": 112}, headers=h)
+    assert r.status_code == 200 and r.json()["tokens_raw"] == "4000" and r.json()["cost_usd"] == 147.0
+    assert c.get("/api/live/eth/extras", headers=h).json()["extras"] == []            # nothing extra any more
+
+    async def check():
+        async with SessionLocal() as ses:
+            p = await ses.get(LivePosition, ids["A"])
+            assert p.tokens_bought_raw == "4000" and p.fills[-1]["side"] == "buy_hand" and p.fills[-1]["txs"] == ["0xhand"]
+            row = await ses.get(TrackerCursor, eth_extras.key(ids["A"]))
+            assert '"adopted"' in row.value
+            for sym in ("A", "B"):
+                await ses.delete(await ses.get(LivePosition, ids[sym]))
+            for k in (await ses.execute(select(TrackerCursor).where(TrackerCursor.key.like("eth:extra:%")))).scalars():
+                await ses.delete(k)
+            await ses.commit()
+
+    c.portal.call(check)
+    live_api._fails.clear()
+    live_api._cache.clear()
+
+
+def test_live_eth_a_trade_gets_its_own_target_and_stop(client, monkeypatch):
+    from app.api import live as live_api
+    from app.models import LivePosition
+
+    s = get_settings()
+    live_api._fails.clear()
+    live_api._cache.clear()
+    monkeypatch.setattr(s, "live_dashboard_password", "pw-tg")
+    monkeypatch.setattr(s, "eth_trader_mode", "dry")
+    monkeypatch.setattr(s, "eth_tp_pct", 50.0)
+    monkeypatch.setattr(s, "eth_sl_pct", -35.0)
+
+    async def values(positions):
+        return {}
+
+    async def decimals(tokens):
+        return {t.lower(): 0 for t in tokens}
+
+    monkeypatch.setattr(live_api, "eth_sell_values", values)
+    monkeypatch.setattr(live_api, "eth_decimals", decimals)
+    ids = {}
+
+    async def mk():
+        async with SessionLocal() as ses:
+            for sym, status in (("TGT", "open"), ("SHUT", "closed")):
+                p = LivePosition(mode="dry", account="eth", token_address="0x" + sym, symbol=sym, leader_wallet="signal:eth",
+                                 leader_trade_id=1, status=status, cost_usd=40.0, tokens_raw="100",
+                                 tokens_bought_raw="100")
+                ses.add(p)
+                await ses.flush()
+                ids[sym] = p.id
+            await ses.commit()
+
+    c = client
+    c.portal.call(mk)
+    h = {"X-Live-Password": "pw-tg"}
+    url = f"/api/live/eth/positions/{ids['TGT']}/targets"
+    assert c.post(url, json={"tp_pct": 100}).status_code == 401                         # signed-in admin only
+    assert c.post(url, json={"sl_pct": 60}, headers=h).status_code == 400               # stop above the +50% target
+    assert c.post(f"/api/live/eth/positions/{ids['SHUT']}/targets", json={"tp_pct": 100}, headers=h).status_code == 404
+    r = c.post(url, json={"tp_pct": 100, "sl_pct": -20}, headers=h)
+    assert r.status_code == 200 and r.json()["tp_pct"] == 100 and r.json()["sl_pct"] == -20
+    t = next(p for p in c.get("/api/live/eth", headers=h).json()["open"] if p["id"] == ids["TGT"])
+    assert t["own_targets"] == {"tp_pct": 100.0, "sl_pct": -20.0}
+    assert t["entry_price"] == 0.4 and abs(t["tp_price"] - 0.8) < 1e-9 and abs(t["sl_price"] - 0.32) < 1e-9
+    assert c.post(url, json={}, headers=h).json()["own_targets"] == {}                  # back to the general ones
+    t = next(p for p in c.get("/api/live/eth", headers=h).json()["open"] if p["id"] == ids["TGT"])
+    assert t["tp_pct"] == 50 and t["sl_pct"] == -35 and t["own_targets"] == {}
+
+    async def rm():
+        async with SessionLocal() as ses:
+            for i in ids.values():
+                await ses.delete(await ses.get(LivePosition, i))
+            await ses.commit()
+
+    c.portal.call(rm)
+    live_api._fails.clear()
+    live_api._cache.clear()

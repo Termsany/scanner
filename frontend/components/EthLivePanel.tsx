@@ -3,9 +3,11 @@
 import { Activity, AlertTriangle, ExternalLink, History, SlidersHorizontal } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
+import { EthExtrasPanel } from "@/components/EthExtrasPanel";
+import { EthTradeTargets } from "@/components/EthTradeTargets";
 import { Badge, Empty, Panel, Segmented, StatTile } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
-import { ago } from "@/lib/format";
+import { ago, price } from "@/lib/format";
 import type { EthLive, EthSettingKey, LivePositionOut } from "@/lib/types";
 
 /** The open trades are valued at a real KyberSwap sell quote, cached ~20 s on the server: no need to poll faster. */
@@ -222,15 +224,20 @@ export function EthLivePanel({ password, now }: { password: string; now: number 
 
       <SettingsPanel data={data} password={password} onSaved={() => load()} />
 
+      {data.mode === "live" && <EthExtrasPanel password={password} onChanged={() => load()} />}
+
       <Panel icon={<Activity />} title={`Open trades · ${data.open.length}`}
         meta="valued at a real sell quote (KyberSwap, after gas)" flush>
         {data.open.length === 0 ? <Empty>No open trades. The trader buys on the next Ethereum signal that passes.</Empty> : (
           <div className="overflow-x-auto">
-            <table className="data-table min-w-[760px]">
+            <table className="data-table min-w-[1000px]">
               <thead>
                 <tr>
                   <th className="text-left">Token</th>
                   <th className="text-right">Held</th>
+                  <th className="text-right">Buy price</th>
+                  <th className="text-right">Price now</th>
+                  <th className="text-right">Sells at</th>
                   <th className="text-right">Cost</th>
                   <th className="text-right">Worth now</th>
                   <th className="text-right">P&amp;L</th>
@@ -246,6 +253,13 @@ export function EthLivePanel({ password, now }: { password: string; now: number 
                       <td className="num text-right">
                         {held(p.opened_at, now)}
                         <div className="text-xs text-faint">sells by {Math.max(0, Math.round((holdMs - age) / 60_000))}m</div>
+                      </td>
+                      <td className="num text-right">{price(p.entry_price)}</td>
+                      <td className={`num text-right ${tone(p.price_now != null && p.entry_price != null ? p.price_now - p.entry_price : null)}`}>
+                        {price(p.price_now)}
+                      </td>
+                      <td className="num text-right text-xs">
+                        <EthTradeTargets p={p} password={password} onSaved={() => load()} />
                       </td>
                       <td className="num text-right">{money(p.cost_usd)}</td>
                       <td className="num text-right">{money(p.value_usd)}</td>
@@ -272,12 +286,14 @@ export function EthLivePanel({ password, now }: { password: string; now: number 
         flush>
         {rows.length === 0 ? <Empty>No closed trades yet.</Empty> : (
           <div className="overflow-x-auto">
-            <table className="data-table min-w-[900px]">
+            <table className="data-table min-w-[1080px]">
               <thead>
                 <tr>
                   <th className="text-left">Token</th>
                   <th className="text-right">Opened</th>
                   <th className="text-right">Held</th>
+                  <th className="text-right">Buy price</th>
+                  <th className="text-right">Sell price</th>
                   <th className="text-right">Cost</th>
                   <th className="text-right">Sold for</th>
                   <th className="text-right">P&amp;L</th>
@@ -294,6 +310,8 @@ export function EthLivePanel({ password, now }: { password: string; now: number 
                       <td><Token p={p} /></td>
                       <td className="num text-right text-muted">{ago(p.opened_at, now)}</td>
                       <td className="num text-right">{held(p.opened_at, p.closed_at)}</td>
+                      <td className="num text-right">{price(p.entry_price)}</td>
+                      <td className={`num text-right ${tone(p.pnl_usd)}`}>{price(p.exit_price)}</td>
                       <td className="num text-right">{money(p.cost_usd)}</td>
                       <td className="num text-right">{money(p.proceeds_usd)}</td>
                       <td className={`num text-right font-semibold ${tone(p.pnl_usd)}`}>
