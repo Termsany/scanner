@@ -43,6 +43,8 @@ SEND_RETRY_S = 1.0
 
 CRASH_PCT = -80.0       # a stop reading this deep is checked against a small probe sale first
 BROKEN_RATIO = 3.0      # ... and ignored if the probe gets over 3x as much per token
+DEX = "https://api.dexscreener.com/tokens/v1/ethereum"
+GUARD_MIN_LIQ_X = 2.0   # the market price is trusted only from a pool holding at least this many times our stake
 
 
 class EthError(Exception):
@@ -108,6 +110,27 @@ class EthChain:
             raise EthError(f"ETH price ${px:,.2f} outside the sane range: quote not trusted")
         return px
 
+    async def market(self, token: str) -> tuple[float, float] | None:
+        """(USD price, pool liquidity in USD) of the token's deepest DexScreener pool, or None."""
+        r = await self.http.get(f"{DEX}/{token}", timeout=8)
+        pairs = r.json() if r.status_code == 200 else []
+        best = None
+        for pair in pairs if isinstance(pairs, list) else []:
+            if str((pair.get("baseToken") or {}).get("address", "")).lower() != token.lower():
+                continue
+            px, liq = float(pair.get("priceUsd") or 0), float((pair.get("liquidity") or {}).get("usd") or 0)
+            if px > 0 and (best is None or liq > best[1]):
+                best = (px, liq)
+        return best
+
+    async def decimals(self, token: str) -> int:
+        if not hasattr(self, "_dec"):
+            self._dec: dict[str, int] = {}
+        key = token.lower()
+        if key not in self._dec:
+            self._dec[key] = int(await self.rpc("eth_call", [{"to": token, "data": "0x313ce567"}, "latest"]), 16)
+        return self._dec[key]
+
     async def balance_of(self, token: str, owner: str) -> int:
         out = await self.rpc("eth_call", [{"to": token, "data": "0x70a08231" + _word(owner)}, "latest"])
         return int(out or "0x0", 16)
@@ -144,6 +167,8 @@ class EthSignalTrader:
         elif self.mode == "dry" and not self.s.eth_rpc_url:
             pass                                      # dry runs need only KyberSwap
         self._seen: dict[int, int] = {}          # position id -> readings in a row past the target / stop
+        self._held: dict[int, Any] = {}          # position id -> when the sell-quote guard first held its sale
+        self._released: set[int] = set()         # ... and those it has let go after ETH_GUARD_MAX_MINUTES
 
     @property
     def address(self) -> str | None:
@@ -345,6 +370,11 @@ class EthSignalTrader:
                 reason, far = "max_hold", True
             if reason is None:
                 self._seen.pop(p.id, None)
+                self._held.pop(p.id, None)
+                self._released.discard(p.id)
+                continue
+            if reason != "take_profit" and await self._quote_guard(p, value):
+                self._seen.pop(p.id, None)
                 continue
             # 2026-11-30 one KyberSwap quote priced Fortnite2 ($332k liquidity, up on the day) at $0.17 for $50 of it,
             # and the dry run sold: a crash quote is checked against a small probe sale before it can sell anything
@@ -366,6 +396,50 @@ class EthSignalTrader:
                 await session.commit()
                 await self.notify(f"[eth] ❌ Sell ${p.symbol} failed: {str(exc)[:200]}\n{p.token_address}")
         return sold
+
+    async def _market_value(self, p: LivePosition) -> float | None:
+        """What the tokens left are worth at the market price (DexScreener's deepest pool), or None when there is no
+        price to trust: no pool, or one too thin to say anything (a pulled pool is a real crash, not a broken quote)."""
+        try:
+            m = await self.chain.market(p.token_address)
+            if not m or m[1] < GUARD_MIN_LIQ_X * (p.cost_usd or 0):
+                return None
+            return int(p.tokens_raw or 0) / 10 ** await self.chain.decimals(p.token_address) * m[0]
+        except Exception as exc:                       # no second opinion: the probe check below still applies
+            log.info("eth: no market price for %s: %s", p.symbol, str(exc)[:120])
+            return None
+
+    async def _quote_guard(self, p: LivePosition, value: float) -> bool:
+        """True: hold this sale, the sell quote is far under the market value (2026-12-02 BUFFETT and 11-30 Fortnite2
+        were sold at -96% / -100% on such quotes while the coins kept trading normally). A quote under
+        ETH_GUARD_RATIO of the market value is not sold on; after ETH_GUARD_MAX_MINUTES of it the sale goes ahead
+        anyway, so a coin whose price feed lags a real crash is still sold."""
+        market = await self._market_value(p)
+        if market is None or value >= self.s.eth_guard_ratio * market:
+            self._held.pop(p.id, None)
+            self._released.discard(p.id)
+            return False
+        now = _now()
+        new = p.id not in self._held
+        first = self._held.setdefault(p.id, now)
+        waited = (now - first).total_seconds() / 60
+        if waited >= self.s.eth_guard_max_minutes:       # kept until the sale or a sane quote: no new hour
+            if p.id in self._released:
+                return False
+            self._released.add(p.id)
+            log.warning("eth: %s quote $%.2f still far under the market $%.2f after %.0f min: selling", p.symbol, value,
+                        market, waited)
+            await self.notify(f"[eth] ⚠️ ${p.symbol}: the sell quote (${value:,.2f}) stayed far under the market value "
+                              f"(${market:,.2f}) for {waited:.0f} min: selling anyway\n{p.token_address}")
+            return False
+        log.warning("eth: %s sell quote $%.2f is under %.0f%% of the market value $%.2f: holding (broken route?)",
+                    p.symbol, value, self.s.eth_guard_ratio * 100, market)
+        if new:
+            await self.notify(f"[eth] 🛡 ${p.symbol}: not selling on a quote of ${value:,.2f} while the market values "
+                              f"it at ${market:,.2f} (broken route?). Re-checking every "
+                              f"{self.s.eth_check_seconds:g} s, selling anyway after "
+                              f"{self.s.eth_guard_max_minutes:g} min\n{p.token_address}")
+        return True
 
     async def _broken_route(self, p: LivePosition, q: dict[str, Any]) -> bool:
         """True when selling a tenth of the tokens is quoted at over BROKEN_RATIO times the per-token value of the full
