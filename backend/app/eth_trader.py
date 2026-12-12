@@ -37,6 +37,8 @@ NATIVE = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
 KYBER = "https://aggregator-api.kyberswap.com/ethereum/api/v1"
 MAX_UINT = 2 ** 256 - 1
 RECEIPT_WAIT_S = 180.0
+RELAY_WAIT_S = 420.0    # Flashbots keeps a private transaction for 25 blocks (~5 min): wait for its verdict, not less
+PROTECT_STATUS = "https://protect.flashbots.net/tx"
 SEND_TRIES = 2          # per relay
 SEND_RETRY_S = 1.0
 
@@ -49,6 +51,10 @@ GUARD_MIN_LIQ_X = 2.0   # the market price is trusted only from a pool holding a
 
 class EthError(Exception):
     pass
+
+
+class WouldRevert(EthError):
+    """The swap fails when simulated on the latest block: nothing was signed or sent."""
 
 
 def _now():
@@ -337,15 +343,23 @@ class EthSignalTrader:
         q = await self.chain.route(NATIVE, tok.address, wei)
         if not q or int(q.get("amountOut") or 0) <= 0:
             raise EthError("no buy route")
-        gas_usd = float(q.get("gasUsd") or 0)
         if self.mode == "dry":
             h, tokens = f"dry-{int(time.time() * 1000)}", int(q["amountOut"])
         else:
             before = await self.chain.balance_of(tok.address, self.address)
-            h = await self.send_swap(q, value_wei=wei)
+            try:
+                h = await self.send_swap(q, value_wei=wei)
+            except WouldRevert as exc:                 # 2026-12-12 ASTERINU: a route that went stale before the send
+                log.warning("eth: buy %s would revert (%s): new route, one more try", tok.symbol, str(exc)[:120])
+                await asyncio.sleep(2)
+                q = await self.chain.route(NATIVE, tok.address, wei)
+                if not q or int(q.get("amountOut") or 0) <= 0:
+                    raise EthError("no buy route") from exc
+                h = await self.send_swap(q, value_wei=wei)
             tokens = await self.chain.balance_of(tok.address, self.address) - before
             if tokens <= 0:
                 raise EthError(f"buy {h} returned no tokens")
+        gas_usd = float(q.get("gasUsd") or 0)
         cost = float(q.get("amountInUsd") or self.s.eth_trade_usd) + gas_usd
         pos = LivePosition(mode=self.mode, account=ACCOUNT, token_address=tok.address, symbol=(tok.symbol or "")[:60],
                            leader_wallet=LEADER, leader_trade_id=sig.id, status="open", cost_usd=cost,
@@ -480,7 +494,13 @@ class EthSignalTrader:
             eth_usd = await self.chain.eth_usd()
             before = int(await self.chain.rpc("eth_getBalance", [self.address, "latest"]), 16)
             await self.ensure_allowance(p.token_address, q)
-            h = await self.send_swap(q, value_wei=0)
+            try:
+                h = await self.send_swap(q, value_wei=0)
+            except WouldRevert as exc:
+                log.warning("eth: sell %s would revert (%s): new route, one more try", p.symbol, str(exc)[:120])
+                await asyncio.sleep(2)
+                q = await self.chain.route(p.token_address, NATIVE, int(p.tokens_raw)) or q
+                h = await self.send_swap(q, value_wei=0)
             after = int(await self.chain.rpc("eth_getBalance", [self.address, "latest"]), 16)
             got_usd = (after - before) / 1e18 * eth_usd       # net of the gas actually paid
         p.tokens_raw = "0"
@@ -528,12 +548,18 @@ class EthSignalTrader:
         gas = int(int(built.get("gas") or 400_000) * 1.3)
         if not 21_000 <= gas <= 3_000_000:
             raise EthError(f"gas {gas} out of range: not signing")
+        try:                                           # a swap that would fail is never sent (the relay drops it after
+            await self.chain.rpc("eth_call", [{"from": self.address, "to": router, "data": built["data"],  # ~5 min)
+                                               "value": hex(value)}, "latest"])
+        except EthError as exc:
+            raise WouldRevert(f"swap fails in simulation: {str(exc)[:160]}") from exc
         return await self.send_tx(router, built["data"], value, gas)
 
     async def send_tx(self, to: str, data: str, value: int, gas: int) -> str:
         """Sign an EIP-1559 transaction, send it through ETH_SEND_URL, wait for its receipt on ETH_RPC_URL."""
         nonce = int(await self.chain.rpc("eth_getTransactionCount", [self.address, "pending"]), 16)
         tip = int(await self.chain.rpc("eth_maxPriorityFeePerGas", []), 16)
+        tip = max(tip, int(self.s.eth_min_priority_gwei * 1e9))   # 2026-12-12 the node suggested 7 wei
         base = int((await self.chain.rpc("eth_getBlockByNumber", ["latest", False]))["baseFeePerGas"], 16)
         tx = {"chainId": 1, "type": 2, "nonce": nonce, "to": to, "value": value, "data": data, "gas": gas,
               "maxPriorityFeePerGas": tip, "maxFeePerGas": 2 * base + tip}
@@ -541,14 +567,35 @@ class EthSignalTrader:
         raw = "0x" + bytes(signed.raw_transaction).hex()
         h = await self._send_raw(raw, "0x" + bytes(signed.hash).hex())
         t0 = time.monotonic()
-        while time.monotonic() - t0 < RECEIPT_WAIT_S:
+        status = None
+        while True:
             rec = await self.chain.rpc("eth_getTransactionReceipt", [h])
             if rec:
                 if int(rec.get("status") or "0x0", 16) != 1:
                     raise EthError(f"transaction {h} reverted")
                 return h
+            waited = time.monotonic() - t0
+            if waited >= RECEIPT_WAIT_S:
+                # a private transaction can still land after this: giving up while the relay holds it would leave
+                # coins the bot doesn't know it has, so wait for the relay's own verdict (Flashbots only)
+                status = await self._relay_status(h)
+                if status is None or status.get("status") != "PENDING" or waited >= RELAY_WAIT_S:
+                    break
             await asyncio.sleep(3)
-        raise EthError(f"transaction {h} not confirmed after {RECEIPT_WAIT_S:.0f} s")
+        why = ""
+        if status:
+            why = f": relay says {status.get('status')}" + (f" ({status['simError']})" if status.get("simError") else "")
+        raise EthError(f"transaction {h} not confirmed after {time.monotonic() - t0:.0f} s{why}")
+
+    async def _relay_status(self, h: str) -> dict[str, Any] | None:
+        """Flashbots Protect's view of a transaction it was sent (PENDING / INCLUDED / FAILED ...), else None."""
+        if "flashbots" not in (self.s.eth_send_url or ""):
+            return None
+        try:
+            r = await self.chain.http.get(f"{PROTECT_STATUS}/{h}", timeout=10)
+            return r.json() if r.status_code == 200 else None
+        except Exception:
+            return None
 
     async def _send_raw(self, raw: str, local_hash: str) -> str:
         """Send one signed transaction: ETH_SEND_URL first, then each ETH_SEND_FALLBACK_URLS (private relays too, so a

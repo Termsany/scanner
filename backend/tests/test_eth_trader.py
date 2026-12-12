@@ -179,6 +179,9 @@ def test_live_transaction_is_signed_and_sent_through_flashbots():
                 return hex(10 ** 9)
             if method == "eth_getBlockByNumber":
                 return {"baseFeePerGas": hex(5 * 10 ** 8)}
+            if method == "eth_call":
+                sent["simulated"] = params[0]
+                return "0x"
             if method == "eth_sendRawTransaction":
                 sent["raw"], sent["url"] = params[0], url
                 return "0xhash"
@@ -201,6 +204,11 @@ def test_live_transaction_is_signed_and_sent_through_flashbots():
     tr, h = asyncio.run(go())
     assert h == "0xhash" and sent["url"] == "https://rpc.flashbots.net/fast"
     assert sent["raw"].startswith("0x02")                # an EIP-1559 (type 2) transaction
+    assert sent["simulated"]["to"] == router and sent["simulated"]["value"] == hex(123)   # simulated before signing
+    from eth_account.typed_transactions import TypedTransaction
+    from hexbytes import HexBytes
+    tx = TypedTransaction.from_bytes(HexBytes(sent["raw"])).as_dict()
+    assert tx["maxPriorityFeePerGas"] == 10 ** 9            # the node's 1 gwei is over the 0.1 gwei floor
     assert Account.recover_transaction(sent["raw"]) == tr.address
 
 
@@ -459,3 +467,83 @@ def test_dashboard_settings_apply_on_the_next_step():
     assert before == (35.0, 50.0, -25.0)
     assert after == (80.0, 50.0, -15.0, 35.0)        # an out-of-range stored TP is ignored: the default stays
     assert reset == 35.0
+
+
+def test_a_swap_that_would_revert_is_requoted_and_never_sent_stale(monkeypatch):
+    """2026-12-12 ASTERINU: Flashbots simulated the buy as reverting ("Call failed") and dropped it after ~5 min.
+    Each swap is simulated first; a failing one gets a new route and one more try, and a too-low tip is raised."""
+    import pytest
+    from eth_account import Account
+
+    from app import eth_trader
+    from app.eth_trader import EthError, WouldRevert
+
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(eth_trader.asyncio, "sleep", lambda *_: real_sleep(0))
+    key = Account.create().key.hex()
+    router = "0x" + "11" * 20
+
+    def chain_for(sims):
+        log = {"sent": [], "built": 0, "routes": 0}
+
+        class C(FakeChain):
+            async def route(self, token_in, token_out, amount):
+                log["routes"] += 1
+                return await super().route(token_in, token_out, amount)
+
+            async def build(self, q, who):
+                log["built"] += 1
+                return {"routerAddress": router, "data": "0xabcdef", "transactionValue": q["amountIn"], "gas": "200000"}
+
+            async def balance_of(self, token, owner):
+                return 1000 * len(log["sent"])
+
+            async def rpc(self, method, params, url=None):
+                if method == "eth_call":
+                    if sims.pop(0):
+                        return "0x"
+                    raise EthError("eth_call: execution reverted: Call failed")
+                if method == "eth_getTransactionCount":
+                    return "0x0"
+                if method == "eth_maxPriorityFeePerGas":
+                    return "0x7"                                   # 7 wei, as on 2026-12-12
+                if method == "eth_getBlockByNumber":
+                    return {"baseFeePerGas": hex(10 ** 8)}
+                if method == "eth_sendRawTransaction":
+                    log["sent"].append(params[0])
+                    return "0xok"
+                if method == "eth_getTransactionReceipt":
+                    return {"status": "0x1"}
+                raise AssertionError(method)
+        return C(), log
+
+    def trader(chain):
+        return EthSignalTrader(S(eth_trader_mode="live", eth_private_key=key, eth_rpc_url="https://eth.test",
+                                 eth_router_allowlist=[router]),
+                               session_factory=lambda: None, chain=chain, notify=lambda t: asyncio.sleep(0))
+
+    async def buy(tr):
+        from app.models import Signal, Token
+        return await tr.buy(_FakeSession(), Token(chain=Chain.ethereum, address="0xaster", symbol="AST"),
+                            Signal(id=1, token_id=1, score=85, price_usd=1.0, payload={}))
+
+    chain, log = chain_for([False, True])               # stale first route, fine after a new one
+    assert asyncio.run(buy(trader(chain))) is True
+    assert log["routes"] == 2 and log["built"] == 2 and len(log["sent"]) == 1
+    from eth_account.typed_transactions import TypedTransaction
+    from hexbytes import HexBytes
+    tx = TypedTransaction.from_bytes(HexBytes(log["sent"][0])).as_dict()
+    assert tx["maxPriorityFeePerGas"] == 10 ** 8         # 7 wei raised to the 0.1 gwei floor
+
+    chain, log = chain_for([False, False])              # still failing: nothing sent, a clear error
+    with pytest.raises(WouldRevert):
+        asyncio.run(buy(trader(chain)))
+    assert log["sent"] == []
+
+
+class _FakeSession:
+    def add(self, obj):
+        pass
+
+    async def commit(self):
+        pass

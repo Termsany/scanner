@@ -146,6 +146,7 @@ class Settings(BaseSettings):
     eth_sl_pct: float = -25.0
     eth_max_hold_minutes: float = 360.0
     eth_slippage_bps: int = 300
+    eth_min_priority_gwei: float = 0.1     # floor on the tip (~$0.04 a swap): the node once suggested 7 wei
     # Signed only when the aggregator's router is one of these (lower case). KyberSwap MetaAggregationRouterV2.
     # A compromised or spoofed aggregator answer can otherwise name any contract, value and calldata to sign.
     eth_router_allowlist: list[str] = Field(default_factory=lambda: ["0x6131b5fae19ea4f9d964eac0408e4408b66337b5"])
