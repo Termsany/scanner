@@ -776,3 +776,87 @@ def test_a_coin_sold_by_hand_is_closed_from_that_sale(monkeypatch):
     assert p.fills[-1]["sig"] == "0xhand" and p.fills[-1]["share"] == 0.25
     assert p.closed_at.isoformat().startswith("2026-12-12T20:18:59")
     assert sum("sold from the wallet by hand" in n and "+15.00" in n for n in notes) == 1
+
+
+def test_a_coin_whose_creator_can_take_holders_coins_is_skipped():
+    """2026-12-12 copycat CALYPSO: clean on GoPlus, sold fine, and its creator moved the bot's coins to 0xdead a minute
+    after the buy. A transferFrom from the pool, with no allowance, sent from the creator must fail."""
+    from app.eth_trader import EthError
+    from app.models import SecurityAudit
+
+    calls = []
+
+    class C(FakeChain):
+        def __init__(self, backdoor):
+            super().__init__()
+            self.backdoor = backdoor
+
+        async def balance_of(self, token, owner):
+            return 10 ** 24
+
+        async def rpc(self, method, params):
+            calls.append(params[0])
+            if self.backdoor and params[0]["from"] == "0xcreator":
+                return "0x" + "0" * 63 + "1"
+            raise EthError("eth_call: execution reverted")
+
+    async def body(sess):
+        out = []
+        for i, backdoor in enumerate((True, False)):
+            tok = _tok(f"0xcoin{i}")
+            sess.add(tok)
+            await sess.flush()
+            sess.add(SecurityAudit(token_id=tok.id, providers=["goplus"], raw={"goplus": {
+                "creator_address": "0xCreator", "owner_address": "0x0000000000000000000000000000000000000000",
+                "holders": [{"address": "0xCreator"}, {"address": "0xPool"}]}}))
+            await sess.commit()
+            tr = EthSignalTrader(S(), session_factory=lambda: _Ctx(sess), chain=C(backdoor))
+            out.append(await tr._can_take_coins(sess, tok))
+        tok = _tok("0xnodata")                              # no security data: no verdict here, the other checks decide
+        sess.add(tok)
+        await sess.flush()
+        out.append(await EthSignalTrader(S(), session_factory=lambda: _Ctx(sess), chain=C(True))._can_take_coins(sess, tok))
+        return out
+
+    took, clean, none = _db(body)
+    assert took and "can take holders' coins" in took
+    assert clean is None and none is None
+    sent = calls[0]
+    assert sent["from"] == "0xcreator" and sent["data"].startswith("0x23b872dd")    # transferFrom(pool, 0xdead, ...)
+    assert sent["data"][10:74].endswith("0xpool"[2:]) and sent["data"][74:138].endswith("dead")
+
+
+def test_coins_that_leave_the_wallet_with_nothing_back_are_booked_as_taken(monkeypatch):
+    from eth_account import Account
+
+    async def fake_rt(token, usd):
+        return 1.0
+    monkeypatch.setattr(eth_quotes, "roundtrip_loss_pct", fake_rt)
+    notes = []
+
+    class C(FakeChain):
+        async def balance_of(self, token, owner):
+            return 0
+
+        async def rpc(self, method, params):
+            if params[0].get("category") == ["erc20"]:
+                return {"transfers": [{"hash": "0xDRAIN", "rawContract": {"value": hex(1000)}}]}
+            return {"transfers": []}                          # no ETH came back
+
+    async def note(t):
+        notes.append(t)
+
+    async def body(sess):
+        tr = EthSignalTrader(S(eth_trader_mode="live", eth_private_key=Account.create().key.hex(),
+                               eth_rpc_url="https://eth.test"), session_factory=lambda: _Ctx(sess), chain=C(), notify=note)
+        sess.add(LivePosition(mode="live", account="eth", token_address="0xfake", symbol="FAKE", leader_wallet="signal:eth",
+                              leader_trade_id=1, status="open", cost_usd=41.0, tokens_raw="1000",
+                              tokens_bought_raw="1000", buy_signature="0xBUY", fills=[]))
+        await sess.commit()
+        await tr.exits(sess)
+        await tr.exits(sess)
+        return (await sess.execute(select(LivePosition))).scalars().one()
+
+    p = _db(body)
+    assert p.status == "closed" and p.exit_reason == "taken" and p.pnl_usd == -41.0
+    assert len(notes) == 1 and "Taken by the token's contract" in notes[0]

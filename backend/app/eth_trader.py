@@ -366,6 +366,9 @@ class EthSignalTrader:
         loss = await realized_24h(session, self.mode, ACCOUNT)
         if loss <= -self.s.eth_max_daily_loss_usd:
             return f"daily loss limit (${loss:,.2f})"
+        why = await self._can_take_coins(session, tok) if self.s.eth_skip_takeable else None
+        if why:
+            return why
         from app import eth_quotes
 
         rt = await eth_quotes.roundtrip_loss_pct(tok.address, self.s.eth_trade_usd)
@@ -532,18 +535,63 @@ class EthSignalTrader:
             return True
         h, eth, share, at = sale
         usd = eth * await self.chain.eth_usd()
-        p.status, p.closed_at, p.exit_reason = "closed", at or _now(), "manual"
+        # 2026-12-12 a copycat CALYPSO: its creator pulled the coins out of the wallet (transferFrom with no
+        # allowance, to 0xdead) a minute after the buy. Nothing came back: that's not a sale, the coin took them.
+        taken = eth <= 0
+        p.status, p.closed_at, p.exit_reason = "closed", at or _now(), "taken" if taken else "manual"
         p.tokens_raw, p.proceeds_usd = "0", (p.proceeds_usd or 0) + usd
         p.pnl_usd = p.proceeds_usd - p.cost_usd
         p.fills = [*(p.fills or []), {"side": "sell", "sig": h, "eth": round(eth, 8), "usd": round(usd, 2),
-                                      "reason": "manual", "share": round(share, 4), "at": (at or _now()).isoformat(),
-                                      "note": "sold by the owner from the wallet; found on chain by the trader"}]
+                                      "reason": p.exit_reason, "share": round(share, 4), "at": (at or _now()).isoformat(),
+                                      "note": "the coins left the wallet and no ETH came back: taken by the token's "
+                                              "contract?" if taken else
+                                              "sold by the owner from the wallet; found on chain by the trader"}]
         await session.commit()
+        if taken:
+            log.warning("eth: %s left the wallet with nothing back (%s): taken", p.symbol, h)
+            await self.notify(f"[eth] 🚨 ${p.symbol}: the coins left the wallet and no ETH came back. Taken by the "
+                              f"token's contract (a scam coin?), not sold. Lost ${p.cost_usd:.2f}\n"
+                              f"https://etherscan.io/tx/{h}\n{p.token_address}")
+            return True
         log.info("eth: %s sold by hand for $%.2f (P&L $%.2f, %s)", p.symbol, usd, p.pnl_usd, h)
         await self.notify(f"[eth] ✋ ${p.symbol} was sold from the wallet by hand: the bot's part fetched "
                           f"${usd:.2f}, P&L ${p.pnl_usd:+.2f}" + (f" ({share:.0%} of that sale)" if share < 0.999 else "")
                           + f"\nhttps://etherscan.io/tx/{h}")
         return True
+
+    async def _can_take_coins(self, session, tok: Token) -> str | None:
+        """A reason to skip when the coin's creator or owner can move anyone's coins without their approval: a
+        transferFrom from a big holder (the pool) with no allowance, simulated with eth_call, must fail. 2026-12-12 a
+        copycat CALYPSO passed every security check (GoPlus clean, open source, sells fine) and its creator took the
+        bot's coins a minute after the buy. Nothing to check (no creator / holder known, the RPC down) = no verdict,
+        the other checks decide."""
+        from app.models import SecurityAudit
+
+        raw = (await session.execute(select(SecurityAudit.raw).where(SecurityAudit.token_id == tok.id))).scalar()
+        gp = (raw or {}).get("goplus") or {} if isinstance(raw, dict) else {}
+        zero = {"", "0x" + "0" * 40, "0x000000000000000000000000000000000000dead"}
+        who = {a.lower() for a in (gp.get("creator_address"), gp.get("owner_address")) if a and a.lower() not in zero}
+        holders = [h.get("address", "").lower() for h in (gp.get("holders") or []) if isinstance(h, dict)]
+        holder = next((h for h in holders if h and h not in who and h not in zero), None)
+        if not who or not holder:
+            return None
+        try:
+            bal = await self.chain.balance_of(tok.address, holder)
+            if bal <= 0:
+                return None
+            amount = max(1, bal // 10 ** 6)
+            data = ("0x23b872dd" + holder[2:].rjust(64, "0") + "000000000000000000000000000000000000dead".rjust(64, "0")
+                    + hex(amount)[2:].rjust(64, "0"))
+            for a in sorted(who):
+                try:
+                    out = await self.chain.rpc("eth_call", [{"from": a, "to": tok.address, "data": data}, "latest"])
+                except EthError:
+                    continue                                  # reverted: no allowance, no transfer, as it should be
+                if out is not None and (out in ("0x", "") or int(out, 16) != 0):   # done (or no bool returned)
+                    return f"its creator {a[:10]} can take holders' coins (transferFrom with no allowance)"
+        except Exception as exc:
+            log.info("eth: no take-coins check for %s: %s", tok.symbol, str(exc)[:120])
+        return None
 
     async def _hand_sale(self, p: LivePosition) -> tuple[str, float, float, datetime | None] | None:
         """The last sale of this coin from the wallet that isn't one of the bot's: (tx, the bot's share of the ETH it
