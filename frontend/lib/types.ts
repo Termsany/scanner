@@ -515,6 +515,11 @@ export interface LivePositionOut {
   value_usd?: number | null;
   unrealized_usd?: number | null;
   unrealized_pct?: number | null;
+  entry_price?: number | null;    // Ethereum trader: USD per token paid (gas in), now, target, stop, sold at
+  price_now?: number | null;
+  tp_price?: number | null;
+  sl_price?: number | null;
+  exit_price?: number | null;
 }
 
 export interface LeaderTrade {

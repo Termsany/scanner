@@ -890,13 +890,17 @@ def test_live_eth_shows_the_ethereum_traders_trades(client, monkeypatch):
     monkeypatch.setattr(live_api, "eth_sell_values", values)
     monkeypatch.setattr(live_api, "eth_wallet", wallet)
 
+    async def decimals(tokens):
+        return {tok.lower(): 0 for tok in tokens}
+    monkeypatch.setattr(live_api, "eth_decimals", decimals)
+
     async def mk():
         async with SessionLocal() as ses:
             for sym, status, pnl, mode in [("UP", "open", None, "live"), ("NOQ", "open", None, "live"),
                                            ("WIN", "closed", 17.5, "live"), ("LOSS", "closed", -9.0, "live"),
                                            ("DRY", "closed", 100.0, "dry")]:
                 ses.add(LivePosition(mode=mode, account="eth", token_address="0x" + sym, symbol=sym, leader_wallet="signal:eth",
-                                     leader_trade_id=1, status=status, cost_usd=35.0, tokens_raw="1000", pnl_usd=pnl,
+                                     leader_trade_id=1, status=status, cost_usd=35.0, tokens_raw="1000", tokens_bought_raw="1000", pnl_usd=pnl,
                                      closed_at=live_api.datetime.now(live_api.timezone.utc) if status == "closed" else None))
             ses.add(LivePosition(mode="live", account="main", token_address="SOLX", symbol="SOLX", leader_wallet="L",
                                  leader_trade_id=1, status="closed", cost_usd=20.0, tokens_raw="0", pnl_usd=5.0))
@@ -913,6 +917,10 @@ def test_live_eth_shows_the_ethereum_traders_trades(client, monkeypatch):
     noq = next(p for p in d["open"] if p["symbol"] == "NOQ")
     assert up["value_usd"] == 50.0 and abs(up["unrealized_usd"] - 15.0) < 1e-9 and abs(up["unrealized_pct"] - 300 / 7) < 1e-9
     assert noq["value_usd"] is None and noq["unrealized_usd"] is None    # no sell quote: shown as unknown
+    # 1,000 tokens (0 decimals) for $35: $0.035 each; worth $50 now: $0.05; target +50%, stop as set
+    assert abs(up["entry_price"] - 0.035) < 1e-12 and abs(up["price_now"] - 0.05) < 1e-12
+    assert abs(up["tp_price"] - 0.035 * (1 + s.eth_tp_pct / 100)) < 1e-12 and up["sl_price"] < up["entry_price"]
+    assert noq["price_now"] is None and noq["entry_price"] == 0.035
     assert d["open_cost_usd"] == 70.0 and d["open_value_usd"] == 50.0 and abs(d["unrealized_usd"] - 15.0) < 1e-9
     assert d["realized_usd"] == 8.5 and d["realized_24h"] == 8.5 and d["wins"] == 1 and d["win_rate"] == 0.5
     assert d["eth_balance"] == 0.1 and d["eth_balance_usd"] == 200.0

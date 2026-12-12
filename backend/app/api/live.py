@@ -397,6 +397,45 @@ def eth_address() -> str | None:
         return None
 
 
+_eth_decimals: dict[str, int] = {}     # never changes for a token
+
+
+async def eth_decimals(tokens: list[str]) -> dict[str, int]:
+    """{token: decimals} from each token contract (cached for good)."""
+    from app.eth_trader import EthChain
+
+    need = [t for t in {t.lower() for t in tokens} if t not in _eth_decimals]
+    if need:
+        chain = EthChain(get_settings())
+        try:
+            for t in need:
+                try:
+                    _eth_decimals[t] = int(await chain.rpc("eth_call", [{"to": t, "data": "0x313ce567"}, "latest"]), 16)
+                except Exception:
+                    continue
+        finally:
+            await chain.http.aclose()
+    return {t: _eth_decimals[t.lower()] for t in tokens if t.lower() in _eth_decimals}
+
+
+def eth_prices(p: dict[str, Any], decimals: int | None, tp_pct: float, sl_pct: float) -> None:
+    """USD per token: what we paid (cost incl. gas / coins bought), what a sale fetches now, where the target and the
+    stop trigger (the trader compares value incl. gas to cost), and what the sale fetched for a closed trade."""
+    p["entry_price"] = p["price_now"] = p["exit_price"] = p["tp_price"] = p["sl_price"] = None
+    if decimals is None:
+        return
+    bought = int(p["tokens_bought"] or 0) / 10 ** decimals
+    left = int(p["tokens_left"] or 0) / 10 ** decimals
+    if bought > 0 and p["cost_usd"]:
+        p["entry_price"] = p["cost_usd"] / bought
+        p["tp_price"] = p["entry_price"] * (1 + tp_pct / 100)
+        p["sl_price"] = p["entry_price"] * (1 + sl_pct / 100)
+    if left > 0 and p.get("value_usd") is not None:
+        p["price_now"] = p["value_usd"] / left
+    if p["status"] == "closed" and bought > 0 and p["proceeds_usd"] is not None:
+        p["exit_price"] = p["proceeds_usd"] / bought
+
+
 async def eth_sell_values(positions: list[dict[str, Any]]) -> dict[int, float]:
     """{position id: what selling all its tokens fetches now, in USD after gas}, the trader's own exit quote."""
     from app.eth_trader import NATIVE, EthChain
@@ -455,6 +494,10 @@ async def eth_live(session: Session, _: Auth) -> dict[str, Any]:
         p["unrealized_usd"] = v + (p["proceeds_usd"] or 0) - p["cost_usd"] if v is not None else None
         p["unrealized_pct"] = p["unrealized_usd"] / p["cost_usd"] * 100 if v is not None and p["cost_usd"] else None
     marked = [p for p in opened if p["value_usd"] is not None]
+    shown_rows = opened + closed
+    decs = await eth_decimals([p["token_address"] for p in shown_rows]) if shown_rows else {}
+    for p in shown_rows:
+        eth_prices(p, decs.get(p["token_address"].lower()), s.eth_tp_pct, s.eth_sl_pct)
 
     address = eth_address() if mode == "live" else None
     wallet = (await _cached("eth:wallet:" + address, ETH_WALLET_TTL, lambda: eth_wallet(address)) or {}) if address else {}
