@@ -133,6 +133,9 @@ class Settings(BaseSettings):
     eth_rpc_url: str | None = None
     eth_private_key: str | None = None
     eth_send_url: str = "https://rpc.flashbots.net/fast"   # Flashbots Protect: transactions stay out of the mempool
+    # tried in order when ETH_SEND_URL refuses a transaction (2026-12-12: Flashbots "mev-share service error"); keep
+    # these private relays too (MEV Blocker), so a swap never falls back to the public mempool
+    eth_send_fallback_urls: list[str] = Field(default_factory=lambda: ["https://rpc.mevblocker.io"])
     eth_trade_usd: float = 50.0
     eth_max_open_usd: float = 200.0
     eth_max_daily_loss_usd: float = 100.0

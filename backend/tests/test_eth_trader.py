@@ -302,3 +302,58 @@ def test_unknown_honeypot_verdict_is_not_safe():
 
     why_unknown, _ = _db(body)
     assert why_unknown and "verdict" in why_unknown
+
+
+def test_send_retries_then_falls_back_to_another_private_relay(monkeypatch):
+    """2026-12-12: one Flashbots "mev-share service error" lost the first live buy. The same signed bytes are resent,
+    then sent through the next private relay; never through the public RPC."""
+    import pytest
+    from eth_account import Account
+
+    from app import eth_trader
+    from app.eth_trader import EthError
+
+    monkeypatch.setattr(eth_trader, "SEND_RETRY_S", 0.0)
+    key = Account.create().key.hex()
+
+    def chain_for(answers):
+        sends = []
+
+        class C(FakeChain):
+            async def rpc(self, method, params, url=None):
+                if method == "eth_getTransactionCount":
+                    return "0x0"
+                if method == "eth_maxPriorityFeePerGas":
+                    return hex(10 ** 9)
+                if method == "eth_getBlockByNumber":
+                    return {"baseFeePerGas": hex(5 * 10 ** 8)}
+                if method == "eth_sendRawTransaction":
+                    sends.append((url, params[0]))
+                    a = answers.pop(0)
+                    if isinstance(a, Exception):
+                        raise a
+                    return a
+                if method == "eth_getTransactionReceipt":
+                    return {"status": "0x1"}
+                raise AssertionError(method)
+        return C(), sends
+
+    def trader(chain):
+        return EthSignalTrader(S(eth_trader_mode="live", eth_private_key=key, eth_rpc_url="https://public.test",
+                                 eth_send_url="https://fb.test", eth_send_fallback_urls=["https://mevb.test"]),
+                               session_factory=lambda: None, chain=chain, notify=lambda t: asyncio.sleep(0))
+
+    err = EthError("eth_sendRawTransaction: {'code': -32000, 'message': '-32000: mev-share service error'}")
+    chain, sends = chain_for([err, err, "0xviafallback"])
+    assert asyncio.run(trader(chain).send_tx("0x" + "11" * 20, "0x", 0, 21000)) == "0xviafallback"
+    assert [u for u, _ in sends] == ["https://fb.test", "https://fb.test", "https://mevb.test"]
+    assert len({raw for _, raw in sends}) == 1                  # the same signed transaction every time
+
+    chain, sends = chain_for([err, EthError("already known")])
+    h = asyncio.run(trader(chain).send_tx("0x" + "11" * 20, "0x", 0, 21000))
+    assert h.startswith("0x") and len(h) == 66                  # its own hash: the first try got through
+
+    chain, sends = chain_for([err] * 4)
+    with pytest.raises(EthError, match="failed everywhere"):
+        asyncio.run(trader(chain).send_tx("0x" + "11" * 20, "0x", 0, 21000))
+    assert "https://public.test" not in {u for u, _ in sends}

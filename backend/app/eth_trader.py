@@ -37,6 +37,8 @@ NATIVE = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
 KYBER = "https://aggregator-api.kyberswap.com/ethereum/api/v1"
 MAX_UINT = 2 ** 256 - 1
 RECEIPT_WAIT_S = 180.0
+SEND_TRIES = 2          # per relay
+SEND_RETRY_S = 1.0
 
 
 CRASH_PCT = -80.0       # a stop reading this deep is checked against a small probe sale first
@@ -411,7 +413,7 @@ class EthSignalTrader:
               "maxPriorityFeePerGas": tip, "maxFeePerGas": 2 * base + tip}
         signed = self.acct.sign_transaction(tx)
         raw = "0x" + bytes(signed.raw_transaction).hex()
-        h = await self.chain.rpc("eth_sendRawTransaction", [raw], url=self.s.eth_send_url or self.s.eth_rpc_url)
+        h = await self._send_raw(raw, "0x" + bytes(signed.hash).hex())
         t0 = time.monotonic()
         while time.monotonic() - t0 < RECEIPT_WAIT_S:
             rec = await self.chain.rpc("eth_getTransactionReceipt", [h])
@@ -421,6 +423,28 @@ class EthSignalTrader:
                 return h
             await asyncio.sleep(3)
         raise EthError(f"transaction {h} not confirmed after {RECEIPT_WAIT_S:.0f} s")
+
+    async def _send_raw(self, raw: str, local_hash: str) -> str:
+        """Send one signed transaction: ETH_SEND_URL first, then each ETH_SEND_FALLBACK_URLS (private relays too, so a
+        swap never falls back to the public mempool), SEND_TRIES times each. Resending the same signed bytes is safe:
+        one nonce, so it is mined at most once. 2026-12-12: the first live buy died on one Flashbots Protect
+        "mev-share service error" and the signal was gone."""
+        urls = list(dict.fromkeys(u for u in [self.s.eth_send_url or self.s.eth_rpc_url, *self.s.eth_send_fallback_urls]
+                                  if u))
+        errors: list[str] = []
+        for url in urls:
+            for attempt in range(SEND_TRIES):
+                try:
+                    return await self.chain.rpc("eth_sendRawTransaction", [raw], url=url) or local_hash
+                except (EthError, httpx.HTTPError, ValueError) as exc:
+                    msg = str(exc)
+                    if "already known" in msg.lower():       # an earlier try got through
+                        return local_hash
+                    errors.append(f"{url.split('/')[2]}: {msg[:120]}")
+                    log.warning("eth: send via %s failed (%d/%d): %s", url.split("/")[2], attempt + 1, SEND_TRIES,
+                                msg[:200])
+                    await asyncio.sleep(SEND_RETRY_S * (attempt + 1))
+        raise EthError("eth_sendRawTransaction failed everywhere: " + " | ".join(errors)[:260])
 
 
 def _utc(dt):
