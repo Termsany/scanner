@@ -1354,3 +1354,18 @@ export interface EthLive {
 }
 
 export type EthSettingKey = "trade_usd" | "max_open_usd" | "max_daily_loss_usd" | "tp_pct" | "sl_pct";
+
+/** Coins the owner bought by hand on top of an open Ethereum trade (GET /api/live/eth/extras). */
+export interface EthExtra {
+  position_id: number;
+  symbol: string | null;
+  token_address: string;
+  bot_tokens: number;
+  wallet_tokens: number;
+  extra_tokens: number;
+  extra_raw: string;
+  cost_estimate_usd: number | null;
+  txs: string[];
+  value_usd: number | null;
+  choice: "separate" | "adopted" | null;
+}

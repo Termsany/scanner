@@ -3,6 +3,7 @@
 import { Activity, AlertTriangle, ExternalLink, History, SlidersHorizontal } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
+import { EthExtrasPanel } from "@/components/EthExtrasPanel";
 import { Badge, Empty, Panel, Segmented, StatTile } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
 import { ago, price } from "@/lib/format";
@@ -221,6 +222,8 @@ export function EthLivePanel({ password, now }: { password: string; now: number 
       </section>
 
       <SettingsPanel data={data} password={password} onSaved={() => load()} />
+
+      {data.mode === "live" && <EthExtrasPanel password={password} onChanged={() => load()} />}
 
       <Panel icon={<Activity />} title={`Open trades · ${data.open.length}`}
         meta="valued at a real sell quote (KyberSwap, after gas)" flush>

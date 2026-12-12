@@ -958,3 +958,103 @@ def test_live_eth_settings_from_the_dashboard(client, monkeypatch):
     assert c.post("/api/live/eth/settings", json={}, headers=h).json()["chosen"] == {}          # all back to defaults
     assert c.get("/api/live/eth", headers=h).json()["trade_usd"] == 35.0
     live_api._fails.clear()
+
+
+def test_live_eth_coins_bought_by_hand(client, monkeypatch):
+    """Coins the owner bought by hand on top of a bot trade: listed with their on-chain cost, then added to the trade
+    (target and stop on the whole) or kept apart (the bot sells only its own amount)."""
+    from sqlalchemy import select
+
+    from app import eth_extras, eth_trader
+    from app.api import live as live_api
+    from app.models import LivePosition, TrackerCursor
+
+    s = get_settings()
+    live_api._fails.clear()
+    live_api._cache.clear()
+    monkeypatch.setattr(s, "live_dashboard_password", "pw-x")
+    monkeypatch.setattr(s, "eth_trader_mode", "live")
+    monkeypatch.setattr(live_api, "eth_address", lambda: "0xWALLET")
+    held = {"0xA": 4000, "0xB": 1000}
+
+    class Chain:
+        def __init__(self, _s):
+            self.http = self
+
+        async def aclose(self):
+            pass
+
+        async def eth_usd(self):
+            return 2000.0
+
+        async def balance_of(self, token, owner):
+            assert owner == "0xWALLET"
+            return held.get(token, 0)                                     # other tests' trades: nothing extra
+
+        async def decimals(self, token):
+            return 2
+
+        async def route(self, a, b, amount):
+            return {"amountOutUsd": str(amount / 100), "gasUsd": "1"}
+
+        async def rpc(self, method, params):
+            q = params[0]
+            if q["category"] == ["erc20"]:
+                return {"transfers": [{"hash": "0xBOT"}, {"hash": "0xHAND"}]}
+            if q["category"] == ["external"]:
+                return {"transfers": [{"hash": "0xHAND", "value": 0.05}, {"hash": "0xBOT", "value": 0.0175},
+                                      {"hash": "0xOTHER", "value": 1}]}
+            if "fromAddress" in q:                                            # sent through a smart account
+                return {"transfers": [{"hash": "0xHAND", "value": 0.01}]}
+            return {"transfers": [{"hash": "0xHAND", "value": 0.004}]}           # ETH the router sent back
+
+    monkeypatch.setattr(eth_trader, "EthChain", Chain)
+    ids = {}
+
+    async def mk():
+        async with SessionLocal() as ses:
+            for sym in ("A", "B"):
+                p = LivePosition(mode="live", account="eth", token_address="0x" + sym, symbol=sym, leader_wallet="signal:eth",
+                                 leader_trade_id=1, status="open", cost_usd=35.0, tokens_raw="1000",
+                                 tokens_bought_raw="1000", buy_signature="0xBOT", fills=[])
+                ses.add(p)
+                await ses.flush()
+                ids[sym] = p.id
+            await ses.commit()
+
+    c = client
+    c.portal.call(mk)
+    h = {"X-Live-Password": "pw-x"}
+    assert c.get("/api/live/eth/extras").status_code == 401
+    d = c.get("/api/live/eth/extras", headers=h).json()["extras"]
+    assert len(d) == 1                                                              # B: the wallet holds only the bot's
+    e = d[0]
+    assert e["symbol"] == "A" and e["extra_raw"] == "3000" and e["extra_tokens"] == 30 and e["bot_tokens"] == 10
+    assert abs(e["cost_estimate_usd"] - 112.0) < 1e-9 and e["txs"] == ["0xhand"] and e["value_usd"] == 29.0
+    assert e["choice"] is None
+    url = f"/api/live/eth/positions/{ids['A']}/extra"
+    assert c.post(url, json={"action": "separate"}).status_code == 401              # signed-in admin only
+    assert c.post(url, json={"action": "sell"}, headers=h).status_code == 400
+    assert c.post(f"/api/live/eth/positions/{ids['B']}/extra", json={"action": "separate"}, headers=h).status_code == 409
+    assert c.post(url, json={"action": "separate"}, headers=h).status_code == 200
+    assert c.get("/api/live/eth/extras", headers=h).json()["extras"][0]["choice"] == "separate"
+    assert c.post(url, json={"action": "adopt"}, headers=h).status_code == 400       # cost is needed
+    r = c.post(url, json={"action": "adopt", "cost_usd": 112}, headers=h)
+    assert r.status_code == 200 and r.json()["tokens_raw"] == "4000" and r.json()["cost_usd"] == 147.0
+    assert c.get("/api/live/eth/extras", headers=h).json()["extras"] == []            # nothing extra any more
+
+    async def check():
+        async with SessionLocal() as ses:
+            p = await ses.get(LivePosition, ids["A"])
+            assert p.tokens_bought_raw == "4000" and p.fills[-1]["side"] == "buy_hand" and p.fills[-1]["txs"] == ["0xhand"]
+            row = await ses.get(TrackerCursor, eth_extras.key(ids["A"]))
+            assert '"adopted"' in row.value
+            for sym in ("A", "B"):
+                await ses.delete(await ses.get(LivePosition, ids[sym]))
+            for k in (await ses.execute(select(TrackerCursor).where(TrackerCursor.key.like("eth:extra:%")))).scalars():
+                await ses.delete(k)
+            await ses.commit()
+
+    c.portal.call(check)
+    live_api._fails.clear()
+    live_api._cache.clear()

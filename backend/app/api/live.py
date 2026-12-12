@@ -547,6 +547,106 @@ async def eth_settings_save(body: EthSettingsIn, request: Request, session: Sess
             "effective": {**eth_settings.defaults(get_settings()), **chosen}}
 
 
+async def eth_extras_scan(positions: list[LivePosition], address: str) -> list[dict[str, Any]]:
+    """For each open position: the wallet's balance of its coin, the extra over the bot's amount, an estimate of what
+    the extra cost (from the transfer history), and what it would fetch now."""
+    from app import eth_extras
+    from app.eth_trader import NATIVE, EthChain
+
+    chain = EthChain(get_settings())
+    out = []
+    try:
+        eth_usd = await chain.eth_usd()
+        for p in positions:
+            held = await chain.balance_of(p.token_address, address)
+            extra = held - int(p.tokens_raw or 0)
+            if extra <= 0:
+                continue
+            dec = await chain.decimals(p.token_address)
+            skip = {p.buy_signature or ""} | {t for f in (p.fills or []) for t in (f.get("txs") or [])}
+            try:
+                eth, txs = await eth_extras.manual_buys(chain, address, p.token_address, skip)
+                est = eth * eth_usd if eth else None
+            except Exception:
+                est, txs = None, []
+            q = await chain.route(p.token_address, NATIVE, extra)
+            out.append({"position_id": p.id, "symbol": p.symbol, "token_address": p.token_address,
+                        "bot_tokens": int(p.tokens_raw or 0) / 10 ** dec, "wallet_tokens": held / 10 ** dec,
+                        "extra_tokens": extra / 10 ** dec, "extra_raw": str(extra), "cost_estimate_usd": est,
+                        "txs": txs, "value_usd": (float(q.get("amountOutUsd") or 0) - float(q.get("gasUsd") or 0))
+                        if q else None})
+    finally:
+        await chain.http.aclose()
+    return out
+
+
+@router.get("/eth/extras")
+async def eth_extras_list(session: Session, _: Auth) -> dict[str, Any]:
+    """Coins the owner bought by hand on top of the bot's open positions, and what they chose for them."""
+    from sqlalchemy import select
+
+    from app import eth_extras
+    from app.eth_trader import ACCOUNT
+
+    s = get_settings()
+    address = eth_address() if (s.eth_trader_mode or "").lower() == "live" else None
+    if not address:
+        return {"extras": []}
+    rows = (await session.execute(select(LivePosition).where(
+        LivePosition.account == ACCOUNT, LivePosition.mode == "live", LivePosition.status == "open"))).scalars().all()
+    ids = ",".join(str(p.id) for p in rows)
+    found = (await _cached("eth:extras:" + ids, ETH_QUOTE_TTL, lambda: eth_extras_scan(rows, address)) or []) if rows else []
+    for e in found:
+        e["choice"] = (await eth_extras.choice(session, e["position_id"])).get("mode")
+    return {"extras": found}
+
+
+class EthExtraIn(StrictIn):
+    action: str                 # "adopt" | "separate"
+    cost_usd: float | None = None
+
+
+@router.post("/eth/positions/{position_id}/extra")
+async def eth_extra_choose(position_id: int, body: EthExtraIn, request: Request, session: Session,
+                           _: Auth) -> dict[str, Any]:
+    """adopt: the coins the owner added join the bot's position, with their cost. separate: they stay the owner's."""
+    from app import eth_extras
+    from app.eth_trader import ACCOUNT, EthChain
+    from app.users import audit
+
+    if body.action not in ("adopt", "separate"):
+        raise HTTPException(400, "action must be adopt or separate")
+    p = await session.get(LivePosition, position_id)
+    if p is None or p.account != ACCOUNT or p.mode != "live" or p.status != "open":
+        raise HTTPException(404, "No such open Ethereum position")
+    address = eth_address()
+    if not address:
+        raise HTTPException(409, "The Ethereum trader is not live")
+    chain = EthChain(get_settings())
+    try:
+        extra = await chain.balance_of(p.token_address, address) - int(p.tokens_raw or 0)
+    finally:
+        await chain.http.aclose()
+    if extra <= 0:
+        raise HTTPException(409, "The wallet holds no more of this coin than the bot's position")
+    actor = await _actor(session, request)
+    now = datetime.now(timezone.utc).isoformat()
+    if body.action == "adopt":
+        if body.cost_usd is None or not 0 < body.cost_usd <= 100_000:
+            raise HTTPException(400, "Give what the added coins cost (USD)")
+        listed = await eth_extras_scan([p], address)
+        txs = listed[0]["txs"] if listed else []
+        eth_extras.adopt(p, extra, body.cost_usd, txs, now)
+        await eth_extras.remember(session, p.id, {"mode": "adopted", "tokens": str(extra), "at": now})
+    else:
+        await eth_extras.remember(session, p.id, {"mode": "separate", "tokens": str(extra), "at": now})
+    await audit(session, actor, "eth_extra_" + body.action, p.symbol or str(p.id),
+                {"position": p.id, "extra_raw": str(extra), "cost_usd": body.cost_usd}, _ip(request))
+    await session.commit()
+    _cache.clear()
+    return {"ok": True, "action": body.action, "tokens_raw": p.tokens_raw, "cost_usd": p.cost_usd}
+
+
 @router.get("/holdings")
 async def holdings(request: Request, session: Session, _: Auth) -> dict[str, Any]:
     """Every coin in each account's wallet with its value now, and the bot position (and target) it belongs to."""
