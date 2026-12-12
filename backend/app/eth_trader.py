@@ -145,6 +145,7 @@ class EthSignalTrader:
     def __init__(self, settings: Settings | None = None, session_factory=None, chain: EthChain | None = None,
                  notify=None) -> None:
         self.s = settings or get_settings()
+        self.base = self.s                       # the .env; self.s = it with the owner's dashboard choices on top
         if session_factory is None:
             from app.db import SessionLocal
 
@@ -207,10 +208,26 @@ class EthSignalTrader:
 
     async def step(self) -> None:
         async with self.Session() as session:
+            await self.load_settings(session)
             await self.entries(session)
             await self.exits(session)
             await self.beat(session)
         await self.maybe_report()
+
+    async def load_settings(self, session) -> None:
+        """Size, limits, target and stop as the owner set them on the dashboard (app/eth_settings.py), else the .env."""
+        from app import eth_settings
+
+        try:
+            chosen = await eth_settings.stored(session)
+        except Exception:
+            log.warning("eth: settings unreadable; keeping the last ones", exc_info=True)
+            return
+        new = eth_settings.effective(self.base, chosen)
+        if any(getattr(new, n) != getattr(self.s, n) for n, _, _ in eth_settings.FIELDS.values()):
+            log.info("eth: settings now $%.2f a trade, $%.0f open, $%.0f daily loss, +%g%% / %g%%", new.eth_trade_usd,
+                     new.eth_max_open_usd, new.eth_max_daily_loss_usd, new.eth_tp_pct, new.eth_sl_pct)
+        self.s = new
 
     async def beat(self, session) -> None:
         """Heartbeat for deploy/monitor/watchdog.py (2026-12-03..08 the trader stood still for days unnoticed), and the

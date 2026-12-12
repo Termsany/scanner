@@ -921,3 +921,32 @@ def test_live_eth_shows_the_ethereum_traders_trades(client, monkeypatch):
     assert d["address"] is None and [p["symbol"] for p in d["closed"]] == ["DRY"]
     live_api._fails.clear()
     live_api._cache.clear()
+
+
+def test_live_eth_settings_from_the_dashboard(client, monkeypatch):
+    from app.api import live as live_api
+
+    s = get_settings()
+    live_api._fails.clear()
+    live_api._cache.clear()
+    monkeypatch.setattr(s, "live_dashboard_password", "pw-set")
+    monkeypatch.setattr(s, "eth_trader_mode", "dry")
+    monkeypatch.setattr(s, "eth_trade_usd", 35.0)
+    monkeypatch.setattr(s, "eth_tp_pct", 50.0)
+    monkeypatch.setattr(s, "eth_sl_pct", -25.0)
+    h = {"X-Live-Password": "pw-set"}
+    c = client
+    assert c.post("/api/live/eth/settings", json={"trade_usd": 60}).status_code == 401      # signed-in admin only
+    r = c.post("/api/live/eth/settings", json={"trade_usd": 60, "max_open_usd": 300, "max_daily_loss_usd": 150,
+                                                "sl_pct": -15}, headers=h)
+    assert r.status_code == 200
+    assert r.json()["chosen"] == {"trade_usd": 60.0, "max_open_usd": 300.0, "max_daily_loss_usd": 150.0, "sl_pct": -15.0}
+    d = c.get("/api/live/eth", headers=h).json()
+    assert d["trade_usd"] == 60.0 and d["sl_pct"] == -15.0 and d["tp_pct"] == 50.0           # TP left empty: default
+    assert d["settings"]["defaults"]["trade_usd"] == 35.0 and "tp_pct" not in d["settings"]["chosen"]
+    for bad in ({"sl_pct": 10}, {"tp_pct": 0}, {"trade_usd": 100, "max_open_usd": 50}, {"trade_usd": -5}):
+        assert c.post("/api/live/eth/settings", json=bad, headers=h).status_code == 400, bad
+    assert c.post("/api/live/eth/settings", json={"trade_usd": "lots"}, headers=h).status_code == 422
+    assert c.post("/api/live/eth/settings", json={}, headers=h).json()["chosen"] == {}          # all back to defaults
+    assert c.get("/api/live/eth", headers=h).json()["trade_usd"] == 35.0
+    live_api._fails.clear()

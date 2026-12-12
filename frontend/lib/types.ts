@@ -1340,5 +1340,12 @@ export interface EthLive {
   realized_24h: number;
   wins: number;
   win_rate: number | null;
+  settings: {
+    chosen: Partial<Record<EthSettingKey, number>>;
+    defaults: Record<EthSettingKey, number>;
+    limits: Record<EthSettingKey, [number, number]>;
+  };
   updated_at: string;
 }
+
+export type EthSettingKey = "trade_usd" | "max_open_usd" | "max_daily_loss_usd" | "tp_pct" | "sl_pct";

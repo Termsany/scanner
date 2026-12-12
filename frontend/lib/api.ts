@@ -32,6 +32,7 @@ import type {
   TokenQuery,
   TargetBody,
   EthLive,
+  EthSettingKey,
   Holdings,
   PriceOrderIn,
   PriceOrderOut,
@@ -198,6 +199,13 @@ export const api = {
 
   ethLive: (password: string, signal?: AbortSignal) =>
     request<EthLive>("/api/live/eth", { ...adm(password), signal }),
+
+  ethSettings: (password: string, body: Partial<Record<EthSettingKey, number | null>>) =>
+    request<{ ok: boolean; chosen: Partial<Record<EthSettingKey, number>> }>("/api/live/eth/settings", {
+      method: "POST",
+      ...adm(password),
+      body: JSON.stringify(body),
+    }),
 
   holdings: (password: string, signal?: AbortSignal) =>
     request<Holdings>("/api/live/holdings", { ...adm(password), signal }),
