@@ -443,7 +443,7 @@ async def eth_live(session: Session, _: Auth) -> dict[str, Any]:
     rows = (await session.execute(select(LivePosition).where(
         LivePosition.account == ACCOUNT, LivePosition.mode == shown)
         .order_by(LivePosition.opened_at.desc()).limit(300))).scalars().all()
-    opened = [_pos(p) for p in rows if p.status == "open"]
+    opened = [_pos(p) for p in rows if p.status in ("open", "pending")]
     closed = [_pos(p) for p in rows if p.status == "closed"]
     failed = [_pos(p) for p in rows if p.status == "failed"][:30]
 

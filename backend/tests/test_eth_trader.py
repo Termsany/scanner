@@ -547,3 +547,63 @@ class _FakeSession:
 
     async def commit(self):
         pass
+
+
+def test_a_buy_sent_before_a_restart_is_recorded_and_finished_later(monkeypatch):
+    """2026-12-12 BATON: the worker restarted while waiting for a buy's receipt; the coins landed but no row existed,
+    so nothing would ever sell them. The row is written as "pending" the moment the transaction is sent, and the next
+    worker's reconcile() opens it with the wallet's coins (or fails it)."""
+    from eth_account import Account
+
+    key = Account.create().key.hex()
+    router = "0x" + "11" * 20
+    state = {"receipt": None, "balance": 0}
+
+    class C(FakeChain):
+        async def build(self, q, who):
+            return {"routerAddress": router, "data": "0xab", "transactionValue": q["amountIn"], "gas": "200000"}
+
+        async def balance_of(self, token, owner):
+            return state["balance"]
+
+        async def rpc(self, method, params, url=None):
+            if method == "eth_call":
+                return "0x"
+            if method == "eth_getTransactionCount":
+                return "0x0"
+            if method == "eth_maxPriorityFeePerGas":
+                return hex(10 ** 9)
+            if method == "eth_getBlockByNumber":
+                return {"baseFeePerGas": hex(10 ** 8)}
+            if method == "eth_sendRawTransaction":
+                return "0xbaton"
+            if method == "eth_getTransactionReceipt":
+                if state["receipt"] == "stop":
+                    raise asyncio.CancelledError()            # the worker is killed while it waits
+                return state["receipt"]
+            raise AssertionError(method)
+
+    async def body(sess):
+        from app.models import Signal
+        tr = EthSignalTrader(S(eth_trader_mode="live", eth_private_key=key, eth_rpc_url="https://eth.test",
+                               eth_router_allowlist=[router]),
+                             session_factory=lambda: _Ctx(sess), chain=C(), notify=lambda t: asyncio.sleep(0))
+        tok = _tok("0xbaton")
+        sess.add(tok)
+        await sess.flush()
+        state["receipt"] = "stop"
+        try:
+            await tr.buy(sess, tok, Signal(id=7, token_id=tok.id, score=80, price_usd=1.0, payload={}))
+        except asyncio.CancelledError:
+            pass
+        p = (await sess.execute(select(LivePosition))).scalars().one()
+        before = (p.status, p.buy_signature, p.tokens_raw)
+        held = await tr.skip_reason(sess, tok)                 # a pending buy counts as holding the coin
+        state["receipt"], state["balance"] = {"status": "0x1"}, 143_351
+        await tr.reconcile(sess)
+        return before, held, p
+
+    before, held, p = _db(body)
+    assert before == ("pending", "0xbaton", "0")
+    assert held == "already holding"
+    assert p.status == "open" and p.tokens_raw == "143351" and p.cost_usd > 49
