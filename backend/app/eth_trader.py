@@ -560,38 +560,7 @@ class EthSignalTrader:
         return True
 
     async def _can_take_coins(self, session, tok: Token) -> str | None:
-        """A reason to skip when the coin's creator or owner can move anyone's coins without their approval: a
-        transferFrom from a big holder (the pool) with no allowance, simulated with eth_call, must fail. 2026-12-12 a
-        copycat CALYPSO passed every security check (GoPlus clean, open source, sells fine) and its creator took the
-        bot's coins a minute after the buy. Nothing to check (no creator / holder known, the RPC down) = no verdict,
-        the other checks decide."""
-        from app.models import SecurityAudit
-
-        raw = (await session.execute(select(SecurityAudit.raw).where(SecurityAudit.token_id == tok.id))).scalar()
-        gp = (raw or {}).get("goplus") or {} if isinstance(raw, dict) else {}
-        zero = {"", "0x" + "0" * 40, "0x000000000000000000000000000000000000dead"}
-        who = {a.lower() for a in (gp.get("creator_address"), gp.get("owner_address")) if a and a.lower() not in zero}
-        holders = [h.get("address", "").lower() for h in (gp.get("holders") or []) if isinstance(h, dict)]
-        holder = next((h for h in holders if h and h not in who and h not in zero), None)
-        if not who or not holder:
-            return None
-        try:
-            bal = await self.chain.balance_of(tok.address, holder)
-            if bal <= 0:
-                return None
-            amount = max(1, bal // 10 ** 6)
-            data = ("0x23b872dd" + holder[2:].rjust(64, "0") + "000000000000000000000000000000000000dead".rjust(64, "0")
-                    + hex(amount)[2:].rjust(64, "0"))
-            for a in sorted(who):
-                try:
-                    out = await self.chain.rpc("eth_call", [{"from": a, "to": tok.address, "data": data}, "latest"])
-                except EthError:
-                    continue                                  # reverted: no allowance, no transfer, as it should be
-                if out is not None and (out in ("0x", "") or int(out, 16) != 0):   # done (or no bool returned)
-                    return f"its creator {a[:10]} can take holders' coins (transferFrom with no allowance)"
-        except Exception as exc:
-            log.info("eth: no take-coins check for %s: %s", tok.symbol, str(exc)[:120])
-        return None
+        return await can_take_coins(session, tok, self.chain)
 
     async def _hand_sale(self, p: LivePosition) -> tuple[str, float, float, datetime | None] | None:
         """The last sale of this coin from the wallet that isn't one of the bot's: (tx, the bot's share of the ETH it
@@ -821,6 +790,41 @@ def _utc(dt):
 
 # A stopping worker starts no new trade, and waits for one already running (app/shutdown.py). A refused buy is just
 # not made; a refused sell leaves the position open for the next worker.
+async def can_take_coins(session, tok: Token, chain: "EthChain") -> str | None:
+    """A reason to skip when the coin's creator or owner can move anyone's coins without their approval: a
+    transferFrom from a big holder (the pool) with no allowance, simulated with eth_call, must fail. 2026-12-12 a
+    copycat CALYPSO passed every security check (GoPlus clean, open source, sells fine) and its creator took the
+    bot's coins a minute after the buy. Nothing to check (no creator / holder known, the RPC down) = no verdict,
+    the other checks decide. Used by the trader and by the signal_eth_rt_safe paper."""
+    from app.models import SecurityAudit
+
+    raw = (await session.execute(select(SecurityAudit.raw).where(SecurityAudit.token_id == tok.id))).scalar()
+    gp = (raw or {}).get("goplus") or {} if isinstance(raw, dict) else {}
+    zero = {"", "0x" + "0" * 40, "0x000000000000000000000000000000000000dead"}
+    who = {a.lower() for a in (gp.get("creator_address"), gp.get("owner_address")) if a and a.lower() not in zero}
+    holders = [h.get("address", "").lower() for h in (gp.get("holders") or []) if isinstance(h, dict)]
+    holder = next((h for h in holders if h and h not in who and h not in zero), None)
+    if not who or not holder:
+        return None
+    try:
+        bal = await chain.balance_of(tok.address, holder)
+        if bal <= 0:
+            return None
+        amount = max(1, bal // 10 ** 6)
+        data = ("0x23b872dd" + holder[2:].rjust(64, "0") + "000000000000000000000000000000000000dead".rjust(64, "0")
+                + hex(amount)[2:].rjust(64, "0"))
+        for a in sorted(who):
+            try:
+                out = await chain.rpc("eth_call", [{"from": a, "to": tok.address, "data": data}, "latest"])
+            except EthError:
+                continue                                  # reverted: no allowance, no transfer, as it should be
+            if out is not None and (out in ("0x", "") or int(out, 16) != 0):   # done (or no bool returned)
+                return f"its creator {a[:10]} can take holders' coins (transferFrom with no allowance)"
+    except Exception as exc:
+        log.info("eth: no take-coins check for %s: %s", tok.symbol, str(exc)[:120])
+    return None
+
+
 from app import shutdown as _shutdown  # noqa: E402
 
 EthSignalTrader.buy = _shutdown.guarded("eth buy", lambda exc: False)(EthSignalTrader.buy)    # type: ignore[method-assign]

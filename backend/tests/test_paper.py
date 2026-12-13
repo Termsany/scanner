@@ -653,6 +653,40 @@ def test_signal_eth_rt_skips_coins_that_cannot_be_sold_back(monkeypatch):
     assert _db(body)
 
 
+def test_signal_eth_rt_safe_also_skips_coins_whose_creator_can_take_them(monkeypatch):
+    from app import eth_quotes, paper
+
+    async def fake_rt(token, usd):
+        return 1.0
+    checked = []
+
+    async def fake_take(session, tok, s):
+        checked.append(tok.address)
+        return "its creator 0xbad can take holders' coins" if tok.address == "0xdrain" else None
+    monkeypatch.setattr(eth_quotes, "roundtrip_loss_pct", fake_rt)
+    monkeypatch.setattr(paper, "_takeable", fake_take)
+    s = _settings(paper_eth_quotes=True)
+
+    async def body(sess):
+        toks = [Token(chain=Chain.ethereum, address=a, symbol=a[2:].upper()) for a in ("0xclean", "0xdrain")]
+        sess.add_all(toks)
+        await sess.flush()
+        await process_entries(sess, s)                 # cursors
+        await sess.commit()
+        for t in toks:
+            sess.add(Signal(token_id=t.id, score=85, badge=Badge.strong_alpha, price_usd=1.0, payload={}))
+        await sess.commit()
+        await process_entries(sess, s)
+        await sess.commit()
+        rows = (await sess.execute(select(PaperPosition).where(
+            PaperPosition.strategy.in_(["signal_eth_rt", "signal_eth_rt_safe"])))).scalars().all()
+        return {(r.token_address, r.strategy) for r in rows}
+
+    got = _db(body)
+    assert got == {("0xclean", "signal_eth_rt"), ("0xdrain", "signal_eth_rt"), ("0xclean", "signal_eth_rt_safe")}
+    assert sorted(checked) == ["0xclean", "0xdrain"]                # once per signal
+
+
 def test_roundtrip_loss_from_kyber_quotes():
     import asyncio
 

@@ -70,6 +70,9 @@ class Strategy:
     max_roundtrip_pct: float | None = None
     costs: bool = False     # also charge what a real trade pays on top of slippage: the chain's gas on each swap
                             # (PAPER_ETH_GAS_USD on Ethereum) and the token's buy / sell tax; skip honeypots
+    # signal strategies on Ethereum: skip a coin whose creator / owner can take holders' coins with no approval
+    # (app.eth_trader.can_take_coins, the live trader's check since 2026-12-12)
+    skip_takeable: bool = False
 
 
 # priced and closed by their own loops (app/sniper.py, app/grad.py), second by second
@@ -145,6 +148,12 @@ STRATEGIES: dict[str, Strategy] = {s.name: s for s in (
     # the same rule, only coins a real quote says can be sold back (round trip under 5%)
     Strategy("signal_eth_rt", "Scanner signal, score >= 80, Ethereum only, round trip under 5% on a real quote "
              "(with gas and tax)", min_score=80, chains=("ethereum",), costs=True, max_roundtrip_pct=5.0),
+    # (user's request 2026-12-12) a copycat CALYPSO's creator took the live bot's coins a minute after the buy, and 12
+    # of the 35 coins signal_eth_rt traded have that backdoor (used on 10-70 wallets each): the paper can't see it,
+    # the live trader now skips them. The same rule with that skip, to follow next to signal_eth_rt
+    Strategy("signal_eth_rt_safe", "Scanner signal, score >= 80, Ethereum only, round trip under 5%, and the coin's "
+             "creator can't take holders' coins (with gas and tax)", min_score=80, chains=("ethereum",), costs=True,
+             max_roundtrip_pct=5.0, skip_takeable=True),
     Strategy("signal_eth_liq100", "Scanner signal, score >= 80, Ethereum only, liquidity $100k+ (with gas and tax)",
              min_score=80, chains=("ethereum",), costs=True, min_liquidity=100_000.0),
     Strategy("signal_gecko_first", "Scanner signal, score >= 80: the token's first signal, found by GeckoTerminal "
@@ -459,11 +468,28 @@ async def process_entries(session: AsyncSession, s: Settings | None = None,
                         log.info("paper %s: skip %s (round trip %s%%)", strat.name, tok.symbol, loss)
                         continue
                     trigger += f" rt {loss:.1f}%"
+                if strat.skip_takeable:
+                    if "takeable" not in bought_by:            # one check per signal, shared by the strategies
+                        bought_by["takeable"] = bool(await _takeable(session, tok, s))
+                    if bought_by["takeable"]:
+                        log.info("paper %s: skip %s (its creator can take holders' coins)", strat.name, tok.symbol)
+                        continue
                 if _open(session, keys, strat, chain=tok.chain, token=tok.address, symbol=tok.symbol,
                          price=sig.price_usd or 0.0, trigger=trigger, at=now, s=s, costs=costs):
                     opened += 1
         await _set_cursor(session, CURSOR_SIGNALS, max_sig)
     return opened
+
+
+async def _takeable(session: AsyncSession, tok: Token, s: Settings) -> str | None:
+    """Why the coin's creator / owner could take the paper's coins (the live trader's check), or None."""
+    from app.eth_trader import EthChain, can_take_coins
+
+    chain = EthChain(s)
+    try:
+        return await can_take_coins(session, tok, chain)
+    finally:
+        await chain.http.aclose()
 
 
 # ---------------------------------------------------------------------------
