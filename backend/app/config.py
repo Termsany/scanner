@@ -209,6 +209,26 @@ class Settings(BaseSettings):
     grad_max_open: int = 40
 
     # Paper pre-graduation trades (app/curve.py): buy late on the pump.fun bonding curve, sell at graduation.
+    # paper trades in new pump.fun coins on a custom pair (stocks, BTC / ETH, metals, other pump coins): app/pair_curve.py
+    pair_paper_enabled: bool = False
+    pair_rpc_url: str | None = None              # Solana RPC for the curve / mint reads; default LIVE_RPC_URL, SOLANA_RPC_URL
+    pair_kinds: str = "stock,crypto,meme"        # which quotes to trade: stock / crypto (BTC, ETH, metals) / meme
+    pair_skip_usdc: bool = True                  # USDC-paired coins are ordinary launches: not traded
+    pair_size_usd: float = 50.0
+    pair_latency_s: float = 2.0                  # our assumed delay from decision to a landed buy
+    pair_poll_s: float = 2.0                     # curve reads of held coins this often
+    pair_protocol_fee_pct: float = 0.95          # pump.fun's protocol fee on a custom-pair curve, each way
+    pair_creator_fee_pct: float = 0.30           # creator fee when the curve doesn't set its own
+    pair_swap_cost_pct: float = 1.0              # USD -> quote and quote -> USD (Jupiter swap + slippage), each way
+    pair_grad_exit_extra_pct: float = 3.0        # graduation exit: the real sale is in the fresh PumpSwap pool
+    pair_tp_pct: float = 100.0
+    pair_sl_pct: float = -50.0
+    pair_max_hold_s: float = 7200.0
+    pair_max_open: int = 30
+    pair_max_depth: int = 2                      # quote chains: 0 = listed quote, 1+ = quote is itself a pump coin
+    pair_max_launch_pct: float = 10.0            # skip if this % of the supply was already bought at our read
+    pair_max_creator_launches: int = 3           # skip a creator's 4th+ coin within 24 h
+    pair_telegram: bool = True                   # Telegram note on each paper buy / sell
     curve_paper_enabled: bool = False
     curve_feed: str = "auto"                     # auto / helius / hybrid / pumpportal (see app/curve.py)
     curve_pp_from_pct: float = 50.0              # hybrid: stream a token from PumpPortal once this far along
