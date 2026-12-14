@@ -19,7 +19,7 @@ CREATOR = b58encode(bytes([9]) * 32)
 
 def S(**kw):
     base = dict(pair_paper_enabled=True, pair_size_usd=50.0, pair_latency_s=2.0, pair_swap_cost_pct=1.0,
-                pair_protocol_fee_pct=0.95, pair_creator_fee_pct=0.30, pair_tp_pct=100.0, pair_sl_pct=-50.0,
+                pair_protocol_fee_pct=0.95, pair_creator_fee_pct=0.30, pair_tp_pct=300.0, pair_sl_pct=-50.0,
                 pair_max_hold_s=7200.0, pair_grad_exit_extra_pct=3.0, pair_max_open=30, pair_max_depth=2,
                 pair_max_launch_pct=10.0, pair_max_creator_launches=3, pair_telegram=False)
     base.update(kw)
@@ -137,7 +137,9 @@ def test_fill_after_delay_and_take_profit():
     q_in = 50 * 0.99 / 200 * (1 - 0.0125)
     assert abs(h.tokens - 1e9 * q_in / (20 + q_in)) < 1e-3 and pp.opened == [h]
     assert abs(h.market - 20 / 1e9 * 200) < 1e-15
-    pp.on_curve(h, cur(700_000_000, 41.0), 5.0)               # spot ~2.9x: take profit
+    pp.on_curve(h, cur(700_000_000, 41.0), 4.0)               # spot ~2.9x: under +300%, still held
+    assert h.closed is None
+    pp.on_curve(h, cur(500_000_000, 45.0), 5.0)               # spot 4.5x (+350%): take profit
     assert h.closed["reason"] == "take_profit" and h.closed["pnl"] > 0
 
 
@@ -176,7 +178,7 @@ def test_rows_on_paper_and_resume():
             await pp2.resume(s)
         r = pp2.held[("pair_stock", "M")]
         assert r.tokens == h.tokens and r.curve == "C" and r.at is not None
-        pp.on_curve(h, cur(700_000_000, 41.0), 5.0)
+        pp.on_curve(h, cur(500_000_000, 45.0), 5.0)
         async with Session() as s:
             await pp.flush(s)
         async with Session() as s:

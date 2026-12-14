@@ -236,11 +236,11 @@ STRATEGIES: dict[str, Strategy] = {s.name: s for s in (
     # run by app/pair_curve.py (user's request 2026-12-14): new pump.fun coins on a custom pair, $50 at launch, only
     # when the coin and its quote can be sold back; one strategy per kind of quote to compare them
     Strategy("pair_stock", "Custom pair at launch: coin priced in a tokenized stock (Nvidia, SpaceX...), $50, "
-             "sell checks, TP +100% / SL -50% / graduation / 2 h", tp_pct=100.0, sl_pct=-50.0, max_hold_minutes=120),
+             "sell checks, TP +300% / SL -50% / graduation / 2 h", tp_pct=300.0, sl_pct=-50.0, max_hold_minutes=120),
     Strategy("pair_crypto", "Custom pair at launch: coin priced in wrapped BTC / ETH or a metal, $50, sell checks, "
-             "TP +100% / SL -50% / graduation / 2 h", tp_pct=100.0, sl_pct=-50.0, max_hold_minutes=120),
+             "TP +300% / SL -50% / graduation / 2 h", tp_pct=300.0, sl_pct=-50.0, max_hold_minutes=120),
     Strategy("pair_meme", "Custom pair at launch: coin priced in another pump coin (BCAT...), $50, sell checks, "
-             "TP +100% / SL -50% / graduation / 2 h", tp_pct=100.0, sl_pct=-50.0, max_hold_minutes=120),
+             "TP +300% / SL -50% / graduation / 2 h", tp_pct=300.0, sl_pct=-50.0, max_hold_minutes=120),
     # user's choice (2026-11-23): curve_70 traded with real money ($10); sells just before graduation
     Strategy("curve_70_live", "Bonding curve: $10, buy at 70% sold, sell at 99% (before graduation), stop -25% "
              "(curve_70 for real)", tp_pct=0.0, sl_pct=-25.0, max_hold_minutes=60),

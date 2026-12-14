@@ -221,7 +221,7 @@ class Settings(BaseSettings):
     pair_creator_fee_pct: float = 0.30           # creator fee when the curve doesn't set its own
     pair_swap_cost_pct: float = 1.0              # USD -> quote and quote -> USD (Jupiter swap + slippage), each way
     pair_grad_exit_extra_pct: float = 3.0        # graduation exit: the real sale is in the fresh PumpSwap pool
-    pair_tp_pct: float = 100.0
+    pair_tp_pct: float = 300.0                   # user's choice 2026-12-14
     pair_sl_pct: float = -50.0
     pair_max_hold_s: float = 7200.0
     pair_max_open: int = 30
