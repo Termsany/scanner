@@ -83,7 +83,7 @@ SELF_PRICED = ("snipe_all", "snipe_momentum", "grad_all", "grad_confirm", "curve
                "curve_70_organic_slow", "curve_70_organic_grad", "curve_70_organic_v2",
                "curve_70_organic_v2_late_sl", "curve_70_quiet", "curve_70_quiet_wide_sl", "curve_70_balanced",
                "curve_70_slow3", "curve_70_organic_2min", "curve_70_organic_be50",
-               "curve_70_organic_safe", "curve_70_organic_dev4")
+               "curve_70_organic_safe", "curve_70_organic_dev4", "pair_stock", "pair_crypto", "pair_meme")
 
 STRATEGIES: dict[str, Strategy] = {s.name: s for s in (
     Strategy("wallet_follow", "Follow a tracked wallet (exit when it sells)"),
@@ -233,6 +233,14 @@ STRATEGIES: dict[str, Strategy] = {s.name: s for s in (
              tp_pct=0.0, sl_pct=-25.0, max_hold_minutes=60),
     Strategy("curve_70_slow3", "Bonding curve: 70% reached 3+ min after launch; rides graduation, sells 30% under "
              "the high, stop -25%", tp_pct=0.0, sl_pct=-25.0, max_hold_minutes=60),
+    # run by app/pair_curve.py (user's request 2026-12-14): new pump.fun coins on a custom pair, $50 at launch, only
+    # when the coin and its quote can be sold back; one strategy per kind of quote to compare them
+    Strategy("pair_stock", "Custom pair at launch: coin priced in a tokenized stock (Nvidia, SpaceX...), $50, "
+             "sell checks, TP +300% / SL -50% / graduation / 2 h", tp_pct=300.0, sl_pct=-50.0, max_hold_minutes=120),
+    Strategy("pair_crypto", "Custom pair at launch: coin priced in wrapped BTC / ETH or a metal, $50, sell checks, "
+             "TP +300% / SL -50% / graduation / 2 h", tp_pct=300.0, sl_pct=-50.0, max_hold_minutes=120),
+    Strategy("pair_meme", "Custom pair at launch: coin priced in another pump coin (BCAT...), $50, sell checks, "
+             "TP +300% / SL -50% / graduation / 2 h", tp_pct=300.0, sl_pct=-50.0, max_hold_minutes=120),
     # user's choice (2026-11-23): curve_70 traded with real money ($10); sells just before graduation
     Strategy("curve_70_live", "Bonding curve: $10, buy at 70% sold, sell at 99% (before graduation), stop -25% "
              "(curve_70 for real)", tp_pct=0.0, sl_pct=-25.0, max_hold_minutes=60),
