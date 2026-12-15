@@ -28,8 +28,8 @@ Not done: a simulated sell transaction (it needs a wallet that holds the coin); 
 accounts the pump program uses for a sell.
 
 Strategies (one per kind of quote, to compare them on /paper; the quote's symbol is in each trade's trigger):
-  pair_stock   quote is a tokenized stock or anything else listed that is not crypto / metal
-  pair_crypto  quote is wrapped BTC / ETH or a metal
+  pair_stock   quote is a tokenized stock (ticker like NVDAx / NVDAon, or "stock" / "tokenized" in its name)
+  pair_crypto  any other listed quote: wrapped BTC / ETH, metals, PUMP... (stablecoin pairs are skipped)
   pair_meme    quote is another pump coin (depth >= 1)
 Fill: PAIR_LATENCY_S after we decided, at the curve's reserves then (constant-product math for our size, so the
 price impact is in), paying the pump fee (protocol + the coin's creator fee), the quote's own transfer fee and
@@ -43,6 +43,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import logging
 import struct
 import time
@@ -66,11 +67,14 @@ PAIR_STRATEGIES = ("pair_stock", "pair_crypto", "pair_meme")
 KIND_STRATEGY = {"stock": "pair_stock", "crypto": "pair_crypto", "meme": "pair_meme"}
 DEFAULT_KEY = "11111111111111111111111111111111"
 WSOL = "So11111111111111111111111111111111111111112"
-USDC = "EPjFWdd5AufqSSqeM2qJ1zW1hSBjzjBXbtxQvBN6x2Ht"
+USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+STABLE_SYMBOLS = {"USDC", "USDT", "USD1", "PYUSD", "USDG", "USDS", "FDUSD", "USDE", "DAI", "EURC"}
 REAL_TOKENS_START = 793_100_000.0     # sellable tokens on a fresh curve (6 decimals)
 TOTAL_SUPPLY = 1_000_000_000.0
 BUNDLER_HOSTS = ("meta.thecompanysol.fun", "ipfs2.extraction.live")   # app/curve.py curve_fast34_mom2
-CRYPTO_WORDS = ("BTC", "BITCOIN", "ETH", "ETHER", "GOLD", "SILVER", "XAU", "XAG", "PAXG", "PLATINUM")
+STOCK_WORDS = ("XSTOCK", "STOCK", "SHARES", "TOKENIZED", "BACKED", "BACKPACK", "ONDO", "ETF", "S&P")
+# a tokenized stock's ticker: NVDAx (xStocks), NVDAon (Ondo)
+STOCK_SYMBOL = re.compile(r"^[A-Z][A-Z.]{0,5}(x|on)$")
 
 
 def _now() -> datetime:
@@ -142,6 +146,15 @@ def parse_mint(raw: bytes, owner: str) -> dict[str, Any] | None:
             elif etype == 26 and len(data) >= 33:        # Pausable
                 ext["pause_authority"] = _nonzero(data, 0)
                 ext["paused"] = bool(data[32])
+            elif etype == 19 and len(data) >= 72:        # TokenMetadata: update authority, mint, name, symbol, uri
+                try:
+                    n = struct.unpack_from("<I", data, 64)[0]
+                    name = data[68:68 + n].decode("utf-8", "replace")
+                    k = struct.unpack_from("<I", data, 68 + n)[0]
+                    m["symbol"] = data[72 + n:72 + n + k].decode("utf-8", "replace").strip("\0 ")[:20]
+                    m["name"] = name.strip("\0 ")[:60]
+                except struct.error:
+                    pass
     return m
 
 
@@ -194,10 +207,12 @@ def token_account_frozen(raw: bytes | None) -> bool:
 def classify_quote(symbol: str, name: str, depth: int) -> str:
     if depth >= 1:
         return "meme"
+    if symbol.upper() in STABLE_SYMBOLS:
+        return "stable"
     text = f"{symbol} {name}".upper()
-    if any(w in text for w in CRYPTO_WORDS):
-        return "crypto"
-    return "stock"
+    if STOCK_SYMBOL.match(symbol) or any(w in text for w in STOCK_WORDS):
+        return "stock"
+    return "crypto"        # BTC / ETH / metals / PUMP and other listed crypto (2026-12-14: PUMP was read as a stock)
 
 
 def buy_tokens(v_tok: float, v_quote: float, quote_in: float) -> float:
@@ -266,11 +281,11 @@ class PairPaper:
         """-> (strategy, why) to buy, or (None, reason skipped)."""
         if curve["quote_mint"] is None:
             return None, "sol pair"
-        if curve["quote_mint"] == USDC and self.s.pair_skip_usdc:
-            return None, "usdc pair"
         kind = classify_quote(quote_symbol, quote_name, curve["depth"])
-        strat = KIND_STRATEGY[kind]
-        if kind not in self.kinds():
+        if (curve["quote_mint"] == USDC or kind == "stable") and self.s.pair_skip_usdc:
+            return None, "stablecoin pair"
+        strat = KIND_STRATEGY.get(kind)
+        if strat is None or kind not in self.kinds():
             return None, f"kind {kind} off"
         if curve["complete"]:
             return None, "curve complete"
@@ -378,8 +393,15 @@ class PairPaper:
 
     # ---- network ----------------------------------------------------------------------------------------------------
     async def _rpc(self, method: str, params: list[Any]) -> Any:
+        """One JSON-RPC call; a rate limit (429) is waited out and retried twice (0.5 s, then 1.5 s)."""
         assert self.http is not None
-        r = await self.http.post(self.rpc_url(), json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        for wait in (0.5, 1.5, None):
+            r = await self.http.post(self.rpc_url(), json={"jsonrpc": "2.0", "id": 1, "method": method,
+                                                           "params": params})
+            if r.status_code != 429 or wait is None:
+                break
+            self.stats["rpc_429"] += 1
+            await asyncio.sleep(wait)
         r.raise_for_status()
         body = r.json()
         if "error" in body:
@@ -410,8 +432,14 @@ class PairPaper:
                 log.warning("pair paper: quote prices unavailable (%s)", exc)
 
     async def quote_meta(self, mint: str) -> tuple[str, str]:
+        """Symbol and name: from the mint's own Token-2022 metadata when it has it, else Jupiter's token search
+        (a failed lookup is tried again after 5 minutes, not kept empty)."""
         info = self.quote_info.setdefault(mint, {})
-        if "symbol" not in info:
+        parsed = info.get("mint") or {}
+        if not info.get("symbol") and parsed.get("symbol"):
+            info["symbol"], info["name"] = parsed["symbol"], parsed.get("name", "")
+        if not info.get("symbol") and time.monotonic() - info.get("meta_tried", -1e9) > 300:
+            info["meta_tried"] = time.monotonic()
             info["symbol"], info["name"] = "", ""
             try:
                 assert self.http is not None
@@ -422,7 +450,7 @@ class PairPaper:
                         break
             except Exception as exc:
                 log.warning("pair paper: no token info for %s (%s)", mint, exc)
-        return info["symbol"], info["name"]
+        return info.get("symbol", ""), info.get("name", "")
 
     async def check_new(self) -> None:
         """Read the curves of the coins created in the last second; screen the ones on a custom pair."""

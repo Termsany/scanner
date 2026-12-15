@@ -88,8 +88,53 @@ def test_mint_checks():
 
 def test_classify():
     assert classify_quote("NVDAx", "NVIDIA xStock", 0) == "stock"
+    assert classify_quote("TSLAon", "Tesla (Ondo Tokenized)", 0) == "stock"
     assert classify_quote("WBTC", "Wrapped BTC (Wormhole)", 0) == "crypto"
+    assert classify_quote("PUMP", "Pump", 0) == "crypto"                  # was read as a stock (2026-12-14)
+    assert classify_quote("", "", 0) == "crypto"
+    assert classify_quote("USDC", "USD Coin", 0) == "stable"
     assert classify_quote("BCAT", "Anonymous Cat", 1) == "meme"
+
+
+def test_token_metadata_symbol():
+    name, sym = b"NVIDIA xStock", b"NVDAx"
+    meta = bytes(64) + struct.pack("<I", len(name)) + name + struct.pack("<I", len(sym)) + sym + struct.pack("<I", 0)
+    m = parse_mint(mint_bytes(decimals=8, exts=[(18, bytes(64)), (19, meta)]), TOKEN_2022_PROGRAM)
+    assert m["symbol"] == "NVDAx" and m["name"] == "NVIDIA xStock"
+    pp = PairPaper(S())
+    pp.quote_info[QUOTE] = {"mint": m}
+    assert asyncio.run(pp.quote_meta(QUOTE)) == ("NVDAx", "NVIDIA xStock")     # no network needed
+
+
+def test_rpc_rate_limit_is_retried(monkeypatch):
+    import httpx
+
+    import app.pair_curve as pc
+
+    waits = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(s):
+        waits.append(s)
+        await real_sleep(0)
+
+    monkeypatch.setattr(pc.asyncio, "sleep", fake_sleep)
+
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        if len(calls) < 3:
+            return httpx.Response(429)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"value": [None]}})
+
+    async def go():
+        pp = PairPaper(S(pair_rpc_url="https://rpc.test"))
+        pp.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        assert await pp.accounts(["X"]) == {"X": None}
+        assert len(calls) == 3 and pp.stats["rpc_429"] == 2 and waits[:2] == [0.5, 1.5]
+
+    asyncio.run(go())
 
 
 def screen(pp, curve=None, coin=None, quote=None, sym="NVDAx", name="NVIDIA xStock", usd=180.0, mint="M", uri=""):
@@ -104,6 +149,10 @@ def test_screen():
     assert screen(pp)[0] == "pair_stock"
     assert screen(pp, sym="WBTC", name="Wrapped BTC", mint="B")[0] == "pair_crypto"
     assert screen(pp, curve=curve_bytes(quote=None))[1] == "sol pair"
+    usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+    assert screen(pp, curve=curve_bytes(quote=usdc), sym="", name="")[1] == "stablecoin pair"   # solhorse
+    assert screen(pp, sym="USDT", name="Tether")[1] == "stablecoin pair"
+    assert screen(pp, sym="PUMP", name="Pump", mint="P")[0] == "pair_crypto"
     assert screen(pp, coin=parse_mint(mint_bytes(freeze=True), TOKEN_2022_PROGRAM))[1] == "unsafe: freeze authority"
     assert screen(pp, usd=None)[1] == "no quote price"
     assert screen(pp, curve=curve_bytes(r_tok=650_000_000e6))[1] == "launch bundle"      # 14% bought at launch
