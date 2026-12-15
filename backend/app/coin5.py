@@ -479,7 +479,8 @@ class Coin5Paper:
         so 19 means 19 or more)."""
         from app.solana_pda import TOKEN_2022_PROGRAM, TOKEN_PROGRAM, associated_token_address
 
-        res = await self._rpc("getTokenLargestAccounts", [c.mint, {"commitment": "processed"}])
+        res = await self._rpc("getTokenLargestAccounts", [c.mint, {"commitment": "processed"}],
+                              url=self.holders_url())    # the public RPC refuses this call
         rows = [r for r in res.get("value") or [] if float(r.get("uiAmount") or 0) > 0]
         skip = {associated_token_address(o, c.mint, prog) for o in (c.curve, c.creator) if o
                 for prog in (TOKEN_PROGRAM, TOKEN_2022_PROGRAM)}
@@ -499,7 +500,8 @@ class Coin5Paper:
         from app.solana_pda import associated_token_address
 
         prog = mint_acc[1]
-        res = await self._rpc("getTokenLargestAccounts", [c.mint, {"commitment": "confirmed"}])
+        res = await self._rpc("getTokenLargestAccounts", [c.mint, {"commitment": "confirmed"}],
+                              url=self.holders_url())    # the public RPC refuses this call
         rows = res.get("value") or []
         curve_ata = associated_token_address(c.curve, c.mint, prog)
         dev_ata = associated_token_address(c.creator, c.mint, prog) if c.creator else None
