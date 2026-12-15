@@ -237,3 +237,54 @@ def test_rows_on_paper_and_resume():
         await engine.dispose()
 
     asyncio.run(go())
+
+
+def test_time_exit_without_a_price():
+    """2026-12-15: trades ran up to ~21 h past the 2 h hold while no price came (quote price or curve read)."""
+    pp = PairPaper(S())
+    h = held(pp)
+    pp.on_curve(h, cur(1_000_000_000, 20.0), 2.0)
+    pp.on_curve(h, cur(900_000_000, 24.0), 60.0)              # last good price
+    last = h.last_usd
+    del pp.quote_usd[QUOTE]                                    # Jupiter has no price any more
+    pp.step(h, 1000.0)
+    assert h.closed is None                                    # inside the hold: wait
+    pp.step(h, 2.0 + 7200.0)
+    assert h.closed["reason"] == "time" and abs(h.closed["pnl"] - (last - 50.0)) < 1e-9
+
+
+def test_crash_while_away_is_accepted_after_three_reads():
+    pp = PairPaper(S())
+    h = held(pp)
+    pp.on_curve(h, cur(1_000_000_000, 20.0), 2.0)
+    for t in (10.0, 12.0):
+        pp.on_curve(h, cur(1_070_000_000, 0.2), t)             # 100x down: refused as a bad read twice
+        assert h.closed is None
+    pp.on_curve(h, cur(1_070_000_000, 0.2), 14.0)              # third read in a row: real, stop loss
+    assert h.closed["reason"] == "stop_loss" and h.closed["pnl"] < -45
+
+
+def test_emptied_curve_is_graduation_and_failed_poll_still_times_out():
+    pp = PairPaper(S())
+    h = held(pp)
+    pp.on_curve(h, cur(1_000_000_000, 20.0), 2.0)
+    pp.on_curve(h, parse_curve(curve_bytes(v_tok=0, v_q=0, complete=True)), 5.0)
+    assert h.closed["reason"] == "graduated"
+
+    async def go():
+        pp2 = PairPaper(S(pair_max_hold_s=0.0))
+        g = held(pp2)
+        pp2.on_curve(g, cur(1_000_000_000, 20.0), 2.0)
+        g.at = -10.0
+
+        async def boom(keys):
+            raise RuntimeError("429")
+
+        async def no_prices(mints, max_age=20.0):
+            return None
+
+        pp2.accounts, pp2.refresh_quote_prices = boom, no_prices
+        await pp2.poll()
+        assert g.closed["reason"] == "time"
+
+    asyncio.run(go())
