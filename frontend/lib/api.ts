@@ -193,6 +193,11 @@ export const api = {
       method: "POST", ...adm(password), body: JSON.stringify(body),
     }),
 
+  paperSwitchAll: (password: string, paused: boolean) =>
+    request<{ ok: boolean; strategies: number }>("/api/live/paper/switch-all", {
+      method: "POST", ...adm(password), body: JSON.stringify({ paused }),
+    }),
+
   paperReset: (password: string, strategy: string) =>
     request<{ ok: boolean; reset_at: string }>(`/api/live/paper/${encodeURIComponent(strategy)}/reset`, {
       method: "POST", ...adm(password),
