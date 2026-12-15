@@ -21,7 +21,14 @@ Strategies (results on /paper):
                   Holders come from the coin's own history (app/curve_holders.py, Helius); when that read fails,
                   from getTokenLargestAccounts (top 20 accounts; snipers then unknown and not checked).
 
-Exits, both strategies (no stop loss: the user's choice):
+  coin5_fresh     the creator's first coin we know of in COIN5_FRESH_CREATOR_WINDOW_S (user's request 2026-12-15:
+                  on 281 coin5_all trades, first coins with 15+ buyers held all 7 of the +100 % winners), bought as
+                  soon as COIN5_FRESH_MIN_BUYERS wallets other than the creator hold it: counted at coin5_all's entry
+                  time (COIN5_LATENCY_S) and again every poll until COIN5_FRESH_WINDOW_S after the create.
+                  Buyers from getTokenLargestAccounts (top 20). Creators: every coin seen since the start, plus
+                  coin5_all's rows of the window at a restart; until then (COIN5_FRESH_WARMUP_S) nothing is bought.
+
+Exits, all strategies (no stop loss: the user's choice):
   capital back   at +COIN5_TP_PCT on the market price, sell just enough to get COIN5_SIZE_USD back (about half)
   the rest       sold when the curve reaches COIN5_EXIT_PROGRESS_PCT (70 %), at graduation, or after COIN5_MAX_HOLD_S
                  (no sale when it falls back to the entry price: the user's choice 2026-12-15)
@@ -56,9 +63,10 @@ from app.pair_curve import BUNDLER_HOSTS, REAL_TOKENS_START, TOTAL_SUPPLY, coin_
 log = logging.getLogger("coin5")
 
 FEED_URL = "wss://pumpportal.fun/api/data"
-ALL, FILTERED = "coin5_all", "coin5_filtered"
-COIN5_STRATEGIES = (ALL, FILTERED)
+ALL, FILTERED, FRESH = "coin5_all", "coin5_filtered", "coin5_fresh"
+COIN5_STRATEGIES = (ALL, FILTERED, FRESH)
 SOL_MINT = "So11111111111111111111111111111111111111112"
+CURVE_K = 30.0 * 1_073_000_000      # SOL x tokens of a classic curve
 
 
 def _now() -> datetime:
@@ -91,6 +99,9 @@ class Coin:
     filt_due: float = 0.0
     filt_why: str = ""
     filt_feat: dict[str, Any] = field(default_factory=dict)
+    fresh_due: float | None = None     # coin5_fresh: next buyer count at (monotonic); None = not / no longer
+    fresh_until: float = 0.0
+    fresh_checking: bool = False
 
 
 @dataclass
@@ -127,6 +138,9 @@ class Coin5Paper:
         self.coins: dict[str, Coin] = {}
         self.pos: dict[tuple[str, str], Pos] = {}
         self.creators: dict[str, deque[float]] = {}
+        self.launches: dict[str, deque[float]] = {}    # creator -> create times (monotonic), every coin seen
+        self.started = time.monotonic()
+        self.seeded = False                             # creators loaded from coin5_all rows at start
         self.stats: Counter[str] = Counter()
         self.opened: list[Pos] = []
         self.closed: list[Pos] = []
@@ -194,13 +208,33 @@ class Coin5Paper:
             c.all_due = now + self.s.coin5_latency_s
         if not self.s.coin5_filtered_enabled:
             c.filt_state = "done"
+        if self.first_coin(c.creator, now) and self.s.coin5_fresh_enabled:
+            c.fresh_due, c.fresh_until = now + self.s.coin5_latency_s, now + self.s.coin5_fresh_window_s
         self.coins[c.mint] = c
+
+    def first_coin(self, creator: str, now: float) -> bool:
+        """Records this launch; True when it is the creator's first coin we know of in COIN5_FRESH_CREATOR_WINDOW_S
+        (only once we know enough history: seeded from coin5_all rows, or running COIN5_FRESH_WARMUP_S)."""
+        if not creator:
+            return False
+        seen = self.launches.setdefault(creator, deque())
+        while seen and now - seen[0] > self.s.coin5_fresh_creator_window_s:
+            seen.popleft()
+        first = not seen
+        seen.append(now)
+        if len(self.launches) > 300_000:                # forget creators with nothing in the window
+            for k in [k for k, v in self.launches.items() if not v or now - v[-1] > self.s.coin5_fresh_creator_window_s]:
+                del self.launches[k]
+        warm = self.seeded or now - self.started >= self.s.coin5_fresh_warmup_s
+        if first and not warm:
+            self.stats["fresh: warming up"] += 1
+        return first and warm
 
     def on_curve(self, c: Coin, curve: dict[str, Any], now: float) -> None:
         """A fresh read of a watched coin's curve."""
         if curve["quote_mint"] is not None:          # a custom pair (stock / BTC / pump coin): app/pair_curve.py
             c.sol_pair = False
-            c.all_due, c.filt_state = None, "done"
+            c.all_due, c.filt_state, c.fresh_due = None, "done", None
             self.stats["skip custom pair"] += 1
             return
         v_tok, v_sol = curve["v_tok"] / 1e6, curve["v_quote"] / 1e9
@@ -212,7 +246,7 @@ class Coin5Paper:
             c.read = True
             c.launch_pct = max(REAL_TOKENS_START - curve["r_tok"] / 1e6, 0.0) / TOTAL_SUPPLY * 100
             if curve["mayhem"]:
-                c.filt_state, c.all_due = "done", None
+                c.filt_state, c.all_due, c.fresh_due = "done", None, None
                 self.stats["skip mayhem"] += 1
         self.step_coin(c, now)
 
@@ -236,6 +270,9 @@ class Coin5Paper:
                 else:
                     c.filt_state = "checking"
                     self._start_check(c)
+        if c.fresh_due is not None and now >= c.fresh_due and c.read and not c.fresh_checking:
+            c.fresh_checking = True
+            self._start_fresh(c)
         if c.filt_state == "due" and now >= c.filt_due:
             c.filt_state = "done"
             self.open(FILTERED, c, now, f"{c.filt_why}, at {c.progress:.1f}% (+{now - c.created:.0f}s)",
@@ -300,7 +337,8 @@ class Coin5Paper:
 
     def on_pos_curve(self, p: Pos, curve: dict[str, Any], now: float) -> None:
         v_tok, v_sol = curve["v_tok"] / 1e6, curve["v_quote"] / 1e9
-        if v_tok and p.v_tok and p.v_sol / p.v_tok / 50 <= v_sol / v_tok <= p.v_sol / p.v_tok * 50:
+        # a position resumed after a restart may have no reserves yet: its first read is taken as it is
+        if v_tok and (not p.v_tok or p.v_sol / p.v_tok / 50 <= v_sol / v_tok <= p.v_sol / p.v_tok * 50):
             p.v_tok, p.v_sol = v_tok, v_sol
             p.progress = progress_pct(curve["r_tok"])
         p.complete = p.complete or curve["complete"]
@@ -406,6 +444,47 @@ class Coin5Paper:
         c.filt_due = time.monotonic() + self.s.coin5_latency_s
         c.filt_state = "due"
 
+    def _start_fresh(self, c: Coin) -> None:
+        t = asyncio.get_running_loop().create_task(self._fresh(c))
+        self._checks.add(t)
+        t.add_done_callback(self._checks.discard)
+
+    def fresh_result(self, c: Coin, buyers: int | None, now: float) -> None:
+        """coin5_fresh: buy at COIN5_FRESH_MIN_BUYERS+ buyers, else count again next poll until the window ends."""
+        c.fresh_checking = False
+        if c.fresh_due is None:
+            return
+        if buyers is not None and buyers >= self.s.coin5_fresh_min_buyers:
+            c.fresh_due = None
+            self.open(FRESH, c, now, f"creator's first coin, {buyers}{'+' if buyers >= 19 else ''} buyers, "
+                                     f"+{now - c.created:.0f}s, {c.progress:.1f}% of curve",
+                      {"buyers": buyers, "launch_pct": c.launch_pct})
+        elif now + self.s.coin5_poll_s <= c.fresh_until:
+            c.fresh_due = now + self.s.coin5_poll_s
+        else:
+            c.fresh_due = None
+            self.stats["fresh: few buyers"] += 1
+
+    async def _fresh(self, c: Coin) -> None:
+        buyers = None
+        try:
+            buyers = await self.buyers(c)
+        except Exception as exc:
+            self.stats["fresh: count failed"] += 1
+            log.debug("coin5: buyers of %s unread (%s)", c.mint[:8], exc)
+        self.fresh_result(c, buyers, time.monotonic())
+
+    async def buyers(self, c: Coin) -> int:
+        """Wallets holding the coin other than the curve and its creator, from getTokenLargestAccounts (top 20 accounts,
+        so 19 means 19 or more)."""
+        from app.solana_pda import TOKEN_2022_PROGRAM, TOKEN_PROGRAM, associated_token_address
+
+        res = await self._rpc("getTokenLargestAccounts", [c.mint, {"commitment": "processed"}])
+        rows = [r for r in res.get("value") or [] if float(r.get("uiAmount") or 0) > 0]
+        skip = {associated_token_address(o, c.mint, prog) for o in (c.curve, c.creator) if o
+                for prog in (TOKEN_PROGRAM, TOKEN_2022_PROGRAM)}
+        return sum(1 for r in rows if r["address"] not in skip)
+
     async def holders(self, c: Coin, mint_acc: tuple[bytes, str] | None) -> dict[str, Any] | None:
         from app import curve_holders
 
@@ -474,7 +553,8 @@ class Coin5Paper:
         for m, c in list(self.coins.items()):
             if c.all_due is not None and now - c.created > self.s.coin5_latency_s + 60:
                 c.all_due = None                     # never visible at our RPC
-            waiting = c.all_due is not None or c.filt_state in ("watch", "checking", "due")
+            waiting = (c.all_due is not None or c.fresh_due is not None or c.fresh_checking
+                       or c.filt_state in ("watch", "checking", "due"))
             if c.filt_state == "watch" and now - c.created > self.s.coin5_watch_s:
                 waiting = False
             if not waiting:
@@ -540,6 +620,26 @@ class Coin5Paper:
                                      f"(${p.proceeds:.2f})، الباقي {row.remaining_frac * 100:.0f}%")
         await session.commit()
 
+    async def seed_creators(self, session) -> None:
+        """coin5_fresh after a restart: who launched what in the creator window, from coin5_all's own rows (it
+        stores each coin's creator), so "first coin" still means something."""
+        since = _now().timestamp() - self.s.coin5_fresh_creator_window_s
+        from datetime import datetime as _dt
+
+        rows = (await session.execute(select(PaperPosition.entry_time, PaperPosition.features).where(
+            PaperPosition.strategy == ALL,
+            PaperPosition.entry_time >= _dt.fromtimestamp(since, timezone.utc)))).all()
+        mono, wall = time.monotonic(), _now()
+        got = []
+        for at, f in rows:
+            who = (f or {}).get("creator")
+            if who and at is not None:
+                got.append((mono - (wall - at.replace(tzinfo=at.tzinfo or timezone.utc)).total_seconds(), who))
+        for t, who in sorted(got):
+            self.launches.setdefault(who, deque()).append(t)
+        self.seeded = bool(got) and self.s.coin5_all_enabled and self.s.coin5_sample_every <= 1
+        log.info("coin5: %d creators from %d coin5_all rows", len(self.launches), len(got))
+
     async def resume(self, session) -> None:
         rows = (await session.execute(select(PaperPosition).where(
             PaperPosition.strategy.in_(COIN5_STRATEGIES), PaperPosition.status == "open"))).scalars().all()
@@ -556,6 +656,10 @@ class Coin5Paper:
                     tokens=float(f.get("tokens", f["tokens0"])), features=f, proceeds=float(r.proceeds_usd or 0.0),
                     capital_back=bool(f.get("capital_back")), peak=r.peak_pct or 0.0, trough=r.trough_pct or 0.0,
                     row=r.id)
+            last = r.last_price or r.entry_price
+            if last and self.sol_usd:                # the last known price, until the first curve read
+                p.v_tok = (CURVE_K * self.sol_usd / last) ** 0.5
+                p.v_sol = CURVE_K / p.v_tok
             self.pos[(r.strategy, r.token_address)] = p
         await session.commit()
         if rows:
@@ -583,6 +687,10 @@ class Coin5Paper:
         await self.refresh_sol_usd()
         async with SessionLocal() as session:
             await self.resume(session)
+            try:
+                await self.seed_creators(session)
+            except Exception as exc:
+                log.warning("coin5: creators not loaded (%s)", exc)
         log.info("coin5: started (RPC %s)", urlparse(self.rpc_url()).hostname)
         backoff = 2.0
         while True:
