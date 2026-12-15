@@ -252,6 +252,10 @@ class Held:
     trough: float = 0.0
     row: int | None = None
     closed: dict[str, Any] | None = None
+    last_usd: float | None = None       # what selling all would have brought at the last good price (USD)
+    last_mkt: float | None = None       # USD per token then
+    priced_at: float | None = None      # monotonic time of that price (None: not priced since start)
+    rejected: int = 0                   # curve reads in a row refused as a jump
 
 
 class PairPaper:
@@ -332,14 +336,35 @@ class PairPaper:
     def on_curve(self, h: Held, curve: dict[str, Any], now: float) -> None:
         """A fresh read of the coin's curve: fill a pending buy, or check the exits."""
         v_tok, v_q = curve["v_tok"] / 1e6, curve["v_quote"] / 10 ** h.qdec
-        if h.v_tok and not h.v_quote / h.v_tok / 50 <= v_q / v_tok <= h.v_quote / h.v_tok * 50:
-            return                        # a 50x jump between two polls is a bad read, not a trade
+        if v_tok <= 0 or v_q <= 0:        # emptied curve (migrated): graduated, at the last price we had
+            h.complete = h.complete or curve["complete"] or h.at is not None
+            self.step(h, now)
+            return
+        if h.v_tok and h.v_quote and not h.v_quote / h.v_tok / 50 <= v_q / v_tok <= h.v_quote / h.v_tok * 50:
+            # a 50x jump between two polls is usually a bad read, not a trade; three reads in a row that agree are
+            # real (2026-12-15: a coin that crashed while the RPC was down was refused forever and never sold)
+            h.rejected += 1
+            if h.rejected < 3:
+                self.step(h, now)         # time exits still apply
+                return
+        h.rejected = 0
         h.v_tok, h.v_quote, h.complete = v_tok, v_q, curve["complete"]
         self.step(h, now)
 
     def step(self, h: Held, now: float) -> None:
+        if h.closed is not None:
+            return
         mkt = self.market_usd(h)
-        if mkt is None or h.closed is not None:
+        if mkt is None:
+            # no price (quote price or curve unreadable). The max hold still ends the trade, at the last good
+            # price (2026-12-15: 17 of 110 trades ran past 2 h, up to ~21 h, waiting for a price)
+            if h.at is None:
+                if now > h.decided + self.s.pair_latency_s + 60:
+                    h.closed = {"reason": "skip_no_price"}
+            elif now - h.at >= self.s.pair_max_hold_s:
+                self._close(h, "time_no_price" if h.last_usd is None else "time",
+                            h.last_usd if h.last_usd is not None else self.s.pair_size_usd,
+                            h.last_mkt if h.last_mkt is not None else h.market)
             return
         cost = self.s.pair_swap_cost_pct / 100
         qusd = self.quote_usd[h.quote][0]
@@ -361,9 +386,11 @@ class PairPaper:
             h.v_tok, h.v_quote = h.v_tok - h.tokens, h.v_quote + quote_in   # our own buy moves the curve
             h.at, h.wall, h.market = now, _now(), mkt
             h.why = f"{h.why}, +{now - h.decided:.0f}s"
+            h.last_usd, h.last_mkt, h.priced_at = self.sell_value(h), mkt, now
             self.opened.append(h)
             return
-        pct = (mkt / h.market - 1) * 100
+        h.last_usd, h.last_mkt, h.priced_at = self.sell_value(h), mkt, now
+        pct = (mkt / h.market - 1) * 100 if h.market else 0.0
         h.peak, h.trough = max(h.peak, pct), min(h.trough, pct)
         reason = None
         if h.complete:
@@ -375,13 +402,16 @@ class PairPaper:
         elif now - h.at >= self.s.pair_max_hold_s:
             reason = "time"
         if reason:
-            usd = self.sell_value(h)
+            usd = h.last_usd or 0.0
             if reason == "graduated":
                 usd *= 1 - self.s.pair_grad_exit_extra_pct / 100
-            pnl = usd - self.s.pair_size_usd
-            h.closed = {"reason": reason, "exit": mkt, "pnl": pnl, "pnl_pct": pnl / self.s.pair_size_usd * 100,
-                        "exit_wall": _now()}
-            self.closed.append(h)
+            self._close(h, reason, usd, mkt)
+
+    def _close(self, h: Held, reason: str, usd: float, mkt: float) -> None:
+        pnl = usd - self.s.pair_size_usd
+        h.closed = {"reason": reason, "exit": mkt, "pnl": pnl, "pnl_pct": pnl / self.s.pair_size_usd * 100,
+                    "exit_wall": _now()}
+        self.closed.append(h)
 
     def sell_value(self, h: Held) -> float:
         """USD we would get selling all our tokens now: curve -> quote (fee) -> USD (swap cost)."""
@@ -544,7 +574,7 @@ class PairPaper:
             got = await self.accounts(sorted({h.curve for h in live}))
         except Exception as exc:
             log.warning("pair paper: price poll failed (%s)", exc)
-            return
+            got = {}                      # no prices this round: the time exits still run below
         now = time.monotonic()
         for h in live:
             acc = got.get(h.curve)
@@ -568,7 +598,8 @@ class PairPaper:
                                 remaining_frac=1.0, proceeds_usd=0.0,
                                 features={**h.features, "curve": h.curve, "quote_mint": h.quote,
                                           "quote_symbol": h.quote_symbol, "tokens": h.tokens, "qdec": h.qdec,
-                                          "fee_pct": h.fee_pct})
+                                          "fee_pct": h.fee_pct,
+                                          "quote_usd": (self.quote_usd.get(h.quote) or (None,))[0]})
             session.add(row)
             await session.flush()
             h.row = row.id
@@ -599,6 +630,7 @@ class PairPaper:
             if row is None or mkt is None:
                 continue
             pnl = self.sell_value(h) - s.pair_size_usd
+            row.features = {**(row.features or {}), "quote_usd": self.quote_usd[h.quote][0]}   # for a restart
             row.last_price, row.last_priced_at = mkt, stamp
             row.peak_pct, row.trough_pct = h.peak, h.trough
             row.pnl_usd, row.pnl_pct = pnl, pnl / s.pair_size_usd * 100
@@ -621,7 +653,12 @@ class PairPaper:
                      qdec=int(f["qdec"]), fee_pct=float(f["fee_pct"]), decided=time.monotonic() - age,
                      why=p.trigger, features=f, at=time.monotonic() - age, wall=p.entry_time,
                      tokens=float(f["tokens"]), market=p.entry_price, peak=p.peak_pct or 0.0,
-                     trough=p.trough_pct or 0.0, row=p.id)
+                     trough=p.trough_pct or 0.0, row=p.id,
+                     last_usd=p.pnl_usd + p.size_usd if p.pnl_usd is not None else None,
+                     last_mkt=p.last_price or p.entry_price)
+            if f.get("quote_usd") and h.quote not in self.quote_usd:
+                # the last quote price we had, marked old so it is refreshed (but still used if Jupiter has none)
+                self.quote_usd[h.quote] = (float(f["quote_usd"]), -1e9)
             self.held[(p.strategy, p.token_address)] = h
         await session.commit()
         if rows:
