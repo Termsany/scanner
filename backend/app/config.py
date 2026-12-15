@@ -229,6 +229,36 @@ class Settings(BaseSettings):
     pair_max_launch_pct: float = 10.0            # skip if this % of the supply was already bought at our read
     pair_max_creator_launches: int = 3           # skip a creator's 4th+ coin within 24 h
     pair_telegram: bool = True                   # Telegram note on each paper buy / sell
+    # paper $5 in new pump.fun coins, capital back at +100 %, the rest to 70 % of the curve (app/coin5.py)
+    coin5_paper_enabled: bool = False
+    coin5_all_enabled: bool = True               # coin5_all: every new coin
+    coin5_filtered_enabled: bool = True          # coin5_filtered: entry at 10-15 % of the curve with filters
+    coin5_rpc_url: str | None = None             # curve reads; default PAIR_RPC_URL, LIVE_RPC_URL, SOLANA_RPC_URL
+    coin5_holders_rpc_url: str | None = None     # coin history (Helius); default LIVE_RPC_URL
+    coin5_size_usd: float = 5.0
+    coin5_sample_every: int = 1                  # coin5_all: every Nth new coin (1 = all)
+    coin5_latency_s: float = 2.0
+    coin5_poll_s: float = 3.0
+    coin5_fee_pct: float = 1.25                  # pump.fun fee (protocol + creator), each way
+    coin5_slippage_pct: float = 1.0              # others' trades in the same block, each way
+    coin5_tx_cost_usd: float = 0.10              # priority + base fee per transaction
+    coin5_grad_exit_extra_pct: float = 3.0
+    coin5_tp_pct: float = 100.0                  # take the capital back here
+    coin5_exit_progress_pct: float = 70.0        # sell the rest at this % of the curve
+    coin5_idle_s: float = 2700.0                 # no capital back within 45 min: sell all
+    coin5_max_hold_s: float = 21600.0            # the rest, at most 6 h
+    coin5_max_open: int = 2000
+    coin5_max_watch: int = 4000
+    coin5_watch_s: float = 1200.0                # filtered: must reach the entry window within 20 min of launch
+    coin5_entry_min_pct: float = 10.0
+    coin5_entry_max_pct: float = 15.0
+    coin5_min_holders: int = 15
+    coin5_max_dev_pct: float = 5.0
+    coin5_max_top1_pct: float = 8.0
+    coin5_max_sniper_pct: float = 10.0
+    coin5_max_launch_pct: float = 10.0
+    coin5_max_creator_launches: int = 3
+    coin5_telegram: bool = False                 # one note per sale; off: coin5_all opens hundreds an hour
     curve_paper_enabled: bool = False
     curve_feed: str = "auto"                     # auto / helius / hybrid / pumpportal (see app/curve.py)
     curve_pp_from_pct: float = 50.0              # hybrid: stream a token from PumpPortal once this far along

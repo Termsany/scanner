@@ -83,7 +83,8 @@ SELF_PRICED = ("snipe_all", "snipe_momentum", "grad_all", "grad_confirm", "curve
                "curve_70_organic_slow", "curve_70_organic_grad", "curve_70_organic_v2",
                "curve_70_organic_v2_late_sl", "curve_70_quiet", "curve_70_quiet_wide_sl", "curve_70_balanced",
                "curve_70_slow3", "curve_70_organic_2min", "curve_70_organic_be50",
-               "curve_70_organic_safe", "curve_70_organic_dev4", "pair_stock", "pair_crypto", "pair_meme")
+               "curve_70_organic_safe", "curve_70_organic_dev4", "pair_stock", "pair_crypto", "pair_meme",
+               "coin5_all", "coin5_filtered")
 
 STRATEGIES: dict[str, Strategy] = {s.name: s for s in (
     Strategy("wallet_follow", "Follow a tracked wallet (exit when it sells)"),
@@ -241,6 +242,13 @@ STRATEGIES: dict[str, Strategy] = {s.name: s for s in (
              "TP +300% / SL -50% / graduation / 2 h", tp_pct=300.0, sl_pct=-50.0, max_hold_minutes=120),
     Strategy("pair_meme", "Custom pair at launch: coin priced in another pump coin (BCAT...), $50, sell checks, "
              "TP +300% / SL -50% / graduation / 2 h", tp_pct=300.0, sl_pct=-50.0, max_hold_minutes=120),
+    # run by app/coin5.py (user's request 2026-12-15): $5, capital back at +100 %, the rest to 70 % of the curve, no stop
+    Strategy("coin5_all", "Every new pump.fun coin, $5: sell enough for the $5 back at +100 %, the rest at 70 % of "
+             "the curve / graduation; 45 min without that: sell all; no stop", tp_pct=100.0, sl_pct=0.0,
+             max_hold_minutes=45),
+    Strategy("coin5_filtered", "New coin at 10-15 % of the curve, 15+ holders, dev <= 5 %, no bundle, sellable, $5: "
+             "$5 back at +100 %, the rest at 70 %; 45 min without that: sell all; no stop", tp_pct=100.0, sl_pct=0.0,
+             max_hold_minutes=45),
     # user's choice (2026-11-23): curve_70 traded with real money ($10); sells just before graduation
     Strategy("curve_70_live", "Bonding curve: $10, buy at 70% sold, sell at 99% (before graduation), stop -25% "
              "(curve_70 for real)", tp_pct=0.0, sl_pct=-25.0, max_hold_minutes=60),
