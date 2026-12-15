@@ -302,12 +302,13 @@ def test_buyers_leave_out_curve_and_creator():
     from app.solana_pda import TOKEN_PROGRAM, associated_token_address, b58encode
 
     mint, curve, dev = (b58encode(bytes([i]) * 32) for i in (1, 2, 3))
-    b = bot()
+    b = bot(coin5_rpc_url="http://prices", coin5_holders_rpc_url="http://holders")
     c = create(b, mint, traderPublicKey=dev)
     c.curve = curve
 
     async def rpc(method, params, url=None):
         assert method == "getTokenLargestAccounts"
+        assert url == "http://holders"               # not the price RPC: the public one refuses this call
         return {"value": [{"address": associated_token_address(curve, mint, TOKEN_PROGRAM), "uiAmount": 7e8},
                           {"address": associated_token_address(dev, mint, TOKEN_PROGRAM), "uiAmount": 3e7},
                           {"address": "W1", "uiAmount": 1e6}, {"address": "W2", "uiAmount": 2e5},
