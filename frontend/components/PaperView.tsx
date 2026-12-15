@@ -122,7 +122,8 @@ export function PaperView() {
   async function flip(s: PaperStrategy, body: { paused?: boolean; hidden?: boolean }) {
     try {
       await api.paperSwitch(adminCredential(), s.name, body);
-      setNote(body.paused !== undefined ? `${s.name} ${body.paused ? "paused: no new paper trades" : "running again"}`
+      setNote(body.paused !== undefined
+        ? `${s.name} ${body.paused ? "is OFF: no new paper trades (open ones still close). It stays off until you turn it on" : "is ON again"}`
         : `${s.name} ${body.hidden ? "hidden" : "shown again"}`);
       if (body.hidden && strategy === s.name) setStrategy("");
       await load(hours);
@@ -130,6 +131,19 @@ export function PaperView() {
       setNote(e instanceof ApiError ? e.message : "Could not change it");
     }
   }
+  async function flipAll(paused: boolean) {
+    if (!confirm(paused ? "Turn EVERY paper bot off? No new paper trades until you turn them on (open ones still close)."
+      : "Turn every paper bot on?")) return;
+    try {
+      const r = await api.paperSwitchAll(adminCredential(), paused);
+      setNote(`${r.strategies} paper bots ${paused ? "OFF" : "ON"}`);
+      await load(hours);
+    } catch (e) {
+      setNote(e instanceof ApiError ? e.message : "Could not change them");
+    }
+  }
+  const offCount = (data?.strategies ?? []).filter((s) => s.paused).length;
+  const onCount = (data?.strategies ?? []).length - offCount;
   const open = mine.filter((p) => p.status === "open");
   const closed = mine.filter((p) => p.status !== "open");
   const strat = Object.fromEntries((data?.strategies ?? []).map((s) => [s.name, s]));
@@ -182,6 +196,20 @@ export function PaperView() {
             <div className="mb-3 flex items-center gap-2 text-xs text-muted">
               <Toggle on={showHidden} label="Show hidden strategies" onClick={() => setShowHidden(!showHidden)} />
               Show hidden strategies ({hiddenSet.size})
+            </div>
+          )}
+          {admin && (
+            <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-muted">
+              <span><span className="text-mint">{onCount} on</span> · <span className="text-gold">{offCount} off</span></span>
+              <span className="text-faint">Off = no new paper trades, open ones still close. Stays off until you turn it on.</span>
+              <span className="ml-auto flex gap-2">
+                <button type="button" className={button("secondary")} disabled={onCount === 0} onClick={() => flipAll(true)}>
+                  <Pause className="size-3.5" /> All off
+                </button>
+                <button type="button" className={button("secondary")} disabled={offCount === 0} onClick={() => flipAll(false)}>
+                  <Play className="size-3.5" /> All on
+                </button>
+              </span>
             </div>
           )}
           {/* strategies: click one to see only its trades */}
@@ -262,24 +290,24 @@ function StrategyCard({ s, on, onClick, onReset, onPause, onHide }: {
     <div role="button" tabIndex={0} onClick={onClick} aria-pressed={on}
       onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onClick())}
       className={`card group relative cursor-pointer overflow-hidden p-5 text-left transition duration-300 hover:-translate-y-0.5 ${
-        on ? "border-mint/60 shadow-[0_0_0_1px_rgb(43_228_167/0.35)]" : "hover:border-line-strong"}`}>
+        on ? "border-mint/60 shadow-[0_0_0_1px_rgb(43_228_167/0.35)]" : "hover:border-line-strong"} ${s.paused ? "opacity-60" : ""}`}>
       <span className={`absolute inset-x-0 top-0 h-[2px] ${total >= 0 ? "bg-gradient-to-r from-mint/0 via-mint/70 to-mint/0" : "bg-gradient-to-r from-bear/0 via-bear/70 to-bear/0"}`} />
       <div className="flex items-center justify-between gap-2">
         <span className="flex items-center gap-1.5">
           <span className="num text-[11px] font-semibold tracking-[0.14em] text-muted uppercase">{s.name}</span>
           {s.custom && <Badge tone={s.custom.enabled ? "sky" : "muted"}>{s.custom.enabled ? "yours" : "yours · off"}</Badge>}
-          {s.paused && <Badge tone="gold">paused</Badge>}
+          {s.paused && <Badge tone="gold">OFF</Badge>}
           {s.hidden && <Badge tone="muted">hidden</Badge>}
         </span>
         <span className="flex items-center gap-1.5">
           {on && <Badge tone="mint">filter</Badge>}
           {onPause && (
-            <button type="button" title={s.paused ? "Run it again" : "Pause: no new paper trades (open ones still close)"}
-              aria-label={`${s.paused ? "Resume" : "Pause"} ${s.name}`}
-              onClick={(e) => { e.stopPropagation(); onPause(); }}
-              className={`${small} hover:border-gold/60 hover:text-gold`}>
-              {s.paused ? <Play className="size-3" /> : <Pause className="size-3" />}
-            </button>
+            <span className="inline-flex items-center gap-1 text-[10px] font-semibold"
+              title={s.paused ? "Off: no new paper trades. Click to turn it on" : "On. Click to turn it off (open trades still close)"}
+              onClick={(e) => e.stopPropagation()}>
+              <span className={s.paused ? "text-gold" : "text-mint"}>{s.paused ? "OFF" : "ON"}</span>
+              <Toggle on={!s.paused} label={`${s.paused ? "Turn on" : "Turn off"} ${s.name}`} onClick={onPause} />
+            </span>
           )}
           {onHide && (
             <button type="button" title={s.hidden ? "Show it on the page" : "Hide it from the page (it keeps running)"}

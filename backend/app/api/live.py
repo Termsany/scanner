@@ -850,6 +850,27 @@ async def paper_switch(strategy: str, body: PaperSwitchIn, session: Session, _: 
     return {"ok": True, "strategy": strategy, **body.model_dump(exclude_none=True)}
 
 
+class PaperSwitchAllIn(StrictIn):
+    paused: bool                        # True = every paper bot off (no new trades), False = every one on
+
+
+@router.post("/paper/switch-all")
+async def paper_switch_all(body: PaperSwitchAllIn, session: Session, _: Auth) -> dict[str, Any]:
+    """Admin (user's request 2026-12-15): turn every paper strategy off or on at once. Off = no new paper trades;
+    open ones are still managed to their exit. Saved in the database, so it holds across restarts and deploys."""
+    from app import paper_switches
+    from app.paper import STRATEGIES, custom_strategies
+
+    names = [*STRATEGIES, *(c.name for c in await custom_strategies(session))]
+    for name in names:
+        await paper_switches.set_switch(session, name, paused=body.paused)
+    await session.commit()
+    from app.api.tokens import _PAPER_CACHE
+
+    _PAPER_CACHE.clear()
+    return {"ok": True, "paused": body.paused, "strategies": len(names)}
+
+
 MAX_CUSTOM_CURVE = 12        # the owner's curve strategies switched on at once
 
 

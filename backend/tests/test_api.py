@@ -820,6 +820,24 @@ def test_paper_switch_pause_and_hide(client, monkeypatch):
     live_api._fails.clear()
 
 
+def test_paper_switch_all(client, monkeypatch):
+    from app.api import live as live_api
+
+    s = get_settings()
+    live_api._fails.clear()
+    monkeypatch.setattr(s, "live_dashboard_password", "s3cret-pass")
+    h = {"X-Live-Password": "s3cret-pass"}
+    c = client
+    assert c.post("/api/live/paper/switch-all", json={"paused": True}).status_code == 401
+    r = c.post("/api/live/paper/switch-all", headers=h, json={"paused": True})
+    assert r.status_code == 200 and r.json()["strategies"] > 0
+    sts = c.get("/api/paper").json()["strategies"]
+    assert all(x["paused"] for x in sts) and {"pair_stock", "coin5_all", "signal_eth_rt"} <= {x["name"] for x in sts}
+    c.post("/api/live/paper/switch-all", headers=h, json={"paused": False})
+    assert not any(x["paused"] for x in c.get("/api/paper").json()["strategies"])
+    live_api._fails.clear()
+
+
 def test_alert_buttons_from_wallet_coins(client, monkeypatch):
     from app import price_alerts as pa
 
