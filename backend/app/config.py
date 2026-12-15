@@ -258,6 +258,11 @@ class Settings(BaseSettings):
     coin5_max_sniper_pct: float = 10.0
     coin5_max_launch_pct: float = 10.0
     coin5_max_creator_launches: int = 3
+    coin5_fresh_enabled: bool = True             # coin5_fresh: creator's first coin with 15+ buyers
+    coin5_fresh_min_buyers: int = 15
+    coin5_fresh_window_s: float = 10.0           # count buyers from the entry time until this long after the create
+    coin5_fresh_creator_window_s: float = 86400.0
+    coin5_fresh_warmup_s: float = 3600.0         # no creator history loaded at start: wait this long
     coin5_telegram: bool = False                 # one note per sale; off: coin5_all opens hundreds an hour
     curve_paper_enabled: bool = False
     curve_feed: str = "auto"                     # auto / helius / hybrid / pumpportal (see app/curve.py)

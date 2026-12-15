@@ -228,3 +228,90 @@ def test_resumed_trade_keeps_getting_prices_and_exits():
     asyncio.run(go(200.0, True))
     asyncio.run(go(0.0, True))                          # SOL price unknown at the restart
     asyncio.run(go(200.0, False))
+
+
+def test_fresh_creator_first_coin_with_buyers():
+    from app.coin5 import FRESH
+
+    b = bot(coin5_all_enabled=False, coin5_filtered_enabled=False)
+    b.seeded = True
+    started = []
+    b._start_fresh = lambda coin: started.append(coin.mint)
+    c = create(b, "A", now=0.0, traderPublicKey="NEW")
+    assert c.fresh_due == 2.0
+    again = create(b, "B", now=5.0, traderPublicKey="NEW")      # same creator's second coin: not fresh
+    assert again.fresh_due is None
+    b.on_curve(c, cur(1), 1.0)
+    assert not started
+    b.on_curve(c, cur(1), 2.5)
+    assert started == ["A"] and c.fresh_checking
+    b.on_curve(c, cur(1), 3.0)                                 # one count at a time
+    assert started == ["A"]
+    b.fresh_result(c, 6, 3.0)                                  # too few: counted again next poll
+    assert c.fresh_due == 6.0 and (FRESH, "A") not in b.pos
+    b.forget(4.0)
+    assert "A" in b.coins
+    b.fresh_result(c, 15, 6.5)
+    p = b.pos[(FRESH, "A")]
+    assert p.features["buyers"] == 15 and c.fresh_due is None
+    # window over without enough buyers
+    d = create(b, "D", now=100.0, traderPublicKey="OTHER")
+    b.on_curve(d, cur(1), 102.0)
+    b.fresh_result(d, 3, 108.0)
+    assert d.fresh_due is None and (FRESH, "D") not in b.pos
+    b.forget(109.0)
+    assert "D" not in b.coins
+    # exits are coin5_all's
+    b.on_pos_curve(p, cur(75), 60.0)
+    assert p.closed["reason"] == "curve_70"
+
+
+def test_fresh_needs_creator_history():
+    b = bot(coin5_fresh_warmup_s=3600.0)
+    b.started = 0.0
+    assert create(b, "A", now=10.0, traderPublicKey="X").fresh_due is None      # no history yet
+    assert create(b, "B", now=3700.0, traderPublicKey="Y").fresh_due is not None
+    assert create(b, "C", now=3700.0 + 90000, traderPublicKey="X").fresh_due is not None   # last coin > 24 h ago
+
+
+def test_fresh_seeded_from_coin5_all_rows():
+    async def go():
+        db = tempfile.NamedTemporaryFile(suffix=".db", delete=False).name
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db}")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        b = bot(coin5_filtered_enabled=False, coin5_fresh_enabled=False)
+        b.on_curve(create(b, "M", traderPublicKey="SERIAL"), cur(1), 2.5)
+        async with Session() as s:
+            await b.flush(s)
+        b2 = bot()
+        async with Session() as s:
+            await b2.seed_creators(s)
+        assert b2.seeded
+        import time as _t
+        now = _t.monotonic()
+        assert create(b2, "N", now=now, traderPublicKey="SERIAL").fresh_due is None
+        assert create(b2, "O", now=now, traderPublicKey="BRANDNEW").fresh_due is not None
+        await engine.dispose()
+
+    asyncio.run(go())
+
+
+def test_buyers_leave_out_curve_and_creator():
+    from app.solana_pda import TOKEN_PROGRAM, associated_token_address, b58encode
+
+    mint, curve, dev = (b58encode(bytes([i]) * 32) for i in (1, 2, 3))
+    b = bot()
+    c = create(b, mint, traderPublicKey=dev)
+    c.curve = curve
+
+    async def rpc(method, params, url=None):
+        assert method == "getTokenLargestAccounts"
+        return {"value": [{"address": associated_token_address(curve, mint, TOKEN_PROGRAM), "uiAmount": 7e8},
+                          {"address": associated_token_address(dev, mint, TOKEN_PROGRAM), "uiAmount": 3e7},
+                          {"address": "W1", "uiAmount": 1e6}, {"address": "W2", "uiAmount": 2e5},
+                          {"address": "W3", "uiAmount": 0}]}
+
+    b._rpc = rpc
+    assert asyncio.run(b.buyers(c)) == 2
