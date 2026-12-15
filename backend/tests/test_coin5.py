@@ -197,3 +197,34 @@ def test_rows_partial_and_resume():
         await engine.dispose()
 
     asyncio.run(go())
+
+
+def test_resumed_trade_keeps_getting_prices_and_exits():
+    async def go(sol_usd, read):
+        db = tempfile.NamedTemporaryFile(suffix=".db", delete=False).name
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db}")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        b = bot(coin5_filtered_enabled=False)
+        b.on_curve(create(b), cur(5), 2.5)
+        async with Session() as s:
+            await b.flush(s)
+        b2 = Coin5Paper(S(), sol_usd=sol_usd)
+        async with Session() as s:
+            await b2.resume(s)
+        b2.sol_usd = 200.0
+        p = b2.pos[(ALL, "M")]
+        if read:
+            b2.on_pos_curve(p, cur(20), p.at + 60)      # the first read after the restart moves the price
+            assert abs(p.progress - 20) < 1e-6 and p.peak > 10
+            b2.on_pos_curve(p, cur(75), p.at + 90)
+            assert p.closed["reason"] == "curve_70"
+        else:
+            b2.step_pos(p, p.at + 2701)                 # curve never readable: still closed on time
+            assert p.closed["reason"] == "time"
+        await engine.dispose()
+
+    asyncio.run(go(200.0, True))
+    asyncio.run(go(0.0, True))                          # SOL price unknown at the restart
+    asyncio.run(go(200.0, False))

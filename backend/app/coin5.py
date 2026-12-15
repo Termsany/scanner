@@ -59,6 +59,7 @@ FEED_URL = "wss://pumpportal.fun/api/data"
 ALL, FILTERED = "coin5_all", "coin5_filtered"
 COIN5_STRATEGIES = (ALL, FILTERED)
 SOL_MINT = "So11111111111111111111111111111111111111112"
+CURVE_K = 30.0 * 1_073_000_000      # SOL x tokens of a classic curve
 
 
 def _now() -> datetime:
@@ -300,7 +301,8 @@ class Coin5Paper:
 
     def on_pos_curve(self, p: Pos, curve: dict[str, Any], now: float) -> None:
         v_tok, v_sol = curve["v_tok"] / 1e6, curve["v_quote"] / 1e9
-        if v_tok and p.v_tok and p.v_sol / p.v_tok / 50 <= v_sol / v_tok <= p.v_sol / p.v_tok * 50:
+        # a position resumed after a restart may have no reserves yet: its first read is taken as it is
+        if v_tok and (not p.v_tok or p.v_sol / p.v_tok / 50 <= v_sol / v_tok <= p.v_sol / p.v_tok * 50):
             p.v_tok, p.v_sol = v_tok, v_sol
             p.progress = progress_pct(curve["r_tok"])
         p.complete = p.complete or curve["complete"]
@@ -556,6 +558,10 @@ class Coin5Paper:
                     tokens=float(f.get("tokens", f["tokens0"])), features=f, proceeds=float(r.proceeds_usd or 0.0),
                     capital_back=bool(f.get("capital_back")), peak=r.peak_pct or 0.0, trough=r.trough_pct or 0.0,
                     row=r.id)
+            last = r.last_price or r.entry_price
+            if last and self.sol_usd:                # the last known price, until the first curve read
+                p.v_tok = (CURVE_K * self.sol_usd / last) ** 0.5
+                p.v_sol = CURVE_K / p.v_tok
             self.pos[(r.strategy, r.token_address)] = p
         await session.commit()
         if rows:
