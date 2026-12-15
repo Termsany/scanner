@@ -1097,6 +1097,7 @@ async def _main(once: bool) -> None:
             from app.curve import PaperCurve
             from app.grad import PaperGrad
             from app.pair_curve import PairPaper
+            from app.coin5 import Coin5Paper
             from app.sniper import PaperSniper
             from app.wallet_scout import WalletScout
             from app.live import LiveTrader
@@ -1154,6 +1155,7 @@ async def _main(once: bool) -> None:
                                  PaperGrad(scanner.settings).run_forever(),
                                  PaperCurve(scanner.settings).run_forever(),
                                  PairPaper(scanner.settings).run_forever(),
+                                 Coin5Paper(scanner.settings).run_forever(),
                                  *research_loops,
                                  watch_loop(scanner.settings))
     finally:
