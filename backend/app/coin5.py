@@ -695,19 +695,36 @@ class Coin5Paper:
                 log.warning("coin5: creators not loaded (%s)", exc)
         log.info("coin5: started (RPC %s)", urlparse(self.rpc_url()).hostname)
         backoff = 2.0
+        # one price loop for the life of the bot, apart from the feed: started per connection, every feed drop left
+        # another one running, and 20 of them polled the RPC into refusing nearly every read (2026-12-16)
+        loop = asyncio.create_task(self._keep_loop(SessionLocal))
+        try:
+            while True:
+                try:
+                    async with websockets.connect(FEED_URL, ping_interval=20, max_size=2 ** 20) as pp:
+                        await pp.send(json.dumps({"method": "subscribeNewToken"}))
+                        log.info("coin5: connected to PumpPortal new tokens")
+                        backoff = 2.0
+                        await self._read(pp)
+                    raise ConnectionError("feed closed")     # a clean close: reconnect with the same wait
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.warning("coin5: feed error %s; reconnecting in %.0fs", exc, backoff)
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 60.0)
+        finally:
+            loop.cancel()
+
+    async def _keep_loop(self, SessionLocal) -> None:
         while True:
             try:
-                async with websockets.connect(FEED_URL, ping_interval=20, max_size=2 ** 20) as pp:
-                    await pp.send(json.dumps({"method": "subscribeNewToken"}))
-                    log.info("coin5: connected to PumpPortal new tokens")
-                    backoff = 2.0
-                    await asyncio.gather(self._read(pp), self._loop(SessionLocal))
+                await self._loop(SessionLocal)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
-                log.warning("coin5: feed error %s; reconnecting in %.0fs", exc, backoff)
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 60.0)
+            except Exception:
+                log.exception("coin5: price loop failed; starting it again")
+                await asyncio.sleep(2.0)
 
     async def _read(self, pp) -> None:
         async for raw in pp:
