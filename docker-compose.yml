@@ -54,6 +54,9 @@ services:
 
   redis:
     image: redis:7-alpine
+    # reaps what `docker exec` leaves behind: the research guard's latency check (every 30 s) left one dead process
+    # each time, and at the container's process limit (after ~3 days) the health check could not start any more
+    init: true
     # Private: the internal `data` network only (no published port, no route to the internet). Every client signs in
     # as its own ACL user with least-privilege key and command rules; the default user is off. deploy/redis/start.sh
     # builds the users from the secret files and gives redis-server only SHA-256 hashes, then drops to the `redis`
