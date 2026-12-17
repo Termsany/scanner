@@ -687,6 +687,39 @@ def test_signal_eth_rt_safe_also_skips_coins_whose_creator_can_take_them(monkeyp
     assert sorted(checked) == ["0xclean", "0xdrain"]                # once per signal
 
 
+def test_signal_80_noinsider_skips_coins_held_by_insider_networks(monkeypatch):
+    from app import paper
+
+    held = {"CLEANmint": 3.0, "BUNDLEmint": 42.0, "NODATAmint": None}
+    asked = []
+
+    async def fake(mint, s):
+        asked.append(mint)
+        return held[mint]
+    monkeypatch.setattr(paper, "_insider_pct", fake)
+    s = _settings()
+
+    async def body(sess):
+        toks = [Token(chain=Chain.solana, address=a, symbol=a[:4]) for a in held]
+        toks.append(Token(chain=Chain.ethereum, address="0xeth", symbol="ETHC"))
+        sess.add_all(toks)
+        await sess.flush()
+        await process_entries(sess, s)                 # cursors
+        await sess.commit()
+        for t in toks:
+            sess.add(Signal(token_id=t.id, score=85, badge=Badge.strong_alpha, price_usd=1.0, payload={}))
+        await sess.commit()
+        await process_entries(sess, s)
+        await sess.commit()
+        rows = (await sess.execute(select(PaperPosition).where(
+            PaperPosition.strategy == "signal_80_noinsider"))).scalars().all()
+        return [(r.token_address, r.trigger) for r in rows]
+
+    got = _db(body)
+    assert [a for a, _ in got] == ["CLEANmint"] and "insiders 3.0%" in got[0][1]
+    assert sorted(asked) == sorted(held)                       # Solana only, once per signal
+
+
 def test_roundtrip_loss_from_kyber_quotes():
     import asyncio
 

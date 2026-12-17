@@ -73,6 +73,9 @@ class Strategy:
     # signal strategies on Ethereum: skip a coin whose creator / owner can take holders' coins with no approval
     # (app.eth_trader.can_take_coins, the live trader's check since 2026-12-12)
     skip_takeable: bool = False
+    # signal strategies on Solana: skip a coin whose insider networks (Rugcheck: wallets linked by transfers, e.g. a
+    # bundle funded by the deployer) hold at least this % of the supply at the signal
+    max_insider_pct: float | None = None
 
 
 # priced and closed by their own loops (app/sniper.py, app/grad.py), second by second
@@ -136,6 +139,11 @@ STRATEGIES: dict[str, Strategy] = {s.name: s for s in (
              sl_pct=0.0, live_rule=True),
     Strategy("signal_80", "Scanner signal, score >= 80", min_score=80),
     Strategy("signal_85", "Scanner signal, score >= 85", min_score=85),
+    # (user's request 2026-12-13) signal_80 on Solana lost in every slice of 4,486 trades (liquidity, age, momentum,
+    # score, hour...). Coins pumped by their own deployer's bundle wallets are the usual suspect; history can't be
+    # checked fairly (today's Rugcheck shows how a coin ended, not how it was at the signal), so this runs forward
+    Strategy("signal_80_noinsider", "Scanner signal, score >= 80, Solana only, insider / bundle wallets hold under "
+             "10% of the supply (Rugcheck at the signal)", min_score=80, chains=("solana",), max_insider_pct=10.0),
     # (2026-11-25, 704 coins' first signals): when DULX3e bought in the hour before, 50% reached +100% (28% for
     # all signals), but 96% also fell 30%; two exits to see which comes first
     # (2026-11-25, 1,682 signal_80 trades 11-19..11-23: -5.2% a trade, every day; score didn't help): the two simple
@@ -441,7 +449,7 @@ async def process_entries(session: AsyncSession, s: Settings | None = None,
             .where(Signal.id > since).order_by(Signal.id)
         )).all()
         for sig, tok in rows:
-            bought_by: dict[str, bool] = {}
+            bought_by: dict[str, Any] = {}     # per signal: wallet bought? + shared checks
             for strat in STRATEGIES.values():
                 if strat.min_score is None or sig.score < strat.min_score:
                     continue
@@ -486,6 +494,17 @@ async def process_entries(session: AsyncSession, s: Settings | None = None,
                         log.info("paper %s: skip %s (round trip %s%%)", strat.name, tok.symbol, loss)
                         continue
                     trigger += f" rt {loss:.1f}%"
+                if strat.max_insider_pct is not None:
+                    if "insider" not in bought_by:            # one Rugcheck call per signal
+                        bought_by["insider"] = await _insider_pct(tok.address, s)
+                    held = bought_by["insider"]
+                    if held is None:
+                        log.info("paper %s: skip %s (no Rugcheck insider data)", strat.name, tok.symbol)
+                        continue
+                    if held >= strat.max_insider_pct:
+                        log.info("paper %s: skip %s (insiders hold %.1f%%)", strat.name, tok.symbol, held)
+                        continue
+                    trigger += f" insiders {held:.1f}%"
                 if strat.skip_takeable:
                     if "takeable" not in bought_by:            # one check per signal, shared by the strategies
                         bought_by["takeable"] = bool(await _takeable(session, tok, s))
@@ -497,6 +516,26 @@ async def process_entries(session: AsyncSession, s: Settings | None = None,
                     opened += 1
         await _set_cursor(session, CURSOR_SIGNALS, max_sig)
     return opened
+
+
+async def _insider_pct(mint: str, s: Settings) -> float | None:
+    """% of the supply Rugcheck's insider networks (wallets linked by transfers) hold now, or None (no answer)."""
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(timeout=15) as http:
+            r = await http.get(f"https://api.rugcheck.xyz/v1/tokens/{mint}/report",
+                               headers={"X-API-KEY": s.rugcheck_api_key} if s.rugcheck_api_key else None)
+            if r.status_code != 200:
+                return None
+            d = r.json()
+        supply = float((d.get("token") or {}).get("supply") or 0)
+        if supply <= 0:
+            return None
+        return sum(float(n.get("currentHolding") or 0) for n in d.get("insiderNetworks") or []) / supply * 100
+    except Exception as exc:
+        log.info("paper: no Rugcheck insiders for %s: %s", mint[:8], str(exc)[:100])
+        return None
 
 
 async def _takeable(session: AsyncSession, tok: Token, s: Settings) -> str | None:
