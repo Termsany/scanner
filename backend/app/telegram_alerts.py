@@ -67,6 +67,7 @@ BOT_COMMANDS = [
     ("wallets", "Smart wallets with Track buttons"),
     ("track", "Buy alerts for a wallet: /track <address> [name]"),
     ("untrack", "Stop alerts for a wallet"),
+    ("notify", "Alerts for one tracked wallet only: /notify <address> [off]"),
     ("tracked", "Tracked wallets"),
     ("help", "All commands"),
 ]
@@ -527,6 +528,12 @@ class TelegramAlerts:
         wait = max(0, self.settings.telegram_trade_group_seconds)
         now = datetime.now(timezone.utc)
         prefs = await self._prefs()
+        picked: set[str] = set()
+        if pending:
+            from app.tg_prefs import alert_wallets
+
+            async with SessionLocal() as s:
+                picked = await alert_wallets(s)
         groups: dict[tuple, list[WalletTrade]] = {}
         for t in pending:
             groups.setdefault((t.chain, t.token_address, t.side or "buy"), []).append(t)
@@ -548,7 +555,10 @@ class TelegramAlerts:
             if not trades:
                 continue
             if not prefs.get("wallet_sells" if side == "sell" else "wallet_buys", True):
-                continue  # switched off on /admin: marked sent, not delivered
+                # switched off on /admin: marked sent, not delivered, except wallets picked with /notify
+                trades = [t for t in trades if t.wallet in picked]
+                if not trades:
+                    continue
             text = (render_trade(trades[0], self.settings.public_dashboard_url) if len(trades) == 1
                     else render_trade_group(trades, self.settings.public_dashboard_url))
             if await self.send(chat, text):
@@ -804,12 +814,38 @@ class TelegramAlerts:
                     "/track &lt;address&gt; [name] — buy alerts for any wallet (chain auto-detected)\n"
                     "/untrack &lt;address&gt;\n"
                     "/tracked — tracked wallets with Untrack buttons\n"
+                    "/notify &lt;address&gt; [off] — buy and sell alerts for one tracked wallet, even when wallet "
+                    "alerts are off · /notify — the list\n"
                     "/price &lt;coin&gt; — price now · /alert &lt;coin&gt; &lt;price | +50% | -30%&gt; — price "
                     "alert · /alerts · /unalert &lt;id&gt;\n\n"
                     "Or just write a question, e.g. <i>كسبت كام النهارده؟</i>")
 
-        if cmd in ("/track", "/untrack", "/tracked", "/wallets") and not self._is_owner(chat_id):
+        if cmd in ("/track", "/untrack", "/tracked", "/wallets", "/notify") and not self._is_owner(chat_id):
             return "Wallet tracking can only be managed from the owner's chat."
+
+        if cmd == "/notify":
+            from app.smart_money import parse_track_target
+            from app.tg_prefs import alert_wallets, set_alert_wallet
+
+            if not args:
+                async with SessionLocal() as s:
+                    ws = sorted(await alert_wallets(s))
+                return ("<b>Wallets with their own alerts</b>\n" + "\n".join(f"<code>{e(w)}</code>" for w in ws)
+                        if ws else "No wallet has its own alerts. Usage: /notify &lt;address&gt; [off]")
+            try:
+                _, addr = parse_track_target("evm" if args[0].lower().startswith("0x") else "solana", args[0])
+            except ValueError as exc:
+                return e(str(exc))
+            on = len(args) < 2 or args[1].lower() != "off"
+            async with SessionLocal() as s:
+                tracked = (await s.execute(select(SmartWallet.id).where(
+                    SmartWallet.address == addr, SmartWallet.track_buys.is_(True)).limit(1))).first()
+                if on and tracked is None:
+                    return "That wallet is not tracked. Add it first with /track &lt;address&gt;."
+                await set_alert_wallet(s, addr, on)
+                await s.commit()
+            return (f"🔔 Buy and sell alerts on for <code>{e(addr)}</code>." if on
+                    else f"🔕 <code>{e(addr)}</code> now follows the general wallet alert switches.")
 
         if cmd in ("/track", "/untrack"):
             from app.smart_money import parse_track_target, set_tracking

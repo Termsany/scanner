@@ -422,6 +422,63 @@ def test_wallet_trades_grouped_into_one_alert(client):
         client.portal.call(bot.close)
 
 
+def test_one_wallet_alerts_while_wallet_alerts_are_off(client):
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+
+    from app import tg_prefs
+    from app.models import SmartWallet, WalletSource, WalletTrade
+    from app.telegram_alerts import TelegramAlerts
+
+    addr = "DULX3e6vt1ZpHq3AdCUBZLPZ1CrhApdNKcewMPxZQRXf"
+    old = _dt.now(_tz.utc) - _td(seconds=90)
+
+    def trade(wallet, side, n, mint="OneMint"):
+        return WalletTrade(chain=Chain.solana, wallet=wallet, wallet_label=f"label {wallet[:5]}", token_address=mint,
+                           symbol="ONEW", name="", tx_hash=f"one-{n}", amount=1, usd_value=100, side=side, kind=side,
+                           detected_at=old, telegram_sent=False)
+
+    async def add(*rows):
+        async with SessionLocal() as s:
+            s.add_all(rows)
+            await s.commit()
+
+    async def prefs(**kw):
+        async with SessionLocal() as s:
+            await tg_prefs.set_prefs(s, kw)
+            await s.commit()
+
+    bot = TelegramAlerts(get_settings().model_copy(update={
+        "telegram_bot_token": "123:test", "telegram_chat_id": "1", "telegram_trade_group_seconds": 45}))
+    sent = []
+
+    async def fake_send(chat, text, markup=None):
+        sent.append(text)
+        return True
+
+    bot.send = fake_send
+    call = client.portal.call
+    try:
+        call(lambda: prefs(wallet_buys=False, wallet_sells=False))
+        assert "not tracked" in call(bot.handle_command, f"/notify {addr}", "1")
+        call(lambda: add(SmartWallet(chain=Chain.solana, address=addr, label="dulx", source=WalletSource.manual,
+                                     enabled=False, track_buys=True)))
+        assert "owner" in call(bot.handle_command, f"/notify {addr}", "999")
+        assert "alerts on" in call(bot.handle_command, f"/notify {addr}", "1")
+        assert addr in call(bot.handle_command, "/notify", "1")
+        call(lambda: add(trade(addr, "buy", 1), trade("OtherWallet", "buy", 2), trade(addr, "sell", 3),
+                         trade("OtherWallet", "sell", 4, mint="OtherMint")))
+        call(bot.deliver_trades, "1")
+        assert len(sent) == 2 and all("label DULX3" in t and "label Other" not in t for t in sent)
+        sent.clear()
+        assert "general" in call(bot.handle_command, f"/notify {addr} off", "1")
+        call(lambda: add(trade(addr, "buy", 5)))
+        call(bot.deliver_trades, "1")
+        assert sent == []
+    finally:
+        call(lambda: prefs(wallet_buys=True, wallet_sells=True))
+        call(bot.close)
+
+
 def test_live_dashboard_requires_password(client, monkeypatch):
     from app.api import live as live_api
 
