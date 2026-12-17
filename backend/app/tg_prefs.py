@@ -10,9 +10,12 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from sqlalchemy import select
+
 from app.models import TrackerCursor
 
 KEY = "telegram:prefs"
+WALLET_KEY = "telegram:wallet:"          # + address, value "1": alerts for this wallet whatever the switches say
 CACHE_SECONDS = 10.0
 
 # key, title, help
@@ -63,6 +66,21 @@ async def set_prefs(session, changes: dict[str, Any], signals_default: bool = Tr
         row.value = dump(prefs)
     _cache.update(at=time.monotonic(), prefs=prefs)
     return prefs
+
+
+async def alert_wallets(session) -> set[str]:
+    """Wallets whose buy and sell alerts always go out, also while those two kinds are off for everybody else."""
+    keys = (await session.execute(select(TrackerCursor.key).where(
+        TrackerCursor.key.like(WALLET_KEY + "%"), TrackerCursor.value == "1"))).scalars().all()
+    return {k[len(WALLET_KEY):] for k in keys}
+
+
+async def set_alert_wallet(session, address: str, on: bool) -> None:
+    row = await session.get(TrackerCursor, WALLET_KEY + address)
+    if row is None:
+        session.add(TrackerCursor(key=WALLET_KEY + address, value="1" if on else "0"))
+    else:
+        row.value = "1" if on else "0"
 
 
 def live_kind(text: str) -> str:
